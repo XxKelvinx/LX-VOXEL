@@ -4,6 +4,26 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.61 (2026-12-05)
+
+- Standard window transition 160 samples instead of 128 (3.3 ms). It is used around transients, in short blocks, at
+  stream boundaries and at every boundary that does not get the long transition. The long transitions stay at 512
+  and, for very tonal files, 1024.
+- Bitstream changed: bitstream minor 44. Older decoders reject the files; v0.61 decoders do not read older files.
+- Found while testing: the transition length was defined twice (`MDCT/mdct.hpp` and `dsp/core.hpp`) and the encoder's
+  frame buffer had the half-transition 64 written out. Both now follow one value (`OVL/2`); with 128 the output was
+  bit-identical.
+- Overlap benchmark (standard 80 to 192, long 384 to 1024, tonal 768 / 1024; LXP / MOS at 48 / 96 / 160 kbit/s), score
+  = mean LXP change + 50 x mean MOS change against 128 / 512 / 1024. All combinations lie within 0.2 LXP and 0.004 MOS.
+  160 / 512 / 1024 is best: hold +0.039, dev +0.032, synthetic tonal items +0.45. 192 / 512: hold +0.005, dev +0.061.
+  Long 512 is clearly best (640: -0.06, 768: -0.10, 1024: -0.37 on hold); 768 for tonal files loses 0.6 to 1.1 against
+  1024. Pre-echo on attacks after silence is unchanged.
+- Intensity stereo is off at every rate (encoder profile only; the bitstream still carries it and the decoder still
+  reads it). Up to 112 kbit/s it lost up to 8 dB of energy above 11 kHz on dense, wide highs (hi-hats, reverb), visible
+  as holes in the spectrogram. Off against on, mean over hold 40 (LXP / Zimtohrli MOS): 24 kbit/s -0.25 / +0.035,
+  32 +0.58 / +0.069, 40 +0.52 / +0.030, 48 +0.48 / +0.016, 64 +0.28 / +0.005, 80 +0.23 / +0.002, 96 -0.14 / +0.005,
+  112 +0.49 / +0.006, 128 +0.04 / +0.001, 144 +0.11 / +0.001; dev 24: 96 0.00 / +0.004, 112 +0.59 / +0.006.
+
 ## v0.60 (2026-12-05)
 
 - Long overlap for very tonal files: the encoder measures the tonality of the whole file (spectral flatness of the

@@ -22,7 +22,7 @@
 namespace lx_nsmdct {
 
 constexpr float PI = 3.14159265358979323846f;
-constexpr int OVERLAP = 128;
+constexpr int OVERLAP = 160;   // v0.61: standard transition (was 128); must match dsp/core.hpp
 constexpr int HALF_OVERLAP = OVERLAP/2;
 
 // Power-of-two complex FFT used by the DCT-IV core.
@@ -952,7 +952,7 @@ struct Frame {
     int ohl=HALF_OVERLAP, ohr=HALF_OVERLAP;   // v0.46: half-overlap at the left / right boundary
 };
 
-// Frozen nonstationary 128-sample low-overlap Fold-MDCT.
+// Nonstationary low-overlap Fold-MDCT (standard transition OVERLAP = 160 samples since v0.61, 128 before).
 //
 // Each frame is a critically sampled sparse 2N Princen-Bradley MDCT:
 // PB window -> signed MDCT fold -> orthonormal N-point DCT-IV.
@@ -968,7 +968,7 @@ struct VariableLowOverlapMDCT {
     std::array<float,HALF_OVERLAP> c{},s{};
 
     VariableLowOverlapMDCT(){
-        // Same Princen-Bradley sine family as LX-VOXEL's 128-sample window.
+        // Same Princen-Bradley sine family as LX-VOXEL's standard window.
         // Using complementary entries makes c^2+s^2=1 analytically.
         for(int i=0;i<HALF_OVERLAP;++i){
             const float u=(float(i)+0.5f)/float(OVERLAP);

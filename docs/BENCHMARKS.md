@@ -236,6 +236,52 @@ excerpts (30 s) from the listening samples, averages:
 More PS bits at 28 kbit/s (same six songs): time grid 21 ms 3.4 kbit/s Raum 77.9; 11 ms 4.8 kbit/s 78.6; 32 bands
 3.2 kbit/s 77.4; everything finer 7.2 kbit/s 79.8 (MOS 3.587). Without decorrelator 0.7 kbit/s: Raum 74.9, MOS 3.762.
 
+### v0.61: intensity stereo off
+
+Off against the v0.60 setting (ratio 4 up to 112 kbit/s, 1 up to 144), mean change, hold 40 songs:
+
+| kbit/s | LXP | Zimtohrli MOS | Zimtohrli distance x1e4 |
+|---:|---:|---:|---:|
+| 24 | -0.25 | +0.035 | -2.16 |
+| 32 | +0.58 | +0.069 | -3.50 |
+| 40 | +0.52 | +0.030 | -1.44 |
+| 48 | +0.48 | +0.016 | -0.68 |
+| 64 | +0.28 | +0.005 | -0.19 |
+| 80 | +0.23 | +0.002 | -0.09 |
+| 96 | -0.14 | +0.005 | -0.20 |
+| 112 | +0.49 | +0.006 | -0.25 |
+| 128 | +0.04 | +0.001 | -0.03 |
+| 144 | +0.11 | +0.001 | -0.02 |
+
+Dev 24 songs: 96 kbit/s 0.00 / +0.004 / -0.14, 112 kbit/s +0.59 / +0.006 / -0.22. Found through spectrograms against
+MULE and Opus at 96 kbit/s: with intensity stereo the band 11.5-16.5 kHz of a dense hi-hat track came out 7.6 dB too
+quiet, without it 0.6 dB.
+
+### v0.61: overlap benchmark
+
+Every combination against 128 / 512 / 1024 (standard / long / very tonal files). Score = mean LXP change + 50 x mean
+Zimtohrli MOS change over 48 / 96 / 160 kbit/s. Hold set 40 songs:
+
+| standard / long | score | 48 (LXP / MOS) | 96 | 160 |
+|---|---:|---:|---:|---:|
+| 160 / 512 | +0.039 | -0.00 / +0.0011 | +0.02 / +0.0003 | +0.02 / +0.0001 |
+| 192 / 512 | +0.005 | +0.01 / +0.0020 | +0.03 / +0.0005 | -0.16 / +0.0001 |
+| 160 / 640 | +0.003 | -0.05 / +0.0025 | -0.03 / -0.0001 | -0.03 / 0.0000 |
+| 128 / 512 | 0 | | | |
+| 144 / 512 | -0.017 | -0.01 / +0.0005 | 0.00 / -0.0001 | -0.06 / +0.0001 |
+| 128 / 384 | -0.054 | +0.01 / -0.0026 | 0.00 / -0.0003 | -0.02 / -0.0001 |
+| 128 / 640 | -0.056 | -0.08 / +0.0005 | -0.05 / -0.0004 | -0.04 / -0.0001 |
+| 112 / 512 | -0.082 | -0.07 / -0.0015 | -0.03 / -0.0005 | -0.04 / -0.0001 |
+| 128 / 768 | -0.100 | -0.15 / +0.0011 | -0.09 / -0.0013 | -0.04 / -0.0002 |
+| 96 / 512 | -0.138 | -0.05 / -0.0026 | -0.06 / -0.0009 | -0.12 / -0.0002 |
+| 80 / 512 | -0.169 | -0.08 / -0.0035 | -0.08 / -0.0013 | -0.09 / -0.0003 |
+| 128 / 1024 | -0.366 | -0.41 / -0.0031 | -0.25 / -0.0044 | -0.02 / -0.0008 |
+
+Check of the best on other material (score): dev set 24 songs: 192 / 512 +0.061, 160 / 512 +0.032, 160 / 640 -0.007.
+Synthetic tonal items: 160 / 640 +0.52, 160 / 512 +0.45, 192 / 512 +0.32; 768 instead of 1024 for very tonal files
+-0.63 (with 160) and -1.10 (with 128). Pre-echo (error 1-15 ms before attacks after silence, dB below the attack) at
+48 / 96 / 160 kbit/s: 128: -58.9 / -61.9 / -70.7, 160: -57.6 / -61.9 / -70.3.
+
 ### v0.60: long overlap for very tonal files
 
 Synthetic tonal items, LXP with half-overlap 256 against 512 at 160 kbit/s: plucked tones 86.6 -> 94.3, sawtooth

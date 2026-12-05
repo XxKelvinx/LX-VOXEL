@@ -175,7 +175,10 @@ inline const char* value(const char* n) noexcept {
     if(!std::strcmp(n,"LX_TEQ_SPAN")) return "12";
     if(!std::strcmp(n,"LX_KKT_NOCLAMP")) return "1";
     if(!std::strcmp(n,"LX_KKT_FLOOR")) return r<=112.f?"2":"0";
-    if(!std::strcmp(n,"LX_IS_QRATIO")) return r<=112.f?"4":(r<=144.f?"1":"0");
+    // v0.61: no intensity stereo at any rate (was: ratio 4 up to 112, 1 up to 144 kbps). Measured 24..144 kbps on hold 40
+    // and 96/112 on dev 24: better or equal in Zimtohrli everywhere (32 kbps +0.069 MOS, 48 +0.016, 112 +0.006), LXP
+    // better from 32 kbps on except hold 96 (-0.14). IS lost up to 8 dB of energy above 11 kHz on dense stereo highs.
+    if(!std::strcmp(n,"LX_IS_QRATIO")) return "0";
     if(!std::strcmp(n,"LX_SFC_DISABLE")) return r<=112.f?"1":"0";
     if(!std::strcmp(n,"LX_EQ_MODE")) return "19";
     if(!std::strcmp(n,"LX_EQ_ALPHA")) return r<=244.f?"0":"0.3";   // v0.45: 0 measured better at 96..192 once the gain correction is on

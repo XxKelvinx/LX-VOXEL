@@ -89,7 +89,7 @@ with its speech/music hybrid is simply hard to beat this low.
 ## How it works (short version)
 
 - **Transform.** An adaptive MDCT with block sizes of 1024, 768 and 512 samples (the format also has 384, but the
-  encoder only uses it at the very end of a file right now). The overlap is short (128 samples) around transients and
+  encoder only uses it at the very end of a file right now). The overlap is short (160 samples) around transients and
   grows to 512 between stationary blocks (1024 in very tonal files, since v0.60). Short overlap keeps pre-echo
   tight, long overlap keeps tonal sounds clean.
 - **FEAR** (Fast Ear Auditory Rate-Model) is the psychoacoustic model. It works out how much noise each band can hide,
@@ -100,7 +100,7 @@ with its speech/music hybrid is simply hard to beat this low.
 - **Quantisation** is trellis coded (4-state dependent scalar quantisation). Before this I spent months on lattice vector
   quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
-- **Stereo** picks L/R or M/S per block and uses intensity stereo in the high bands when it pays off.
+- **Stereo** picks L/R or M/S per block (intensity stereo is in the format but off since v0.61: it measured worse).
 - **Extras:** per-band level correction and shaped noise fill (EFX), a little TNS for sharp high-frequency hits, a
   bit-free mirror of the 20–21 kHz band, and gap filling above 9.5 kHz at higher rates.
 

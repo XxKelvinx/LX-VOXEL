@@ -47,10 +47,10 @@ Encoder:
  hybrid (wide songs at 22-31 kbit/s, or --hybrid): PS analysis from band 10, side low-pass at 2.1 kHz, forced M/S
    |
    v
- block planning, frame by frame (look-ahead 1024 + 128 samples): 1024 / 768 / 512 samples
+ block planning, frame by frame (look-ahead 1024 + 160 samples): 1024 / 768 / 512 samples
    |
    v
- MDCT of L and R (128-sample overlap)  +  per frame: ERB energies, masking threshold,
+ MDCT of L and R (160-sample overlap)  +  per frame: ERB energies, masking threshold,
    |                                       forward masking, FEAR-v4 utility, stereo statistics,
    |                                       TNS analysis (coefficients filtered in place)
    v
@@ -88,8 +88,8 @@ After the last frame, `decode_file` applies the parametric stereo upmix if the t
 ## 2. Transform
 
 **Fold-MDCT.** Each frame is a critically sampled MDCT with a sparse Princen-Bradley window: a sine crossfade over the
-overlap region, flat elsewhere. Hop size equals block length N; the support of a frame is `[pos - 64, pos + N + 64)`
-for the standard 128-sample overlap. The window is applied only to the boundary samples, the interior is a signed
+overlap region, flat elsewhere. Hop size equals block length N; the support of a frame is `[pos - 80, pos + N + 80)`
+for the standard 160-sample overlap (128 before v0.61; the value is `OVERLAP` in `MDCT/mdct.hpp` and `dsp/core.hpp`). The window is applied only to the boundary samples, the interior is a signed
 fold, followed by an orthonormal DCT-IV computed through an N/2-point complex FFT (512, 384, 256, 192 points;
 radix-4, mixed radix-2/4 and 3*2^n). Because the overlap operator does not depend on the block length, any sequence
 of block sizes reconstructs perfectly without transition windows or transition syntax.
@@ -119,7 +119,7 @@ samples in cells of 128 samples (energy and high-pass energy):
 128 samples around it (first difference of the mid signal) varies by less than 10 dB, or if the loudest adjacent cell
 pair matches within 3 dB on both sides (`LX_OVL_PAIR`, for pulse trains). The affected frames are transformed again;
 their psychoacoustic statistics are kept from the first transform. The release profile uses this at every rate.
-Stream boundaries always use the 128-sample transition. One bit per frame signals a long transition at its right
+Stream boundaries always use the standard 160-sample transition. One bit per frame signals a long transition at its right
 boundary.
 
 **Tonal overlap (v0.60).** Before coding, the encoder measures the tonality of the whole file: -10 log10 of the
@@ -224,7 +224,7 @@ persist over the whole file.
   ratio between the channels in 1/16 octave.
 - **SGC** (above 88 kbit/s, M/S frames): pairs of bands below the SFC / IS range share an energy-preserving rotation
   angle (3 bits).
-- **Intensity stereo** in bands 40-47 (9.4-20 kHz): one channel is coded, the other follows from a 6-bit angle per
+- **Intensity stereo** (off in the encoder profile since v0.61, measured worse in Zimtohrli at every rate; the decoder still reads it) in bands 40-47 (9.4-20 kHz): one channel is coded, the other follows from a 6-bit angle per
   pair of bands. A frame uses IS when its perceptually weighted structural error stays below `qratio` times the
   quantisation noise it saves. `qratio` is 4 up to 112 kbit/s, 1 up to 144 and 0 above, which disables IS there.
 - **Parametric stereo** for the mono core: section 12.

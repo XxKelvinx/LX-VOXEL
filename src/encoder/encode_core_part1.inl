@@ -144,11 +144,11 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 
     size_t pos=0,coff=0,qoff=0;
     double target_dims=0.0;
-    alignas(64) std::array<float,K_LONG+OVL+64> pcmL{},pcmR{},pcmM{};
+    alignas(64) std::array<float,K_LONG+OVL+OVL/2> pcmL{},pcmR{},pcmM{};
     alignas(64) std::array<float,K_LONG> cMid{};
-    float* frameL=pcmL.data()+64;
-    float* frameR=pcmR.data()+64;
-    float* frameM=pcmM.data()+64;
+    float* frameL=pcmL.data()+OVL/2;
+    float* frameR=pcmR.data()+OVL/2;
+    float* frameM=pcmM.data()+OVL/2;
 
     struct StereoMdctWorker {
         DCT4Ortho<1024>& d2048; DCT4Ortho<768>& d1024; DCT4Ortho<512>& d512; DCT4Ortho<384>& d256;
@@ -288,7 +288,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         const bool has_left=!plan.empty();
         const size_t look=size_t(max_k+OVL);
         if(has_left){
-            const size_t start=pos-64,need=look+64,avail=std::min(need,ns-start);
+            const size_t start=pos-OVL/2,need=look+OVL/2,avail=std::min(need,ns-start);
             deinterleave_local(stereo+2*start,avail,pcmL.data(),pcmR.data());
             if(avail<need){std::fill(pcmL.data()+avail,pcmL.data()+need,0.0f);std::fill(pcmR.data()+avail,pcmR.data()+need,0.0f);}
         }else{
@@ -360,7 +360,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 // at half the transform cost: by MDCT linearity, transforming
                 // M=(L+R)/sqrt(2) gives exactly the detector's prospective Mid
                 // spectrum without computing separate prospective L and R MDCTs.
-                const int i0=left ? -64 : 0;
+                const int i0=left ? -OVL/2 : 0;
                 for(int i=i0;i<K_LONG+OVL;++i) frameM[i]=(frameL[i]+frameR[i])*INV_SQRT2;
                 dLong.apply_lapped(frameM,left,right_if_long,lap.c.data(),lap.s.data(),cMid.data());
                 std::array<float,ERB_BANDS> eM{},sl{},nv{};

@@ -11,7 +11,7 @@ across the complete file and repeats the encode until the file hits the requeste
 
 | Path | Content |
 |---|---|
-| `src/encoder/main.cpp` | CLI entry, stereo mode and mono detection, PS analysis, rate loop, EFX pass, Writer setup |
+| `src/encoder/main.cpp` | CLI entry, stereo mode, mono and width detection, PS analysis, rate loop, EFX pass, Writer setup |
 | `src/encoder/encode_core_part1.inl` | block planning, MDCT, FEAR analysis, variable overlap, stereo decisions, global allocation |
 | `src/encoder/encode_core_part2.inl` | intensity stereo, step codes, quantisation, entropy coding per superframe |
 | `src/release_defaults.hpp` | rate profile and stereo-mode thresholds (`lxvoxel_release_env()`); force-included into every translation unit |
@@ -25,7 +25,7 @@ across the complete file and repeats the encode until the file hits the requeste
 | `src/ext/sidecoder.hpp` | adaptive binary range coder for side information |
 | `src/ext/efx.hpp`, `src/decoder/efx_fill.hpp` | EFX trailer: format, gain correction, noise fill, TNS parameters |
 | `src/ext/tns.hpp` | TNS analysis and synthesis |
-| `src/ext/ps.hpp` | parametric stereo: analysis, coding, upmix |
+| `src/ext/ps.hpp` | parametric stereo: analysis, coding, upmix; side low-pass for the hybrid |
 | `src/synthesis/sfc.hpp` | SFC spectral continuation, anti-collapse gains |
 | `src/decoder/decoder_core.cpp` | the decoder (compiled once per ISA) |
 | `src/decoder/dispatch.cpp` | ISA selection, EFX setup from the trailer, PS upmix (`decode_file`) |
@@ -43,7 +43,8 @@ Encoder:
    -> 48 kHz stereo float, whole file in memory
    |
    v
- mono core (default below 32 kbit/s, --mono / --ps, or mono input): PS analysis on L/R (if PS), then L = R = (L+R)/2
+ mono core (mono + PS below 32 kbit/s, --mono / --ps, or mono input): PS analysis on L/R (if PS), then L = R = (L+R)/2
+ hybrid (wide songs at 22-31 kbit/s, or --hybrid): PS analysis from band 10, side low-pass at 2.1 kHz, forced M/S
    |
    v
  block planning, frame by frame (look-ahead 1024 + 128 samples): 1024 / 768 / 512 samples
@@ -389,7 +390,7 @@ finished file once more and compares it with the encoder's own decode.
   reconstruction (`--recon FILE`).
 
 ```
-lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.vox | -o OUTPUT.vox] [--mono|--ps|--stereo] [--no-metadata] [--verify]
+lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.vox | -o OUTPUT.vox] [--mono|--ps|--hybrid|--stereo] [--no-metadata] [--verify]
 lxvoxel-enc INPUT.f32  --kbps RATE [--fast-fbr|--fbr] [RECON.f32|-] [OUTPUT.vox]
 lxvoxel-dec INPUT.vox OUTPUT.f32
 lxvoxel-enc --cpu-info        lxvoxel-dec --cpu-info
@@ -434,20 +435,28 @@ buffer.
 - The profile was tuned against two full-reference metrics (LXP and Zimtohrli) and informal listening, not a formal
   listening test.
 
-## 12. Stereo modes: mono core and parametric stereo
+## 12. Stereo modes: mono core, hybrid and parametric stereo
 
-Below 32 kbit/s two channels are too expensive, so the encoder codes a mono core with parametric stereo. Thresholds
-in `src/release_defaults.hpp`: `min_kbps()` = 16, `ps_min_kbps()` = 16, `stereo_min_kbps()` = 25,
+Below 32 kbit/s full stereo is too expensive, so the encoder codes a mono core with parametric stereo, or the hybrid
+(real stereo below 2.1 kHz, PS above). Thresholds in `src/release_defaults.hpp`: `min_kbps()` = 16,
+`ps_min_kbps()` = 16, `hybrid_allowed_kbps()` = 20, `hybrid_min_kbps()` = 22, `stereo_min_kbps()` = 25,
 `mono_max_kbps()` = 32.
 
 | Mode | Chosen by | Core | Trailer |
 |---|---|---|---|
-| mono core + PS | default at 16-31 kbit/s, or `--ps` | mono (flag 0x0800) | EFX + PS |
+| mono core + PS | default at 16-21 kbit/s, narrow songs at 22-31, or `--ps` | mono (flag 0x0800) | EFX + PS v1 |
+| hybrid | wide songs at 22-31 kbit/s, or `--hybrid` (20 kbit/s or more) | stereo, all M/S, S below 2.1 kHz | EFX + PS v2 |
 | stereo core | default from 32 kbit/s, or `--stereo` (25 kbit/s or more) | stereo | EFX |
 | mono core | `--mono`, or mono input without a mode option | mono (flag 0x0800) | EFX |
 
-- **Rates.** `--kbps` takes whole numbers only; the encoder refuses rates below 16 kbit/s and `--stereo` below
-  25 kbit/s. `--mono` and `--ps` apply at any rate.
+- **Rates.** `--kbps` takes whole numbers only; the encoder refuses rates below 16 kbit/s, `--hybrid` below 20 and
+  `--stereo` below 25 kbit/s. `--mono` and `--ps` apply at any rate.
+- **Automatic choice at 22-31 kbit/s.** The encoder measures the width W = 10 log10(E_S / E_M) over the whole file
+  (`width_db()`). It takes the hybrid if W >= `hybrid_width_db(kbps)`: -8 dB at 22 kbit/s, falling by 1.5 dB per
+  kbit/s to -14 dB at 26 and above. The rule comes from the hold set, where the advantage of the hybrid grows with W.
+- **Hybrid.** PS analysis runs on the original L/R from band 10 (`hybrid_ps_band()`, bin 45 = 2109 Hz). Then
+  `lowpass_side` zeroes the side signal above bin 45 in a sqrt-Hann STFT (1024/512), and the stereo core codes every
+  block as M/S. The decoder applies PS from band 10 and passes the decoded L/R through below it.
 - **Mono input.** After reading (and converting) the input, the encoder compares the energy of L - R with that of
   L + R over the whole file. If the side energy is at most 1e-6 of the mid energy (60 dB below), which includes every
   mono FLAC, and no mode option was given, it uses the mono core without PS at any rate.
@@ -459,8 +468,10 @@ in `src/release_defaults.hpp`: `min_kbps()` = 16, `ps_min_kbps()` = 16, `stereo_
   - Parameters per band: level ratio (2.5 dB steps, +-30 dB) and correlation (8 steps), every 4 hops (43 ms).
   - Smoothing: triangular time window, hysteresis of 0.25 steps.
   - Coding: time deltas through an adaptive binary range coder. The size is known before the core encode and is
-    subtracted from the core target.
+    subtracted from the core target. Payload version 1 codes all 20 bands; version 2 (hybrid) skips the bands below
+    `first`, which the stereo core carries.
   - Upmix after the whole core decode (`apply_ps` in `src/decoder/dispatch.cpp`, called by `decode_file` and thus by
     the C API): L = aM + bD, R = (2-a)M - bD, so L + R = 2M stays exact. D is M three hops earlier with a fixed phase
     sequence, never louder than M. The decoder interpolates the parameters linearly between parameter frames.
-- **Compatibility.** Decoders before v0.57 reject mono-core files.
+- **Compatibility.** Decoders before v0.57 reject mono-core files. Decoders before v0.59 reject PS payload version 2
+  and so drop the trailer of hybrid files (the core still decodes, without the stereo image above 2.1 kHz).

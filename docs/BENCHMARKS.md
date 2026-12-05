@@ -236,6 +236,32 @@ excerpts (30 s) from the listening samples, averages:
 More PS bits at 28 kbit/s (same six songs): time grid 21 ms 3.4 kbit/s Raum 77.9; 11 ms 4.8 kbit/s 78.6; 32 bands
 3.2 kbit/s 77.4; everything finer 7.2 kbit/s 79.8 (MOS 3.587). Without decorrelator 0.7 kbit/s: Raum 74.9, MOS 3.762.
 
+### v0.59: hybrid and automatic choice
+
+Hold set (40 songs), mono + PS against the hybrid on every song (LXP / Zimtohrli MOS, songs where the hybrid is ahead):
+
+| kbit/s | mono + PS | hybrid | hybrid ahead (MOS / LXP) |
+|---:|---:|---:|---:|
+| 21 | 54.96 / 3.346 | 54.76 / 3.172 | 1 / 21 of 40 |
+| 22 | 55.46 / 3.428 | 56.12 / 3.317 | 11 / 29 of 40 |
+| 24 | 56.22 / 3.533 | 58.15 / 3.524 | 24 / 35 of 40 |
+| 28 | 57.06 / 3.648 | 60.68 / 3.799 | 37 / 40 of 40 |
+
+Song width W = 10 log10(E_S / E_M) on the hold set spans −18.5 to −3.7 dB (median −9.5) and correlates with the MOS
+advantage of the hybrid at +0.6 to +0.7. The automatic rule (hybrid if W ≥ −8 dB at 22, −11 at 24, −14 from 26
+kbit/s) gives, against mono + PS only: 22 kbit/s LXP +0.44 MOS −0.004, 24 kbit/s +1.70 / +0.027 (MOS 3.568, above
+both fixed modes), 28 kbit/s +3.34 / +0.152.
+
+Six whole-song excerpts (as in v0.58), LXP / MOS:
+
+| kbit/s | mono + PS | hybrid | stereo core |
+|---:|---:|---:|---:|
+| 20 | 56.05 / 3.367 | 54.50 / 3.071 | |
+| 22 | 57.04 / 3.463 | 57.46 / 3.367 | |
+| 24 | 57.62 / 3.576 | 59.31 / 3.590 | |
+| 28 | 58.46 / 3.674 | 61.59 / 3.836 | 64.56 / 3.822 |
+| 31 | 58.89 / 3.734 | 62.81 / 3.944 | 66.30 / 4.008 |
+
 ## Known weak spots
 
 - **Dense low pulse trains at 48–64 kbit/s.** A low, harmonic-rich solo tone (sawtooth bass, cello-like tone) is a

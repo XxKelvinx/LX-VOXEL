@@ -160,7 +160,7 @@ public:
     // v0.54, flag 0x0400 (only together with 0x0200): the step codes and the L/R step ratios are part of the side
     // stream as well; scale_rans and lr_rans are empty.
     void set_side_steps(){hdr_.flags=uint16_t(hdr_.flags|0x0400u);}
-    // v0.57, flag 0x0800: mono core (default below 32 kbit/s since v0.58, or --mono / --ps / a mono song). Every frame is M/S, the S channel carries no coordinates, EFX codes
+    // v0.57, flag 0x0800: mono core (mono + PS below 32 kbit/s, or --mono / --ps / a mono song; the v0.59 hybrid uses the stereo core). Every frame is M/S, the S channel carries no coordinates, EFX codes
     // one channel; the decoder outputs L = R. Optional parametric stereo in the trailer (entry 0x201, ext/ps.hpp).
     void set_mono(){hdr_.flags=uint16_t(hdr_.flags|0x0800u);}
     bool mono() const {return (hdr_.flags&0x0800u)!=0;}

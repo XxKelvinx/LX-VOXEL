@@ -4,6 +4,26 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.59 (2026-12-05)
+
+- New stereo mode **hybrid** (`--hybrid`, from 20 kbit/s): the stereo core is forced to M/S and the side channel is
+  low-passed at 2.1 kHz (STFT bin 45) before coding, so S only costs bits where it is cheap. Above that, parametric
+  stereo from band 10 rebuilds the image.
+- PS payload version 2: bands below the first PS band are not coded at all. The decoder passes the decoded L/R through
+  there. PS for the hybrid shrinks from about 1.7 to 0.6–0.8 kbit/s. Version 1 payloads (plain mono + PS) are
+  unchanged.
+- Automatic choice below 32 kbit/s: the encoder measures the stereo width W = 10 log10(E_S / E_M) of the whole song.
+  From 22 kbit/s it takes the hybrid if W ≥ −8 dB at 22, −11 dB at 24 and −14 dB from 26 kbit/s (linear in between),
+  otherwise mono + PS. Below 22 kbit/s always mono + PS. The info line on stderr shows the width and the chosen mode.
+- Hold set (40 songs), against mono + PS only, LXP / MOS: 22 kbit/s +0.44 / −0.004, 24 kbit/s +1.70 / +0.027,
+  28 kbit/s +3.34 / +0.152. The hybrid on every song: 21 kbit/s −0.20 / −0.174 (worse on 39 of 40 songs in MOS),
+  28 kbit/s +3.62 / +0.151 (better on 37 of 40). Song width and hybrid advantage correlate at +0.6 to +0.7.
+- Six whole-song excerpts at 28 kbit/s: hybrid LXP 61.59, MOS 3.836, stereo core 64.56 / 3.822, mono + PS
+  58.46 / 3.674. At 31 kbit/s: hybrid 62.81 / 3.944, stereo core 66.30 / 4.008.
+- From 32 kbit/s, below 22 kbit/s and with `--mono` / `--ps` / `--stereo` the files are bit-identical to v0.58.
+- Tried and dropped: an adaptive PS rate (0–2 kbit/s) to hold LXP Raum at a target. More PS bits do not bring Raum
+  back (see v0.58).
+
 ## v0.58 (2026-12-05)
 
 - Mono core + parametric stereo is now the default from 16 to 31 kbit/s (before: mono up to 23, PS at 24–25, stereo

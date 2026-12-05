@@ -15,7 +15,8 @@ namespace lxvoxel_profile {
 inline float& kbps() noexcept { static float k=0.f; return k; }
 // Low-rate mode (v0.57, switch point 32 kbit/s since v0.58): mono core (header flag 0x0800, M = (L+R)/2, no S channel) from 16 kbit/s, plus
 // parametric stereo (trailer entry 0x201, src/ext/ps.hpp) from ps_min_kbps(). The encoder refuses rates below min_kbps().
-// At and above mono_max_kbps() the stereo core is used, unless --mono / --ps is given or the input is mono.
+// At and above mono_max_kbps() the stereo core is used, unless --mono / --ps / --hybrid is given or the input is mono.
+// From hybrid_min_kbps() wide songs get the hybrid instead of mono + PS (see hybrid() below).
 inline float min_kbps() noexcept { return 16.f; }
 inline float mono_max_kbps() noexcept {
     return 32.f; }   // user decision 2026-12-05: below 32 the stage matters less than artefacts, PS has more reserve.
@@ -27,14 +28,35 @@ inline float ps_min_kbps() noexcept {
 inline float stereo_min_kbps() noexcept { return 25.f; }
 // Stereo mode: 0 = automatic by rate, 1 = mono core without stereo parameters (--mono, or a mono input),
 // 2 = mono core + parametric stereo (--ps), 3 = stereo core (--stereo).
+// Stereo mode chosen on the command line: 0 = automatic by rate, 1 = --mono (mono core, no stereo parameters),
+// 2 = --ps (mono core + parametric stereo), 3 = --stereo (always the stereo core), 4 = --hybrid.
 inline int& stereo_mode() noexcept { static int m=0; return m; }
+// Hybrid (v0.59): the stereo core codes the side signal only below 2.1 kHz, parametric stereo takes over above
+// (PS from band hybrid_ps_band() of 20; the decoder passes the decoded L/R below it). Default from stereo_min_kbps()
+// to below mono_max_kbps(). Six songs at 28 kbit/s against the stereo core: LXP Raum -2.8, Sauberheit +3.1,
+// MOS -0.03; against mono + PS: LXP +2.6, MOS +0.12. Mono + PS stays the default below hybrid_min_kbps().
+inline int hybrid_ps_band() noexcept { return 10; }   // bin 45 = 2109 Hz
+// The encoder chooses between mono + PS and the hybrid by rate and stereo width W = 10 log10(E_S / E_M) of the song
+// (set by main.cpp after reading the input). Hold set, 40 songs, MOS advantage of the hybrid grows with W
+// (correlation +0.6..+0.7): at 21 kbit/s PS wins 39 of 40 songs, at 28 the hybrid wins 37 of 40. Threshold from the
+// hold sweep: hybrid if W >= -8 dB at 22, -11 at 24, -14 from 26 kbit/s (linear in between). Hold, against PS only:
+// 22 kbit/s MOS -0.004 LXP +0.44, 24 kbit/s MOS +0.027 LXP +1.70, 28 kbit/s MOS +0.152 LXP +3.34.
+// Below hybrid_min_kbps() always PS; --hybrid is allowed from hybrid_allowed_kbps().
+inline float hybrid_min_kbps() noexcept { return 22.f; }
+inline float hybrid_allowed_kbps() noexcept { return 20.f; }
+inline float& width_db() noexcept { static float w=0.f; return w; }
+inline float hybrid_width_db(float k) noexcept { return k>=26.f? -14.f : -8.f-1.5f*(k-22.f); }
+inline bool hybrid() noexcept {
+    if(stereo_mode()==4) return true;
+    if(stereo_mode()!=0) return false;
+    return kbps()>=hybrid_min_kbps() && kbps()<mono_max_kbps() && width_db()>=hybrid_width_db(kbps()); }
 inline bool mono() noexcept {
     if(stereo_mode()==1 || stereo_mode()==2) return true;
-    if(stereo_mode()==3) return false;
-    return kbps()>0.f && kbps()<mono_max_kbps(); }
+    if(stereo_mode()==3 || stereo_mode()==4) return false;
+    return kbps()>0.f && kbps()<mono_max_kbps() && !hybrid(); }
 inline bool ps() noexcept {
     if(stereo_mode()==2) return true;
-    if(stereo_mode()==1 || stereo_mode()==3) return false;
+    if(stereo_mode()!=0) return false;
     return mono() && kbps()>=ps_min_kbps(); }
 // Low-rate profile (v0.44, measured at 32/48 kbps on the 10-item main set + 20-item holdout):
 // FEAR-TCQ RD mode 6, no utility EQ tilt, TCQ lambda 0, transient threshold x3, LF tilt 1,

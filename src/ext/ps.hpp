@@ -1,5 +1,5 @@
 #pragma once
-// LX-VOXEL parametric stereo (PS) for the mono core (since v0.57; default below 32 kbit/s since v0.58).
+// LX-VOXEL parametric stereo (PS) for the mono core (since v0.57) and, from band `first` up, for the hybrid (v0.59).
 //
 // Carried as binary metadata entry 0x201 in the .vox trailer (like EFX, entry 0x200). The core (header flag 0x0800)
 // codes only M = (L+R)/2; after the core decode the decoder rebuilds L and R from M in an STFT (1024-point sine
@@ -157,18 +157,20 @@ inline std::vector<uint8_t> analyse(const float* lr,size_t ns,const Params& p,St
     }
     lx_efx::RangeEnc enc; Coder cd; cd.init(p);
     double bi=0, bc=0;
+    // version 2 (v0.59, hybrid): bands below `first` carry real stereo in the core and are not coded
+    const size_t fb=size_t(std::clamp(p.first,0,p.nb));
     auto cost=[](const Model& m,int s){ return -std::log2(double(m.f[size_t(s)])/double(m.tot)); };
     for(size_t j=0;j<nj;++j){
         int below=0;
-        for(size_t b=0;b<nb;++b){ const int d=qi[j*nb+b]-(j?qi[(j-1)*nb+b]:0); Model& m=cd.iid[std::min(2,std::abs(below))];
+        for(size_t b=fb;b<nb;++b){ const int d=qi[j*nb+b]-(j?qi[(j-1)*nb+b]:0); Model& m=cd.iid[std::min(2,std::abs(below))];
             bi+=cost(m,d+cd.ai); put(enc,m,d+cd.ai); below=d; }
         if(p.icc){ below=0;
-            for(size_t b=0;b<nb;++b){ const int d=qc[j*nb+b]-(j?qc[(j-1)*nb+b]:0); Model& m=cd.icc[std::min(2,std::abs(below))];
+            for(size_t b=fb;b<nb;++b){ const int d=qc[j*nb+b]-(j?qc[(j-1)*nb+b]:0); Model& m=cd.icc[std::min(2,std::abs(below))];
                 bc+=cost(m,d+cd.ac); put(enc,m,d+cd.ac); below=d; } }
     }
     std::vector<uint8_t> body=enc.finish();
     std::vector<uint8_t> out(HEADER_BYTES,0);
-    out[0]=uint8_t(VERSION); out[1]=uint8_t(p.nb); out[2]=uint8_t(p.phop); out[3]=uint8_t(std::lround(p.iid_step*4.f));
+    out[0]=uint8_t(fb>0?2:VERSION); out[1]=uint8_t(p.nb); out[2]=uint8_t(p.phop); out[3]=uint8_t(std::lround(p.iid_step*4.f));
     out[4]=uint8_t(p.iid_max); out[5]=uint8_t((p.icc?1u:0u)|(unsigned(std::clamp(p.delay,1,3))<<1)); out[6]=uint8_t(std::clamp(p.first,0,p.nb));
     const uint32_t nj32=uint32_t(nj); std::memcpy(&out[8],&nj32,4);
     out.insert(out.end(),body.begin(),body.end());
@@ -176,11 +178,33 @@ inline std::vector<uint8_t> analyse(const float* lr,size_t ns,const Params& p,St
     return out;
 }
 
+// Hybrid encoder (v0.59): keep the side signal S = (L-R)/2 only below bin kcut, so the stereo core codes real stereo
+// there and PS takes over from the band that starts at kcut. Same sqrt-Hann STFT as the PS (perfect reconstruction
+// with 50 % overlap when nothing is removed).
+inline int bin_of_band(int nb,int b){ int e[NB_MAX+1]; band_edges(nb,e); return e[std::clamp(b,0,nb)]; }
+inline void lowpass_side(float* lr,size_t ns,int kcut){
+    const size_t nh=hops(ns);
+    std::vector<float> s(ns), out(ns+size_t(N),0.f);
+    for(size_t t=0;t<ns;++t) s[t]=0.5f*(lr[2*t]-lr[2*t+1]);
+    std::vector<std::complex<float>> A(NBIN), B(NBIN), z(N);
+    const auto& win=window(); const float inv=1.f/float(N);
+    for(size_t h=0;h<nh;++h){
+        stft2(s.data(),1,ns,h,0,-1,A.data(),B.data());
+        for(int k=0;k<N;++k) z[size_t(k)]=0.f;
+        for(int k=0;k<std::min(kcut,NBIN);++k){ z[size_t(k)]=A[size_t(k)]; if(k>0 && k<N/2) z[size_t(N-k)]=std::conj(A[size_t(k)]); }
+        fft().run(z.data(),true);
+        const int64_t s0=int64_t(h)*H-H;
+        for(int n=0;n<N;++n){ const int64_t t=s0+n; if(t<0 || t>=int64_t(ns)) continue; out[size_t(t)]+=z[size_t(n)].real()*win[size_t(n)]*inv; }
+    }
+    for(size_t t=0;t<ns;++t){ const float m=0.5f*(lr[2*t]+lr[2*t+1]); lr[2*t]=m+out[t]; lr[2*t+1]=m-out[t]; }
+}
+
 // Decoder: upmix of the decoded mono core (interleaved stereo, L = R) in place. Throws on a malformed payload.
 inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){
-    if(pl.size()<size_t(HEADER_BYTES) || pl[0]!=VERSION) throw std::runtime_error("unsupported PS extension");
+    if(pl.size()<size_t(HEADER_BYTES) || (pl[0]!=1 && pl[0]!=2)) throw std::runtime_error("unsupported PS extension");
     Params p; p.nb=pl[1]; p.phop=pl[2]; p.iid_step=float(pl[3])/4.f; p.iid_max=pl[4]; p.icc=(pl[5]&1u)!=0; p.delay=std::clamp(int((pl[5]>>1)&3u),1,3);
     p.first=std::min<int>(pl[6],p.nb);
+    const size_t fb=pl[0]==2? size_t(p.first) : 0;   // version 2: bands below first are not coded
     uint32_t nj32=0; std::memcpy(&nj32,&pl[8],4);
     if(p.nb<2 || p.nb>NB_MAX || p.phop<1 || p.iid_max<1 || p.iid_max>30 || p.iid_step<=0.f) throw std::runtime_error("bad PS extension");
     const size_t nh=hops(ns), nj=pframes(nh,p.phop), nb=size_t(p.nb);
@@ -190,9 +214,9 @@ inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){
     { lx_efx::RangeDec dec; dec.init(pl.data()+HEADER_BYTES,pl.size()-size_t(HEADER_BYTES)); Coder cd; cd.init(p);
       for(size_t j=0;j<nj;++j){
         int below=0;
-        for(size_t b=0;b<nb;++b){ const int d=get(dec,cd.iid[std::min(2,std::abs(below))])-cd.ai; qi[j*nb+b]=std::clamp((j?qi[(j-1)*nb+b]:0)+d,-p.iid_max,p.iid_max); below=d; }
+        for(size_t b=fb;b<nb;++b){ const int d=get(dec,cd.iid[std::min(2,std::abs(below))])-cd.ai; qi[j*nb+b]=std::clamp((j?qi[(j-1)*nb+b]:0)+d,-p.iid_max,p.iid_max); below=d; }
         if(p.icc){ below=0;
-            for(size_t b=0;b<nb;++b){ const int d=get(dec,cd.icc[std::min(2,std::abs(below))])-cd.ac; qc[j*nb+b]=std::clamp((j?qc[(j-1)*nb+b]:0)+d,0,ICC_LEVELS-1); below=d; } }
+            for(size_t b=fb;b<nb;++b){ const int d=get(dec,cd.icc[std::min(2,std::abs(below))])-cd.ac; qc[j*nb+b]=std::clamp((j?qc[(j-1)*nb+b]:0)+d,0,ICC_LEVELS-1); below=d; } }
       } }
     // fixed phase pattern of the decorrelator (deterministic)
     std::vector<std::complex<float>> ph(NBIN);

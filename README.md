@@ -16,7 +16,7 @@ from the current format (v0.56 and newer).
 ## How it compares to Opus
 
 Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 to v0.58 measure the same within ±0.01 at 48–128 kbit/s
-(from 32 kbit/s up, v0.58 produces exactly the same files as v0.56). Diff is LX minus Opus.
+(from 32 kbit/s up, v0.59 produces exactly the same files as v0.56). Diff is LX minus Opus.
 
 | kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -49,15 +49,28 @@ has a pitch pre-filter for that and I don't (yet).
 
 This is where Opus is still better, and I'd rather say it plainly. LX-VOXEL goes down to 16 kbit/s:
 
-- **16–31 kbit/s:** mono core plus parametric stereo. Only the mid channel is coded, and a small parametric stereo
-  layer (about 1–2 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
+- **16–21 kbit/s:** mono core plus parametric stereo (PS). Only the mid channel is coded, and a small parametric
+  stereo layer (about 1–2 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
+- **22–31 kbit/s:** the encoder picks per song between mono + PS and the **hybrid**: real stereo below 2.1 kHz, where
+  it is cheap and carries a lot of the stage, and parametric stereo above (only 0.6–0.8 kbit/s, because PS skips the
+  bands the core already has). Wide songs get the hybrid. The width threshold is −8 dB side-to-mid energy at 22 kbit/s
+  and falls to −14 dB from 26 kbit/s, so at 28 kbit/s almost every stereo song gets the hybrid.
 - **From 32 kbit/s:** the normal stereo core.
 - **Under 16 kbit/s** the encoder refuses.
 
-Why PS all the way up to 31: at these rates I care more about artefacts than about the stage. On six songs at 28 kbit/s
-the mono core is clearly cleaner (LXP "Sauberheit" +3 to +8), but you lose part of the stereo image (LXP "Raum" −7 to
-−16). Both metrics still prefer the stereo core there overall, so if the stage matters to you, use `--stereo`
-(allowed from 25 kbit/s).
+Why not the stereo core below 32: at these rates I care more about artefacts than about the stage, and full stereo
+spends too many bits on the side channel. The hybrid keeps the stage where it matters most and leaves the rest to PS.
+On the 40-song hold set, against mono + PS only (LXP / Zimtohrli MOS):
+
+| kbit/s | mono + PS | hybrid on every song | automatic choice |
+|---:|---:|---:|---:|
+| 21 | 54.96 / 3.346 | 54.76 / 3.172 | (PS) |
+| 22 | 55.46 / 3.428 | 56.12 / 3.317 | +0.44 / −0.004 |
+| 24 | 56.22 / 3.533 | 58.15 / 3.524 | +1.70 / +0.027 |
+| 28 | 57.06 / 3.648 | 60.68 / 3.799 | +3.34 / +0.152 |
+
+At 21 kbit/s the hybrid loses on 39 of 40 songs in Zimtohrli, so it starts at 22. At 28 kbit/s it is ahead on 37 of
+40. You can force a mode with `--ps`, `--hybrid` (from 20 kbit/s), `--stereo` (from 25 kbit/s) or `--mono`.
 
 Hold set against Opus, measured with v0.57 (mono up to 23, mono + PS at 24–25, stereo core from 26):
 
@@ -71,8 +84,7 @@ Hold set against Opus, measured with v0.57 (mono up to 23, mono + PS at 24–25,
 | 48 | **+5.36** | **+0.113** |
 
 The mono core helped a lot at 16 kbit/s (Zimtohrli +0.46 over the old stereo core, better on all 40 songs), but Opus
-with its speech/music hybrid is simply hard to beat this low. Next thing I want to try is a hybrid: real stereo below
-1–2 kHz, where it is cheap and still carries a lot of the stage, and parametric stereo above.
+with its speech/music hybrid is simply hard to beat this low.
 
 ## How it works (short version)
 
@@ -138,8 +150,9 @@ lxvoxel-dec song.vox song.f32
 - The decoder writes raw 48 kHz stereo float32. To listen to it:
   `ffmpeg -f f32le -ar 48000 -ac 2 -i song.f32 song.wav`
 - `--kbps` is the rate of the whole file, everything included, as a whole number from 16 up.
-- Stereo mode: `--ps` (mono core + parametric stereo, default below 32 kbit/s), `--stereo` (the stereo core, default
-  from 32, allowed from 25) or `--mono`. A mono song (left = right) gets the mono core automatically.
+- Stereo mode: `--ps` (mono core + parametric stereo), `--hybrid` (stereo below 2.1 kHz + PS above, from 20 kbit/s),
+  `--stereo` (the stereo core, default from 32, allowed from 25) or `--mono`. Without an option the encoder picks PS
+  or the hybrid below 32 kbit/s by itself. A mono song (left = right) gets the mono core automatically.
 - `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder usually runs its
   pass 2–3 times (66–77× realtime). `--fbr` adds whole-track probes on top and is slower.
 - `--verify` decodes the finished file once more and checks it against the encoder's own decode.

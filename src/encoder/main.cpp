@@ -647,8 +647,8 @@ static int main_impl(int argc,char**argv){
             << "FLAC input is decoded to 48-kHz stereo float PCM. By default, title, artist,\n"
             << "album, album artist, genre, date, track/disc fields, composer, comments,\n"
             << "copyright, encoder and embedded cover art are copied into the .vox trailer.\n\n"
-            << "RATE is the rate of the whole file in kbit/s, a whole number of at least 16. Below 32 kbit/s the core\n"
-            << "is mono (M = (L+R)/2) and carries parametric stereo (level ratio and correlation per band).\n"
+            << "RATE is the rate of the whole file in kbit/s, a whole number of at least 16. Below 21 kbit/s the core\n"
+            << "is mono (M = (L+R)/2) with parametric stereo; from 22 to 31 wide songs get real stereo below 2.1 kHz.\n"
             << "FLAC at any sample rate (8..384 kHz, mono or stereo) is converted to 48 kHz stereo with LXSRC.\n\n"
             << "output options:\n"
             << "  -o, --output FILE   output .vox path (FLAC default: INPUT.vox)\n"
@@ -658,7 +658,9 @@ static int main_impl(int argc,char**argv){
             << "  --mono       force the mono core (no stereo parameters)\n"
             << "  --ps         force the mono core with parametric stereo\n"
             << "  --stereo     force the stereo core (25 kbit/s or more)\n"
-            << "  Default: mono + PS from 16 to 31 kbit/s, stereo core from 32. Mono songs (L = R) use the mono core.\n\n"
+            << "  --hybrid     stereo core below 2.1 kHz, parametric stereo above (20 kbit/s or more)\n"
+            << "  Default: below 32 kbit/s the encoder picks mono + PS or the hybrid (from 22 kbit/s, by stereo width),\n"
+            << "  from 32 the stereo core. Mono songs (L = R) use the mono core.\n\n"
             << "runtime dispatch:\n"
             << "  --cpu-info           print the selected SSE4.1, AVX2+FMA, or NEON encoder path\n"
             << "  LXVOXEL_FORCE_BASELINE=1 forces the x86 SSE4.1 baseline for diagnostics\n"
@@ -699,6 +701,7 @@ static int main_impl(int argc,char**argv){
         else if(std::strcmp(argv[i],"--mono")==0) lxvoxel_profile::stereo_mode()=1;
         else if(std::strcmp(argv[i],"--ps")==0) lxvoxel_profile::stereo_mode()=2;
         else if(std::strcmp(argv[i],"--stereo")==0) lxvoxel_profile::stereo_mode()=3;
+        else if(std::strcmp(argv[i],"--hybrid")==0) lxvoxel_profile::stereo_mode()=4;
         else if((std::strcmp(argv[i],"-o")==0 || std::strcmp(argv[i],"--output")==0) && i+1<argc)
             explicit_output=path_from_utf8(argv[++i]);
         else if(std::strcmp(argv[i],"--recon")==0 && i+1<argc)
@@ -709,6 +712,8 @@ static int main_impl(int argc,char**argv){
     }
     if(target_kbps!=std::floor(target_kbps))
         throw std::runtime_error("--kbps must be a whole number (e.g. 24, not 24.1)");
+    if(target_kbps<lxvoxel_profile::hybrid_allowed_kbps() && lxvoxel_profile::stereo_mode()==4)
+        throw std::runtime_error("--hybrid needs 20 kbit/s or more; below that LX-VOXEL codes mono + parametric stereo (--ps) or --mono");
     if(target_kbps<lxvoxel_profile::stereo_min_kbps() && lxvoxel_profile::stereo_mode()==3)
         throw std::runtime_error("--stereo needs 25 kbit/s or more; below that LX-VOXEL codes mono + parametric stereo (--ps) or --mono");
 
@@ -741,13 +746,14 @@ static int main_impl(int argc,char**argv){
         for(size_t i=0;i+1<nf;i+=2){ const double l=input.interleaved[i], r=input.interleaved[i+1];
             em+=(l+r)*(l+r); es+=(l-r)*(l-r); }
         input_mono = es<=em*1e-6;
+        lxvoxel_profile::width_db()=float(10.0*std::log10(std::max(es,1e-30)/std::max(em,1e-30)));
         if(input_mono && lxvoxel_profile::stereo_mode()==0) lxvoxel_profile::stereo_mode()=1;
     }
-    if(input.source_rate!=48000 || input.source_channels!=2 || input_mono)
+    if(input.source_rate!=48000 || input.source_channels!=2 || input_mono || (target_kbps<lxvoxel_profile::mono_max_kbps()))
         std::cerr<<"input: "<<input.source_rate<<" Hz, "<<(input.source_channels==1?"mono file":"stereo file")
                  <<(input.source_rate!=48000?", resampled to 48000 Hz (LXSRC)":"")
-                 <<(input_mono?", mono content":"")<<" -> "
-                 <<(lxvoxel_profile::mono()?(lxvoxel_profile::ps()?"mono core + parametric stereo":"mono core"):"stereo core")<<"\n";
+                 <<(input_mono?", mono content":"")<<", stereo width "<<std::lround(lxvoxel_profile::width_db())<<" dB -> "
+                 <<(lxvoxel_profile::mono()?(lxvoxel_profile::ps()?"mono core + parametric stereo":"mono core"):(lxvoxel_profile::hybrid()?"hybrid (stereo core below 2.1 kHz, parametric stereo above)":"stereo core"))<<"\n";
     lxvoxel::metadata::Metadata imported_metadata;
     if(flac_input && import_metadata) imported_metadata=lxvoxel::metadata::read_flac(input_path);
     const size_t ns=nf/2;double dur=double(ns)/48000.0;
@@ -761,6 +767,13 @@ static int main_impl(int argc,char**argv){
         }
         float* x=input.interleaved.data();
         for(size_t t=0;t<ns;++t){ const float m=0.5f*(x[2*t]+x[2*t+1]); x[2*t]=m; x[2*t+1]=m; }
+    }
+    // v0.59 hybrid: PS from the original above 2.1 kHz, the side signal above that is removed before the stereo core.
+    if(lxvoxel_profile::hybrid()){
+        lx_ps::Params pp; pp.first=lxvoxel_profile::hybrid_ps_band();
+        ps_payload=lx_ps::analyse(input.interleaved.data(),ns,pp,&ps_stats);
+        imported_metadata.ext_ps=ps_payload;
+        lx_ps::lowpass_side(input.interleaved.data(),ns,lx_ps::bin_of_band(pp.nb,pp.first));
     }
     const double ps_kbps=8.0*double(ps_payload.size())/std::max(dur,1e-9)/1000.0;
     const float* p=input.interleaved.data();

@@ -2244,7 +2244,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     }
     {
-        if(lxvoxel_profile::mono()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
+        if(lxvoxel_profile::mono() || lxvoxel_profile::hybrid()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
     }
 
 

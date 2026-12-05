@@ -1145,6 +1145,7 @@
         for(long long fi_ll=(long long)beg;fi_ll<(long long)end;++fi_ll){
             const size_t fi=(size_t)fi_ll;
                     const auto&fr=plan[fi];float*l=cL.data()+fr.coeff_off,*r=cR.data()+fr.coeff_off;const bool smode=modes[fi]!=0;
+                    if(lxvoxel_profile::mono() && !smode) throw std::runtime_error("mono core: L/R frame");
             // TNS is not part of the current bitstream.  Quantization reads the
             // transform coefficients in-place; do not materialize the obsolete
             // legacy TNS scratch spectra here.
@@ -1168,6 +1169,7 @@
             // no post-hoc re-projection exists.
             const auto& bw_edges=edges_for(fr.block);
             lx_bwtile::Geom bw_geom{bw_edges.data(),fr.k,int(is_start[fi]),uint8_t(0),uint8_t(0),lx_bwtile::cut_bins(fr.k),g_lattice_family,nullptr};
+            bw_geom.mono=lxvoxel_profile::mono();   // v0.57: mono core, S is never coded
             for(int b=lx_bwtile::HF0;b<ERB_BANDS;++b){
                 const size_t ci=fi*ERB_BANDS+size_t(b);
                 const bool esc=!(hf_hybrid_profile && lowrate_cutoff) || (hf_escape_mode>0 && lowrate_hf_direct[ci]);

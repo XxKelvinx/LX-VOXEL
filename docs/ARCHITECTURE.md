@@ -1,6 +1,6 @@
-# LX-VOXEL architecture (v0.56)
+# LX-VOXEL architecture (v0.57)
 
-This document describes how the codec works in v0.56. It is written from the source code, not from older design
+This document describes how the codec works in v0.56, plus the low-rate mono mode added in v0.57 (section 12). It is written from the source code, not from older design
 notes. Where the code still contains paths that the release profile does not use, they are labelled "legacy" or
 "research". Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`.
 
@@ -316,7 +316,7 @@ Footer                "LXMF", 32 bytes at end of file
 | 0x0100 | variable overlap (v0.46) |
 | 0x0200 | adaptive side information (v0.54) |
 | 0x0400 | step codes and L/R ratios in the side stream (v0.54, only with 0x0200) |
-| 0x0800 | reserved for the mono core of v0.57 (in development; never set by v0.56) |
+| 0x0800 | mono core (v0.57, below 26 kbit/s): all blocks M/S, S carries no coefficients, EFX for one channel |
 | 0xF000 | must be zero |
 
 A v0.56 file at normal rates carries flags 0x0709.
@@ -416,3 +416,22 @@ Decoding is eager: `open` decodes the whole file into memory; read and seek work
 - `LXVOXEL_BITSTREAM_MINOR` in `version.h` (37) is stale; the decoder checks the header minor, 43.
 - The profile was tuned against two full-reference metrics (LXP and Zimtohrli) and informal listening, not a formal
   listening test.
+
+## 12. Low rates: mono core and parametric stereo (v0.57)
+
+Below 26 kbit/s two channels are too expensive, so the encoder switches to a mono core.
+
+- **Mono core (16-25 kbit/s, flag 0x0800).** The encoder forms M = (L+R)/2 and codes every block as M/S with an empty
+  S channel: the tiling geometry has a mono switch, so S costs no coefficients, and EFX runs for one channel only. The
+  decoder copies L to R. Measured on a 32 kbit/s file, a stereo core fed with L = R still spent about 4.2 kbit/s on side
+  information and twice the EFX; the mono core saves all of that.
+- **Parametric stereo (24-25 kbit/s, metadata entry 0x201, `src/ext/ps.hpp`).**
+  - Analysis: STFT with 1024-sample sine windows and hop 512, 20 ERB bands.
+  - Parameters per band: level ratio (2.5 dB steps, +-30 dB) and correlation (8 steps), every 4 hops (43 ms).
+  - Smoothing: triangular time window, hysteresis of 0.25 steps.
+  - Coding: time deltas through an adaptive binary range coder, about 0.8 kbit/s.
+  - Upmix in the decoder (`apply_ps` in `src/decoder/dispatch.cpp`): L = aM + bD, R = (2-a)M - bD, so L + R = 2M
+    stays exact. D is M three hops earlier with a fixed phase sequence, never louder than M.
+- **Limits.** The encoder refuses rates below 16 kbit/s. From 26 kbit/s up nothing changes: the output is bit-identical
+  to v0.56. Decoders before v0.57 reject mono-core files.
+

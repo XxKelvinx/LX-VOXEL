@@ -200,7 +200,11 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
         throw std::runtime_error("unsupported VOX profile: decoder accepts current bitstream only");
     if(vh.header_bytes!=sizeof(vox_beta::Header)) throw std::runtime_error("unsupported VOX header size");
     if(vh.superframe_frames!=vox_beta::SUPERFRAME_FRAMES) throw std::runtime_error("unsupported VOX superframe geometry");
-    if((vh.flags & 0xf800u)!=0 || (vh.flags & 0x0600u)==0x0400u) throw std::runtime_error("unsupported VOX extension flags");
+    if((vh.flags & 0xf000u)!=0 || (vh.flags & 0x0600u)==0x0400u) throw std::runtime_error("unsupported VOX extension flags");
+    // v0.57: flag 0x0800 = mono core. Every frame is M/S and S carries no coordinates (lx_bwtile::Geom::mono); EFX codes
+    // one channel and R is a copy of L after it. Parametric stereo, if any, is applied after the decode (ext/ps.hpp).
+    const bool mono_core=(vh.flags & 0x0800u)!=0;
+    lx_fill::state().nch=mono_core?1:2;
     // v0.54: flag 0x0200 = adaptive side information (ext/sidecoder.hpp): one range-coded stream per superframe
     // replaces the control bytes, the block planes and the SFC payload, and the superframe header is shorter.
     // Flag 0x0400 (with 0x0200): the step codes and L/R step ratios are in that stream too, no rANS streams for them.
@@ -665,6 +669,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
             };
             {
                 lx_bwtile::Geom g{edge.data(),k,istart_dec,sfd.mask,uint8_t(0),lx_bwtile::cut_bins(k),lat_fam,nullptr};
+                g.mono=mono_core;
                 lx_bwtile::Cpm cpm{};
                 if(cfd.on){
                     const int cb_=cfd.anchor?(lx_sfc::SFC_FIRST_BAND+int(cfd.band)):cpm_pred_band;
@@ -1017,6 +1022,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
             const auto t_fill0=std::chrono::steady_clock::now();
 #endif
             lx_fill::state().process(cL.data(),cR.data(),k,coded,edge.data(),ERB_BANDS,nf_delta.data(),direct_debias_gain_l.data(),direct_debias_gain_r.data(),fi,zh_l.data(),zh_r.data());
+            if(mono_core) std::copy(cL.begin(),cL.begin()+k,cR.begin());   // v0.57: R = L (EFX filled L only)
 
 #if defined(LXVOXEL_RESEARCH_ENV)
             lx_fill::fill_seconds()+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_fill0).count();

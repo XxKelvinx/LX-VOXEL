@@ -13,6 +13,24 @@
 // 96/128/160; they were not measured themselves.
 namespace lxvoxel_profile {
 inline float& kbps() noexcept { static float k=0.f; return k; }
+// v0.57 low-rate mode below 48 kbit/s: mono core (header flag 0x0800, M = (L+R)/2, no S channel) from 16 kbit/s, plus
+// parametric stereo (trailer entry 0x201, src/ext/ps.hpp) from ps_min_kbps(). The encoder refuses rates below min_kbps().
+// At and above mono_max_kbps() nothing changes (bit-exact with v0.56). The task asked for mono up to 40..48; the
+// measurement put the switch at 26 (see README, v0.57).
+inline float min_kbps() noexcept { return 16.f; }
+inline float mono_max_kbps() noexcept {
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(const char* e=std::getenv("LX_MONO_MAX")) return float(std::atof(e));
+#endif
+    return 26.f; }   // measured (dev, 24 songs): mono + PS ahead of the stereo core at 24 in Zimtohrli (+0.11 MOS, LXP -4.2),
+                     // behind at 28 in both (-0.15 / -6.9) and at 32 / 40 clearly; the Zimtohrli difference crosses zero at 25.7
+inline float ps_min_kbps() noexcept {
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(const char* e=std::getenv("LX_PS_MIN")) return float(std::atof(e));
+#endif
+    return 24.f; }
+inline bool mono() noexcept { return kbps()>0.f && kbps()<mono_max_kbps(); }
+inline bool ps() noexcept { return mono() && kbps()>=ps_min_kbps(); }
 // Low-rate profile (v0.44, measured at 32/48 kbps on the 10-item main set + 20-item holdout):
 // FEAR-TCQ RD mode 6, no utility EQ tilt, TCQ lambda 0, transient threshold x3, LF tilt 1,
 // plus the EFX energy-fill extension (src/ext/efx.hpp) whose side info is budgeted from the

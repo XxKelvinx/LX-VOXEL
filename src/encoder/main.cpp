@@ -1,5 +1,6 @@
 #include "research/tns.hpp"
 #include "ext/efx.hpp"
+#include "ext/ps.hpp"
 #include "decoder/decoder_core.hpp"
 
 #include <array>
@@ -1856,6 +1857,8 @@ static int main_impl(int argc,char**argv){
             << "FLAC input is decoded to 48-kHz stereo float PCM. By default, title, artist,\n"
             << "album, album artist, genre, date, track/disc fields, composer, comments,\n"
             << "copyright, encoder and embedded cover art are copied into the .vox trailer.\n\n"
+            << "RATE is the rate of the whole file in kbit/s, at least 16. Below 26 kbit/s the core is mono\n"
+            << "(M = (L+R)/2); from 24 kbit/s it carries parametric stereo (level ratio and correlation per band).\n\n"
             << "output options:\n"
             << "  -o, --output FILE   output .vox path (FLAC default: INPUT.vox)\n"
             << "  --recon FILE        optional reconstructed stereo float32 output\n"
@@ -1883,6 +1886,9 @@ static int main_impl(int argc,char**argv){
     if(argc>3 && std::strcmp(argv[2],"--kbps")==0){ target_kbps=std::stof(argv[3]); argi=4; }
     else if(argc>2 && argv[2][0]!='-'){ bpc=std::stof(argv[2]); argi=3; }
     lxvoxel_profile::kbps()=target_kbps;
+    // v0.57: below 48 kbit/s the core is mono; it needs at least 16 kbit/s.
+    if(target_kbps>0.f && target_kbps<lxvoxel_profile::min_kbps())
+        throw std::runtime_error("bit rate below 16 kbit/s: LX-VOXEL needs at least 16 kbit/s (mono core)");
 
     // Fast FBR is intentionally the product default.  Exact FBR is an explicit
     // luxury option for offline encodes where tighter final-rate convergence is
@@ -1958,6 +1964,30 @@ static int main_impl(int argc,char**argv){
     lxvoxel::metadata::Metadata imported_metadata;
     if(flac_input && import_metadata) imported_metadata=lxvoxel::metadata::read_flac(input_path);
     const size_t ns=nf/2;double dur=double(ns)/48000.0;
+    // v0.57 low-rate mode: parametric stereo from the original, then the core gets M = (L+R)/2 in both channels.
+    std::vector<uint8_t> ps_payload; lx_ps::Stats ps_stats;
+    if(lxvoxel_profile::mono()){
+        if(lxvoxel_profile::ps()){
+            lx_ps::Params pp;
+#if defined(LXVOXEL_RESEARCH_ENV)
+            if(const char* q=std::getenv("LX_PS_NB")) pp.nb=std::atoi(q);
+            if(const char* q=std::getenv("LX_PS_PHOP")) pp.phop=std::atoi(q);
+            if(const char* q=std::getenv("LX_PS_STEP")) pp.iid_step=float(std::atof(q));
+            if(const char* q=std::getenv("LX_PS_IIDMAX")) pp.iid_max=std::atoi(q);
+            if(const char* q=std::getenv("LX_PS_ICC")) pp.icc=std::atoi(q)!=0;
+            if(const char* q=std::getenv("LX_PS_DELAY")) pp.delay=std::atoi(q);
+            if(const char* q=std::getenv("LX_PS_HYST")) pp.hyst=float(std::atof(q));
+            if(const char* q=std::getenv("LX_PS_TSM")) pp.tsm=float(std::atof(q));
+            if(const char* q=std::getenv("LX_PS_FSM")) pp.fsm=float(std::atof(q));
+            if(const char* q=std::getenv("LX_PS_FIRST")) pp.first=std::atoi(q);
+#endif
+            ps_payload=lx_ps::analyse(input.interleaved.data(),ns,pp,&ps_stats);
+            imported_metadata.ext_ps=ps_payload;
+        }
+        float* x=input.interleaved.data();
+        for(size_t t=0;t<ns;++t){ const float m=0.5f*(x[2*t]+x[2*t+1]); x[2*t]=m; x[2*t+1]=m; }
+    }
+    const double ps_kbps=8.0*double(ps_payload.size())/std::max(dur,1e-9)/1000.0;
     const bool pitch_enabled=[](){const char* q=::lxvoxel_release_env("LX_PITCH");return !q || std::atoi(q)!=0;}();
     lx_pitch::Schedule pitch_schedule;
     std::vector<uint8_t> pitch_payload;
@@ -2021,6 +2051,7 @@ static int main_impl(int argc,char**argv){
         if(!efx_on || tc.v2<1) tc.lo=99;
     }
     if(efx_on) target_kbps=std::max(4.f,target_kbps-efx_budget);
+    if(!ps_payload.empty()) target_kbps=std::max(4.f,target_kbps-float(ps_kbps));   // v0.57: the PS trailer is exact and known
     float encode_target_kbps=target_kbps;
     if(const char* q=::lxvoxel_release_env("LX_FBR_ENCODE_TARGET")) encode_target_kbps=float(std::atof(q));
     double probe0_kbps=0.0,probe1_kbps=0.0;
@@ -2066,7 +2097,7 @@ static int main_impl(int argc,char**argv){
         (void)encode(p,ns,bpc,nullptr,&pilot,encode_target_kbps,target_kbps,size_t(startup_pilot_sfs),0.0,0.0,&startup_pilot,nullptr);
     }
     if(const char* dbg=::lxvoxel_release_env("LX_DEBUG_PILOT")){ if(std::atoi(dbg)!=0){ double pp=0,pe=0,po=0; for(double x:startup_pilot.packet_bits)pp+=x; for(double x:startup_pilot.entropy_bits)pe+=x; for(double x:startup_pilot.overhead_bits)po+=x; std::cout<<"pilot_packet_bits="<<pp<<" pilot_entropy_bits="<<pe<<" pilot_overhead_bits="<<po<<" "; }}
-    std::unique_ptr<vox_beta::Writer> vw; auto make_writer=[&](){ if(vox_path){vw=std::make_unique<vox_beta::Writer>(ns,float(bd),0);vw->set_lattice_family(g_lattice_family);vw->set_metadata(imported_metadata);if(pitch_enabled)vw->set_pitch_payload(pitch_payload);} };
+    std::unique_ptr<vox_beta::Writer> vw; auto make_writer=[&](){ if(vox_path){vw=std::make_unique<vox_beta::Writer>(ns,float(bd),0);vw->set_lattice_family(g_lattice_family);if(lxvoxel_profile::mono())vw->set_mono();vw->set_metadata(imported_metadata);if(pitch_enabled)vw->set_pitch_payload(pitch_payload);} };
     uint64_t vox_bytes=0, efx_bytes=0; size_t efx_frames=0; uint64_t efx_syms=0;
     int top100=0, top_att0=-1, top_att1=-1;   // v0.51 blind extension above the coded range
     int floor64=lxvoxel_profile::efx_floor_level64(); float floor_fmin=lxvoxel_profile::efx_floor_fmin_hz();   // v0.51 floor fill
@@ -2162,7 +2193,7 @@ static int main_impl(int argc,char**argv){
             const size_t used=lx_efx::control().pos;
             auto ext=lx_efx::end_analyse();
             if(used!=efx_frames) throw std::runtime_error("EFX analysis frame mismatch");
-            auto md=imported_metadata; md.ext_efx=ext; efx_bytes=ext.size();
+            auto md=imported_metadata; md.ext_efx=ext; efx_bytes=ext.size()+ps_payload.size();   // v0.57: the PS trailer counts like EFX
             vw->set_metadata(md);
             vox_bytes=vw->write(*vox_path);
 #if defined(LXVOXEL_RESEARCH_ENV)
@@ -2170,6 +2201,7 @@ static int main_impl(int argc,char**argv){
 #endif
             // self-check: the stand-alone decode path (trailer -> range decoder) must reproduce pass 2 bit-exactly
             if(verify_efx){ lxvoxel::DecodedAudio chk; (void)lxvoxel::decode_file(*vox_path,chk);
+              if(!ps_payload.empty()){ dec.metadata.ext_ps=ps_payload; lxvoxel::apply_ps(dec); }   // v0.57: same upmix code as decode_file
               if(chk.pcm.size()!=dec.pcm.size() || std::memcmp(chk.pcm.data(),dec.pcm.data(),dec.pcm.size()*sizeof(float))!=0)
                   throw std::runtime_error("EFX self-check failed: decoder output differs from encoder analysis"); }
 #if defined(LXVOXEL_RESEARCH_ENV)
@@ -2287,7 +2319,7 @@ static int main_impl(int argc,char**argv){
              <<" spectral_MSE="<<(r.mse/_dims)<<" spectral_SNR_dB="<<10*std::log10(r.energy/r.mse)
              <<" rans_ns_per_symbol="<<(r.entropy_symbols?r.entropy_ns/double(r.entropy_symbols):0.0)
              <<" rans_symbols="<<r.entropy_symbols<<" pitch_side_bits="<<(pitch_enabled?8ull*pitch_payload.size():0ull)
-             <<" top_att="<<top_att0<<"/"<<top_att1<<" floor64="<<floor64<<" efx_frames="<<efx_frames<<" efx_symbols="<<efx_syms<<" efx_kbps="<<8.0*double(efx_bytes)/dur/1000.0<<(vox_bytes?" vox_kbps=":"")<<(vox_bytes?8.0*double(vox_bytes)/dur/1000.0:0.0)<<"\n";
+             <<" top_att="<<top_att0<<"/"<<top_att1<<" floor64="<<floor64<<" efx_frames="<<efx_frames<<" efx_symbols="<<efx_syms<<" efx_kbps="<<8.0*double(efx_bytes)/dur/1000.0<<" mono="<<int(lxvoxel_profile::mono())<<" ps_kbps="<<ps_kbps<<" ps_frames="<<ps_stats.frames<<" ps_iid_bits="<<ps_stats.iid_bits<<" ps_icc_bits="<<ps_stats.icc_bits<<(vox_bytes?" vox_kbps=":"")<<(vox_bytes?8.0*double(vox_bytes)/dur/1000.0:0.0)<<"\n";
     return 0;
 }
 

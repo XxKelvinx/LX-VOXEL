@@ -6,6 +6,7 @@
 //   band b, channel ch is direct  <=>
 //       !(b >= HF0 && SFC(b))                      (SFC/CPM own their bands)
 //    && !(ch == 1 && IS enabled && b >= istart)    (intensity bands: one channel)
+//    && !(ch == 1 && mono core)                     (v0.57, header flag 0x0800: S is never coded)
 //    && (edge[b] < cut(k) || escape(b))            (bands above 16.59 kHz: AC unless escaped)
 // Direct bins are gathered per channel in two segments, [0,HF0) and [HF0,48),
 // so SFC decisions never re-tile the low segment.  Each segment of n
@@ -35,6 +36,7 @@ struct Geom {
     int fam;              // lattice family (lx_lattice::Family)
     const int32_t* key;   // per-band step key (scale code, L/R offset); null: one key
     const uint8_t* tfam=nullptr; // encoder: [ch*KMAX+bin] tile codebook (0 = L_m, 1 = 2 D_N)
+    bool mono=false;      // v0.57, header flag 0x0800: mono core, channel 1 (S) carries no coordinates at all
 };
 
 // Union codebook per tile (BW streams, m >= 2): the Barnes-Wall tile L_m or the
@@ -61,7 +63,7 @@ inline int segments(const Geom& g,int (*seg)[2]){
 inline bool is_cut(const Geom& g,int b){ return b>=HF0 && g.edge[b]>=g.cut; }
 inline bool is_direct(const Geom& g,int b,int ch){
     if(b>=HF0 && ((g.sfc_mask>>(b-HF0))&1u)) return false;
-    if(ch==1 && b>=g.istart) return false;
+    if(ch==1 && (g.mono || b>=g.istart)) return false;
     if(is_cut(g,b) && !((g.esc_mask>>(b-HF0))&1u)) return false;
     return true;
 }

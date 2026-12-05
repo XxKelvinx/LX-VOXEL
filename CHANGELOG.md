@@ -4,6 +4,23 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.57 (2026-12-05)
+
+- New mode below 26 kbit/s: **mono core**. The encoder codes M = (L+R)/2 only (header flag 0x0800: all blocks M/S, the
+  S channel carries no coefficients, EFX for one channel). The decoder outputs L = R.
+- From 24 kbit/s the mono core gets **parametric stereo** (metadata entry 0x201, `src/ext/ps.hpp`): STFT 1024/512,
+  20 ERB bands, per band a level ratio (2.5 dB steps) and a correlation (8 steps) every 43 ms, smoothed with a
+  triangular window and hysteresis, time-delta coded with an adaptive range coder (about 0.8 kbit/s). Upmix keeps
+  L + R = 2M; the decorrelated part is M three hops earlier with a fixed phase sequence.
+- Minimum rate 16 kbit/s; below that the encoder refuses.
+- From 26 kbit/s up, encoder output is bit-identical to v0.56 (55 of 55 test files), and the decoder reads old files
+  unchanged. Old decoders reject mono-core files (unknown flag 0x0800).
+- Hold vs Opus (LXP / MOS): 16 −5.20 / −0.667, 24 −3.52 / −0.380, 28 +0.77 / −0.287, 32 +1.02 / −0.180,
+  40 +1.03 / −0.114. Against v0.56: 16 kbit/s +0.12 / +0.462 (MOS better on 40 of 40 songs), 24 kbit/s
+  −4.04 / +0.100. The switch point 26 kbit/s is where mono + PS and the stereo core cross in Zimtohrli.
+- Tried and dropped: mono + PS at 28–40 kbit/s (−6.7 to −10.5 LXP against the stereo core), a hybrid with real S below
+  2–6 kHz plus PS above (emulated, still behind the stereo core at 32 kbit/s).
+
 ## v0.56 (2026-12-04)
 
 - Fixed a decode mismatch between CPU paths. A file encoded on the AVX2 path and decoded on the SSE4.1 path (or the

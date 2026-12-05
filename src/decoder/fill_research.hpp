@@ -88,6 +88,7 @@ struct State {
     int gate=0, group=4, crit=0;
     // history (long frames only)
     int hk=0; int nhist=0;
+    int nch=2;   // v0.57: channels that EFX analyses and codes (1 = mono core, header flag 0x0800)
     std::vector<float> h1[2], h2[2], h3[2], w1[2], w2[2], w3[2], pe[2];
     std::array<float,64> relE[2]{}, relX[2]{};   // reliability per ERB band: prediction error / energy on non-zero coeffs
     // oracle
@@ -229,6 +230,7 @@ struct State {
         int nTypeF=-1;   // noise map mode 2: kind of noise of this frame, coded at its first use
         uint8_t comask[32]{};   // noise map mode 4: grain positions shared by all bands of the frame
         for(int c=0;c<2;++c){
+            if(c>=nch) break;   // v0.57 mono core (nch 1): only L is analysed / coded, the decoder copies it to R
             const float* g=c?gr:gl;
             for(int gi=0;gi<ngroups;++gi){
                 const int b0=gi*group, b1=std::min(nb,b0+group);
@@ -343,7 +345,7 @@ struct State {
                                 int t=0;
                                 if(xmode==lx_efx::ANALYSE && m3){   // mean kurtosis of the original's band envelope (DCT-IV of 16 bins)
                                     const int i0=std::max(0,int(effill/hz)); double ks=0; int kn=0; float yi[16], yo[16];
-                                    for(int cc=0;cc<2;++cc) for(int lo=i0;lo+16<=coded;lo+=16){ int n=0; for(int i=lo;i<lo+16;++i) n+=hole[cc][size_t(i)];
+                                    for(int cc=0;cc<nch;++cc) for(int lo=i0;lo+16<=coded;lo+=16){ int n=0; for(int i=lo;i<lo+16;++i) n+=hole[cc][size_t(i)];
                                         if(n<8) continue; for(int i=0;i<16;++i) yi[i]=O[cc][lo+i]; dct4(yi,yo,16);
                                         double m2=0,m4=0; for(int i=0;i<16;++i){ const double e=double(yo[i])*yo[i]; m2+=e; m4+=e*e; }
                                         if(m2>1e-30){ m2/=16; m4/=16; ks+=m4/(m2*m2); ++kn; } }
@@ -351,7 +353,7 @@ struct State {
                                     t= kn>0 && ks/kn>kthr3 ? 1 : 0;
                                 } else if(xmode==lx_efx::ANALYSE){   // mean normalised kurtosis of the original in the holes above fillmin
                                     const int i0=std::max(0,int(effill/hz)); double ks=0; int kn=0;
-                                    for(int cc=0;cc<2;++cc) for(int lo=i0;lo<coded;lo+=16){ const int hi=std::min(coded,lo+16); double m2=0,m4=0; int n=0;
+                                    for(int cc=0;cc<nch;++cc) for(int lo=i0;lo<coded;lo+=16){ const int hi=std::min(coded,lo+16); double m2=0,m4=0; int n=0;
                                         for(int i=lo;i<hi;++i) if(hole[cc][size_t(i)]){ const double e=double(O[cc][i])*O[cc][i]; m2+=e; m4+=e*e; ++n; }
                                         if(n>=6 && m2>1e-30){ m2/=n; m4/=n; ks+=m4/(m2*m2); ++kn; } }
                                     static const double kthr=envf("LX_NMAP_KURT",6.f);

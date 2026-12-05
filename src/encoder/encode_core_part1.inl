@@ -2462,7 +2462,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
     }
     {   // research: stereo-mode statistics / override (1 = all M/S, 2 = all L/R). Encoder-only.
         static const int force=[](){const char* p=::lxvoxel_release_env("LX_FORCE_STEREO");return p?std::atoi(p):0;}();
-        if(force==1) for(auto& m:modes) m=uint8_t(StereoMode::MS);
+        if(force==1 || lxvoxel_profile::mono()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
         if(force==2) for(auto& m:modes) m=uint8_t(StereoMode::LR);
         if(std::getenv("LX_STEREO_STATS")){ size_t ms=0; for(auto m:modes) ms+=(m==uint8_t(StereoMode::MS)); std::fprintf(stderr,"stereo MS frames %zu / %zu\n",ms,modes.size()); }
     }

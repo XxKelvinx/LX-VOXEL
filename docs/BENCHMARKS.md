@@ -197,8 +197,27 @@ as two independent mono channels.
 
 At 32 kbit/s LX-VOXEL is behind Opus in LXP on two of the six songs (REDMIST and Cutting Crew).
 
-A mono core with parametric stereo for 16–47 kbit/s is in development. It is not part of any released version and has
-no published measurements yet.
+### v0.57: mono core and parametric stereo
+
+v0.57 codes 16–25 kbit/s with a mono core (parametric stereo from 24 kbit/s) and keeps the stereo core from 26 kbit/s
+up. Hold set, 40 songs, LX-VOXEL minus Opus (`bench/results/verify_v057.txt`):
+
+| kbit/s | Mode | LXP diff | Zimtohrli MOS diff | vs v0.56 (LXP / MOS) |
+|---:|---|---:|---:|---:|
+| 16 | mono | −5.20 | −0.667 | +0.12 / +0.462 |
+| 24 | mono + PS | −3.52 | −0.380 | −4.04 / +0.100 |
+| 28 | stereo core | +0.77 | −0.287 | identical |
+| 32 | stereo core | +1.02 | −0.180 | identical |
+| 40 | stereo core | +1.03 | −0.114 | identical |
+| 48 | stereo core | +5.36 | +0.113 | identical |
+
+LXP and Zimtohrli disagree about mono + PS: Zimtohrli prefers it up to about 26 kbit/s, LXP prefers the stereo core
+from about 17 kbit/s. The switch point follows Zimtohrli. Mono + PS forced at 28 / 32 / 40 kbit/s would lose
+6.7 / 8.4 / 10.5 LXP and 0.14 / 0.28 / 0.40 MOS against the stereo core.
+
+Stress cases at 24 kbit/s (LXP / MOS, mono + PS against the stereo core): two unrelated channels 44.1 / 2.64 against
+38.7 / 2.05, panned sources 51.5 / 3.10 against 49.8 / 2.63, very wide stereo (S +9 dB) 42.5 / 2.81 against
+59.7 / 3.39. Very wide material is the weak case of parametric stereo, as expected.
 
 ## Known weak spots
 

@@ -196,7 +196,7 @@ uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadat
     if (metadata.text.size() > max_entries) throw std::runtime_error("too many metadata fields");
 
     BlockHeader block_header;
-    block_header.entry_count = uint32_t(metadata.text.size()) + (metadata.has_cover ? 1U : 0U) + (metadata.ext_efx.empty() ? 0U : 1U);
+    block_header.entry_count = uint32_t(metadata.text.size()) + (metadata.has_cover ? 1U : 0U) + (metadata.ext_efx.empty() ? 0U : 1U) + (metadata.ext_ps.empty() ? 0U : 1U);
     std::vector<uint8_t> block;
     block.reserve(sizeof(BlockHeader) + metadata.text.size() * 32U
         + (metadata.has_cover ? metadata.cover.data.size() + sizeof(CoverHeader) + 64U : 0U));
@@ -251,6 +251,17 @@ uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadat
         entry.byte_count = uint32_t(metadata.ext_efx.size());
         append_pod(block, entry);
         block.insert(block.end(), metadata.ext_efx.begin(), metadata.ext_efx.end());
+    }
+
+    if (!metadata.ext_ps.empty()) {
+        if (metadata.ext_ps.size() > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("PS extension is too large");
+        EntryHeader entry;
+        entry.type = uint16_t(Field::ext_ps);
+        entry.flags = 0;
+        entry.byte_count = uint32_t(metadata.ext_ps.size());
+        append_pod(block, entry);
+        block.insert(block.end(), metadata.ext_ps.begin(), metadata.ext_ps.end());
     }
 
     if (block.size() > max_metadata_bytes) throw std::runtime_error("metadata block exceeds 128 MiB");
@@ -320,6 +331,8 @@ Metadata read_vox(const std::filesystem::path& path,
             const Field field = Field(entry.type);
             if (field == Field::ext_efx && (entry.flags & 1U) == 0U) {
                 parsed.ext_efx.assign(cursor, entry_end);
+            } else if (field == Field::ext_ps && (entry.flags & 1U) == 0U) {
+                parsed.ext_ps.assign(cursor, entry_end);
             } else if ((entry.flags & 1U) != 0U && field != Field::cover_art) {
                 parsed.text.push_back({field,
                     std::string(reinterpret_cast<const char*>(cursor), entry.byte_count)});

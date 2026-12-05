@@ -38,7 +38,7 @@ struct Header {
     // future bitstream revision may assign semantics explicitly.
     uint16_t flags = 1; // bit0 = beta/unstable, bits1..3 = lattice family (v0.41: BW,D,Z,PL,TCQ), bit8 = variable overlap (v0.46),
                         // bit9 = adaptive side information (v0.54), bit10 = step codes and L/R ratios in the side stream
-                        // (v0.54, only with bit9), bits11..15 reserved
+                        // (v0.54, only with bit9), bit11 = mono core (v0.57), bits12..15 reserved
     uint64_t total_samples_per_channel = 0;
     uint32_t frame_count = 0;
     uint16_t erb_bands = ERB_BANDS;
@@ -155,6 +155,10 @@ public:
     // v0.54, flag 0x0400 (only together with 0x0200): the step codes and the L/R step ratios are part of the side
     // stream as well; scale_rans and lr_rans are empty.
     void set_side_steps(){hdr_.flags=uint16_t(hdr_.flags|0x0400u);}
+    // v0.57, flag 0x0800: mono core (below 48 kbit/s). Every frame is M/S, the S channel carries no coordinates, EFX codes
+    // one channel; the decoder outputs L = R. Optional parametric stereo in the trailer (entry 0x201, ext/ps.hpp).
+    void set_mono(){hdr_.flags=uint16_t(hdr_.flags|0x0800u);}
+    bool mono() const {return (hdr_.flags&0x0800u)!=0;}
     bool side_steps() const {return (hdr_.flags&0x0400u)!=0;}
     void set_metadata(lxvoxel::metadata::Metadata metadata){metadata_=std::move(metadata);}
     void set_pitch_payload(std::vector<uint8_t> payload){pitch_payload_=std::move(payload);}

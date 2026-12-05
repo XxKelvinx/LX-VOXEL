@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.56.0 LANGUAGES CXX)
+project(LX_VOXEL VERSION 0.57.0 LANGUAGES CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)

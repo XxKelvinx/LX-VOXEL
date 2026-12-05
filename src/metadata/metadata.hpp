@@ -25,7 +25,8 @@ enum class Field : uint16_t {
     copyright = 13,
     encoder = 14,
     cover_art = 0x100,
-    ext_efx = 0x200   // binary: low-rate energy-fill extension (see src/ext/efx.hpp)
+    ext_efx = 0x200,  // binary: low-rate energy-fill extension (see src/ext/efx.hpp)
+    ext_ps = 0x201    // binary: parametric stereo of the mono core (v0.57, see src/ext/ps.hpp)
 };
 
 struct TextEntry {
@@ -49,6 +50,7 @@ struct Metadata {
     CoverArt cover;
     bool has_cover = false;
     std::vector<uint8_t> ext_efx;   // empty = not present
+    std::vector<uint8_t> ext_ps;    // v0.57, empty = not present
     uint64_t audio_bytes = 0;
     uint32_t average_bitrate_bps = 0;
 

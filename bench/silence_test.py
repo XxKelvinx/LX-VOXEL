@@ -50,7 +50,7 @@ jobs = [(b, name, r) for b in builds for name in items for r in rates]
 def one(job):
     b, name, r = job
     d = os.path.join(d0, name)
-    base = os.path.join(tmp, f"{b}_{name}_{r}")
+    base = os.path.join(tmp, f"{os.path.basename(b)}_{name}_{r}")
     p = subprocess.run([os.path.join(WORK, b, "lxvoxel-enc.exe"), os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".vox"], capture_output=True, text=True, timeout=900)
     if p.returncode != 0:
         return None

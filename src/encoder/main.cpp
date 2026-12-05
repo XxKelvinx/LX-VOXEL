@@ -747,6 +747,7 @@ static int main_impl(int argc,char**argv){
             em+=(l+r)*(l+r); es+=(l-r)*(l-r); }
         input_mono = es<=em*1e-6;
         lxvoxel_profile::width_db()=float(10.0*std::log10(std::max(es,1e-30)/std::max(em,1e-30)));
+        lxvoxel_profile::tonality_db()=lx_ps::tonality_db(input.interleaved.data(),nf/2);
         if(input_mono && lxvoxel_profile::stereo_mode()==0) lxvoxel_profile::stereo_mode()=1;
     }
     if(input.source_rate!=48000 || input.source_channels!=2 || input_mono || (target_kbps<lxvoxel_profile::mono_max_kbps()))

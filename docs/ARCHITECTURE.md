@@ -122,6 +122,13 @@ their psychoacoustic statistics are kept from the first transform. The release p
 Stream boundaries always use the 128-sample transition. One bit per frame signals a long transition at its right
 boundary.
 
+**Tonal overlap (v0.60).** Before coding, the encoder measures the tonality of the whole file: -10 log10 of the
+spectral flatness of the mid signal between 100 Hz and 4 kHz (1024-sample frames, hop 1024), averaged in dB with the
+frame power as weight, frames more than 60 dB below the loudest left out (`lx_ps::tonality_db`). Noise gives about
+2.5 dB, music 5 to 16 dB, sustained synthetic tones 19 dB and more. From 18 dB the long transition doubles to 1024
+samples (half-overlap 512, a full sine window with no flat part). The header field and the decoder were already able
+to carry it.
+
 ## 3. Psychoacoustics (FEAR) and global allocation (FBR)
 
 **Masking threshold.** Per frame and channel, 48 band energies are spread with a symmetric, level-independent kernel

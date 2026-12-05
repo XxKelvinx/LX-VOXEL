@@ -4,6 +4,22 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.60 (2026-12-05)
+
+- Long overlap for very tonal files: the encoder measures the tonality of the whole file (spectral flatness of the
+  mid signal between 100 Hz and 4 kHz, power-weighted mean in dB). From 18 dB the transition between two stationary
+  1024-blocks is 1024 samples long (half-overlap 512) instead of 512. Attacks keep the 128-sample transition.
+- Reason: on plucked tones at 160 kbit/s the noise below 1 kHz was audibly modulated (heard against Opus 192). With
+  the long transition the modulation is gone by ear. LXP at 160 kbit/s: plucked tones 86.6 -> 94.3, sawtooth lead
+  85.7 -> 95.4.
+- Music measures 5 to 16 dB and stays bit-identical to v0.59 (hold set, dev set, whole songs). Sawtooth bass (17.1 dB)
+  stays below the threshold on purpose: it loses MOS at 48 kbit/s with the long transition.
+- Encoder only, bitstream unchanged: the half-overlap was already stored in the header (`reserved[1]`, up to 512).
+- Checked and left as they are: 384-sample blocks (hold set, 48 / 96 / 160 kbit/s: LXP -0.03 / -0.05 / -0.03,
+  MOS -0.002 / -0.001 / 0.000) and forward masking as the cause of the modulation (switching it off changes LXP by
+  less than 0.7). Long transitions between stationary blocks against 128 everywhere: LXP +0.28 / +0.33 / +0.25,
+  MOS +0.016 / +0.004 / +0.001, MOS lower on none of the 40 songs.
+
 ## v0.59 (2026-12-05)
 
 - New stereo mode **hybrid** (`--hybrid`, from 20 kbit/s): the stereo core is forced to M/S and the side channel is

@@ -90,8 +90,8 @@ with its speech/music hybrid is simply hard to beat this low.
 
 - **Transform.** An adaptive MDCT with block sizes of 1024, 768 and 512 samples (the format also has 384, but the
   encoder only uses it at the very end of a file right now). The overlap is short (128 samples) around transients and
-  grows to 512 between stationary blocks. Short overlap keeps pre-echo tight, long
-  overlap keeps tonal sounds clean.
+  grows to 512 between stationary blocks (1024 in very tonal files, since v0.60). Short overlap keeps pre-echo
+  tight, long overlap keeps tonal sounds clean.
 - **FEAR** (Fast Ear Auditory Rate-Model) is the psychoacoustic model. It works out how much noise each band can hide,
   including the masking that lingers after loud hits.
 - **FBR** (FEAR Bit Rate) takes those numbers for the *whole file* and water-fills the bit budget across it. The file

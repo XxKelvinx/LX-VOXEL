@@ -236,6 +236,26 @@ excerpts (30 s) from the listening samples, averages:
 More PS bits at 28 kbit/s (same six songs): time grid 21 ms 3.4 kbit/s Raum 77.9; 11 ms 4.8 kbit/s 78.6; 32 bands
 3.2 kbit/s 77.4; everything finer 7.2 kbit/s 79.8 (MOS 3.587). Without decorrelator 0.7 kbit/s: Raum 74.9, MOS 3.762.
 
+### v0.60: long overlap for very tonal files
+
+Synthetic tonal items, LXP with half-overlap 256 against 512 at 160 kbit/s: plucked tones 86.6 -> 94.3, sawtooth
+lead 85.7 -> 95.4. Below 1 kHz the plucked item had about 2 dB less error with 512 at every stage after the attack
+(SNR 44.0 / 42.0 / 39.0 / 37.5 dB at 0-20 / 20-60 / 60-150 / 150-300 ms, against 42.1 / 39.4 / 37.2 / 35.6 with 256;
+Opus 192: 38.9 / 38.8 / 38.8 / 36.8). Items below the 18 dB threshold that would also gain at 48 / 96 kbit/s (brass
+chords +2.5 / +2.0, voice pulses +2.6 / +2.5 LXP) stay at 256 because sawtooth bass loses 0.18 MOS at 48.
+
+Hold set (40 songs), 128 everywhere (`LX_OVL=0`) against the release overlap:
+
+| kbit/s | LXP | songs better / worse | MOS | songs better / worse |
+|---:|---:|---:|---:|---:|
+| 48 | 75.96 -> 76.24 | 25 / 11 | 4.585 -> 4.601 | 35 / 0 |
+| 96 | 89.26 -> 89.59 | 29 / 6 | 4.889 -> 4.893 | 16 / 0 |
+| 160 | 95.56 -> 95.82 | 25 / 13 | 4.974 -> 4.975 | 0 / 0 |
+
+384-sample blocks on (`LX_DISABLE_256=0`), same set: LXP -0.03 / -0.05 / -0.03, MOS -0.002 / -0.001 / 0.000 at
+48 / 96 / 160 kbit/s. Synthetic attacks after silence at 64 kbit/s, error in the 15 ms before the attack relative to
+the attack level: LX -56.7 dB, with 384-blocks -57.6 dB, Opus -49.0 dB. No pre-echo audible in LX.
+
 ### v0.59: hybrid and automatic choice
 
 Hold set (40 songs), mono + PS against the hybrid on every song (LXP / Zimtohrli MOS, songs where the hybrid is ahead):

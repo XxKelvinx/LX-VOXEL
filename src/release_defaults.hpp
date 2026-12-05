@@ -45,6 +45,14 @@ inline int hybrid_ps_band() noexcept { return 10; }   // bin 45 = 2109 Hz
 inline float hybrid_min_kbps() noexcept { return 22.f; }
 inline float hybrid_allowed_kbps() noexcept { return 20.f; }
 inline float& width_db() noexcept { static float w=0.f; return w; }
+// v0.60: tonality of the whole file (lx_ps::tonality_db, set by main.cpp). Very tonal files (synthetic tones, solo
+// instruments) get the long transition with half-overlap 512 instead of 256: the short overlap lets the quantisation
+// noise of sustained partials pulse at the block rate, audible as a slight modulation below 1 kHz (plucked tones at
+// 160 kbit/s). Music measured 5.3..16.3 dB (hold, dev, whole songs) and keeps 256; the tonal items that gain lie at
+// 19..37 dB (plucked +7.7 LXP at 160, saw lead +9.7); saw bass (17.1 dB) loses MOS at 48 with 512 and stays below.
+inline float& tonality_db() noexcept { static float t=0.f; return t; }
+inline float tonal_overlap_db() noexcept { return 18.f; }
+inline bool tonal_overlap() noexcept { return tonality_db()>=tonal_overlap_db(); }
 inline float hybrid_width_db(float k) noexcept { return k>=26.f? -14.f : -8.f-1.5f*(k-22.f); }
 inline bool hybrid() noexcept {
     if(stereo_mode()==4) return true;

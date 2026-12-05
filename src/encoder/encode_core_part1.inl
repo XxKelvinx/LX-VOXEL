@@ -997,7 +997,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         static const double ovl_thr=[](){const char* p=::lxvoxel_release_env("LX_OVL_THR");return p?std::atof(p):10.0;}();
         static const double ovl_pair=[](){const char* p=::lxvoxel_release_env("LX_OVL_PAIR");return p?std::atof(p):0.0;}();
         if(ovl_cfg>OVL/2 && plan.size()>4){
-            const int OHL=std::min(ovl_cfg&~1,K_LONG/2);
+            const int OHL=std::min((lxvoxel_profile::tonal_overlap()? 2*ovl_cfg : ovl_cfg)&~1,K_LONG/2);   // v0.60: 512 for very tonal files
             const auto sample=[&](size_t n,int ch)->float{ return n<ns?stereo[2*n+size_t(ch)]:0.0f; };
             std::vector<uint8_t> lng(plan.size(),0);          // long transition at the right boundary of frame i
             size_t n_long=0;

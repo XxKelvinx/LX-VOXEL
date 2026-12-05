@@ -83,6 +83,28 @@ inline const std::vector<float>& window(){ static const std::vector<float> w=[](
 inline size_t hops(size_t ns){ return ns? (ns-1)/H+2 : 0; }   // frame h covers samples [h*H-H, h*H+H)
 inline size_t pframes(size_t nh,int phop){ return nh? (nh-1)/size_t(phop)+2 : 0; }
 
+// v0.60: tonality of a whole file in dB: -10 log10 of the spectral flatness of the mid signal between 100 Hz and
+// 4 kHz, per 1024-sample frame (hop 1024), averaged in dB with the frame power as weight; frames more than 60 dB
+// below the loudest one are left out. Noise gives about 2.5 dB, music 5..16 dB, sustained synthetic tones 19 dB and more.
+inline float tonality_db(const float* lr,size_t ns){
+    if(ns<size_t(N)) return 0.f;
+    const auto& win=window(); std::vector<std::complex<float>> z(N);
+    const int k0=3, k1=85;   // 100 Hz .. 4 kHz at 46.875 Hz per bin
+    std::vector<double> e, t; const size_t nfr=(ns-size_t(N))/size_t(N)+1; e.reserve(nfr); t.reserve(nfr);
+    for(size_t f=0;f<nfr;++f){
+        const size_t s0=f*size_t(N);
+        for(int n=0;n<N;++n){ const size_t i=2*(s0+size_t(n)); z[size_t(n)]={0.5f*(lr[i]+lr[i+1])*win[size_t(n)],0.f}; }
+        fft().run(z.data(),false);
+        double sl=0.0, sp=0.0;
+        for(int k=k0;k<=k1;++k){ const double p=double(std::norm(z[size_t(k)]))+1e-30; sl+=std::log(p); sp+=p; }
+        const double m=sp/double(k1-k0+1);
+        e.push_back(m); t.push_back(-10.0*(sl/double(k1-k0+1)-std::log(m))/std::log(10.0));
+    }
+    double mx=0.0; for(double v:e) mx=std::max(mx,v);
+    double sw=0.0, st=0.0; for(size_t i=0;i<e.size();++i) if(e[i]>mx*1e-6){ sw+=e[i]; st+=e[i]*t[i]; }
+    return sw>0.0? float(st/sw) : 0.f;
+}
+
 // Spectra of two real channels with one complex FFT: z = a + i b.
 inline void stft2(const float* x,size_t stride,size_t ns,size_t h,int cha,int chb,std::complex<float>* A,std::complex<float>* B){
     static thread_local std::vector<std::complex<float>> z(N);

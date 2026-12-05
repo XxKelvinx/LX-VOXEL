@@ -26,7 +26,8 @@ Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 and v0.57 measure the sa
 | 192 | 94.67 | 96.97 | **+2.30** | 4.957 | 4.986 | **+0.029** | 39 / 40 |
 | 256 | 96.18 | 98.73 | **+2.56** | 4.977 | 4.994 | **+0.016** | 40 / 40 |
 
-Encoding a song in a single pass runs at about 189× realtime, roughly as fast as Opus through ffmpeg on the same machine (the
+At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480. Encoding a song
+in a single pass runs at about 189× realtime, roughly as fast as Opus through ffmpeg on the same machine (the
 exact-rate default takes 2–3 passes).
 
 A few things you should know about these numbers:

@@ -374,6 +374,7 @@ struct FramePlan {
     size_t q_off=0;
     uint16_t k=K_LONG;
     uint16_t coded_bins=0;
+    uint16_t ohl=OVL/2, ohr=OVL/2;   // v0.46: half-overlap at the left / right boundary of the frame
 };
 
 

@@ -7,6 +7,7 @@
 #define LX_ALWAYS_INLINE __attribute__((always_inline)) inline
 #endif
 #include <array>
+#include <map>
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -508,6 +509,35 @@ struct DCT4Ortho {
     // 128 boundary samples require window multiplies before the N-point fold.
     void apply_lapped(const float* x,bool has_left,bool has_right,
                       const float* /*lc*/,const float* /*ls*/,float* y){
+        fold_lapped(x,has_left,has_right);
+        apply(mdct_fold.data(),y);
+    }
+    // Only NK consecutive output bins [k0, k0+NK) of the lapped transform for two
+    // inputs at once: direct DCT-IV projection
+    //   y_k = sqrt(2/N) sum_n f_n cos(pi/N (n+1/2)(k+1/2)),
+    // O(N NK) instead of two O(N log N) transforms.  The NK cosine recursions are
+    // independent chains (interleaved for ILP) and shared by both inputs.
+    template<int NK>
+    void apply_lapped_bins2(const float* x1,const float* x2,bool has_left,bool has_right,int k0,float* y1,float* y2){
+        fold_lapped(x1,has_left,has_right);
+        alignas(64) std::array<float,N> f1=mdct_fold;
+        fold_lapped(x2,has_left,has_right);
+        double c[NK],s[NK],cw[NK],sw[NK],a1[NK],a2[NK];
+        for(int t=0;t<NK;++t){
+            const double th=3.14159265358979323846*(double(k0+t)+0.5)/double(N);
+            cw[t]=std::cos(th); sw[t]=std::sin(th); c[t]=std::cos(0.5*th); s[t]=std::sin(0.5*th); a1[t]=0.0; a2[t]=0.0;
+        }
+        for(int n=0;n<N;++n){
+            const double u1=double(f1[size_t(n)]), u2=double(mdct_fold[size_t(n)]);
+            for(int t=0;t<NK;++t){
+                a1[t]+=u1*c[t]; a2[t]+=u2*c[t];
+                const double cn=c[t]*cw[t]-s[t]*sw[t]; s[t]=s[t]*cw[t]+c[t]*sw[t]; c[t]=cn;
+            }
+        }
+        const double g=std::sqrt(2.0/double(N));
+        for(int t=0;t<NK;++t){ y1[t]=float(g*a1[t]); y2[t]=float(g*a2[t]); }
+    }
+    void fold_lapped(const float* x,bool has_left,bool has_right){
         // VOXEL Fold-MDCT. Algebraically identical to the sparse 2N PB-window MDCT,
         // but the zero/one plateaus are eliminated analytically: only OVERLAP edge
         // samples need multiplies. The N-OVERLAP interior is pure signed folding.
@@ -553,7 +583,64 @@ struct DCT4Ortho {
                 mdct_fold[H+n]=-x[OH-1-r]/mdct_w[jd];
             }
         }
+    }
+
+    // ---- v0.46: variable overlap ----------------------------------------------------------------------
+    // A boundary between two frames may use a longer sine transition than OVERLAP. ohl / ohr are the
+    // half-overlaps at the left / right boundary of this frame (OVERLAP/2 = the standard transition). A
+    // boundary is shared: the right value of a frame is the left value of the next one, and ohl + ohr <= N.
+    // Stream boundaries always use the standard transition, so both neighbours exist here. For
+    // ohl = ohr = OVERLAP/2 the result equals fold_lapped / inverse_overlap_add up to float rounding of
+    // the window. Reference implementation and reconstruction test: bench/var_overlap.py.
+    struct OvlTab { std::vector<float> ra,rb,lc,ld; };
+    static const OvlTab& ovl_tab(int oh){
+        static thread_local std::map<int,OvlTab> tabs;
+        auto it=tabs.find(oh);
+        if(it!=tabs.end()) return it->second;
+        OvlTab t; t.ra.resize(size_t(oh)); t.rb.resize(size_t(oh)); t.lc.resize(size_t(oh)); t.ld.resize(size_t(oh));
+        const double q=3.14159265358979323846/(4.0*double(oh));
+        for(int n=0;n<oh;++n){
+            t.ra[size_t(n)]=float(std::cos((double(oh-n)-0.5)*q));      // weight of x[N-1-n], current tail
+            t.rb[size_t(n)]=float(std::cos((double(oh+n)+0.5)*q));      // weight of x[N+n], next frame
+            t.lc[size_t(n)]=float(std::sin((double(n)+0.5)*q));         // weight of x[-oh+n], previous frame
+            t.ld[size_t(n)]=float(std::sin((double(2*oh-1-n)+0.5)*q));  // weight of x[oh-1-n], current head
+        }
+        return tabs.emplace(oh,std::move(t)).first->second;
+    }
+    void fold_lapped_var(const float* x,int ohl,int ohr){
+        constexpr int H=N/2;
+        const OvlTab& tr=ovl_tab(ohr); const OvlTab& tl=ovl_tab(ohl);
+        for(int n=0;n<ohr;++n) mdct_fold[size_t(n)]=-x[N-1-n]*tr.ra[size_t(n)]-x[N+n]*tr.rb[size_t(n)];
+        for(int n=ohr;n<H;++n) mdct_fold[size_t(n)]=-x[N-1-n];
+        const int lo=H-ohl;
+        for(int n=0;n<lo;++n) mdct_fold[size_t(H+n)]=-x[H-1-n];
+        for(int r=0;r<ohl;++r) mdct_fold[size_t(H+lo+r)]=x[-ohl+r]*tl.lc[size_t(r)]-x[ohl-1-r]*tl.ld[size_t(r)];
+    }
+    void apply_lapped_var(const float* x,int ohl,int ohr,float* y){
+        fold_lapped_var(x,ohl,ohr);
         apply(mdct_fold.data(),y);
+    }
+    // Inverse transform with overlap-add into a zero-initialised buffer; sample g of the channel is
+    // out[stride*g+offset]. Writes outside [0, ns) are dropped.
+    void inverse_overlap_add_var(const float* X,size_t pos,size_t ns,float* out,int ohl,int ohr,int stride=1,int offset=0){
+        constexpr int H=N/2;
+        apply(X,mdct_fold.data());
+        const OvlTab& tr=ovl_tab(ohr); const OvlTab& tl=ovl_tab(ohl);
+        const auto at=[&](ptrdiff_t g)->float*{ return (g>=0 && size_t(g)<ns)? out+size_t(g)*size_t(stride)+size_t(offset) : nullptr; };
+        const ptrdiff_t p0=ptrdiff_t(pos);
+        for(int n=ohr;n<H;++n){ if(float* p=at(p0+N-1-n)) *p+=-mdct_fold[size_t(n)]; }
+        const int lo=H-ohl;
+        for(int n=0;n<lo;++n){ if(float* p=at(p0+H-1-n)) *p+=-mdct_fold[size_t(H+n)]; }
+        for(int r=0;r<ohl;++r){
+            const float b=mdct_fold[size_t(H+lo+r)];
+            if(float* p=at(p0-ohl+r)) *p+=b*tl.lc[size_t(r)];
+            if(float* p=at(p0+ohl-1-r)) *p+=-b*tl.ld[size_t(r)];
+        }
+        for(int n=0;n<ohr;++n){
+            const float a=mdct_fold[size_t(n)];
+            if(float* p=at(p0+N-1-n)) *p+=-a*tr.ra[size_t(n)];
+            if(float* p=at(p0+N+n)) *p+=-a*tr.rb[size_t(n)];
+        }
     }
 
     // Decoder-only preparation: pre-rotate directly into the FFT representation.
@@ -862,6 +949,7 @@ struct Frame {
     size_t pos=0;
     int n=2048;
     size_t off=0;
+    int ohl=HALF_OVERLAP, ohr=HALF_OVERLAP;   // v0.46: half-overlap at the left / right boundary
 };
 
 // Frozen nonstationary 128-sample low-overlap Fold-MDCT.
@@ -919,6 +1007,11 @@ struct VariableLowOverlapMDCT {
             // its missing input samples are zero-padded by the encoder.  OLA
             // already clips every write to ns, so decoding it is required to
             // reconstruct the real tail samples.
+            if(f.ohl!=HALF_OVERLAP || f.ohr!=HALF_OVERLAP){
+                if(f.n!=1024) throw std::runtime_error("long overlap on a short block");
+                d2048.inverse_overlap_add_var(coeff+f.off,f.pos,ns,output.data(),f.ohl,f.ohr);
+                continue;
+            }
             switch(f.n){
                 case 1024: d2048.inverse_overlap_add(coeff+f.off,f.pos,ns,output.data()); break;
                 case 768: d1024.inverse_overlap_add(coeff+f.off,f.pos,ns,output.data()); break;

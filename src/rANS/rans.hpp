@@ -123,9 +123,16 @@ struct Tables {
     void rebuild_encoder_only(const Hist&h){qA.build_encoder_only(h.qA);qB.build_encoder_only(h.qB);residual.build_encoder_only(h.residual);}
 };
 
+// Exact rANS state update C(x) = floor(x/f)*M + x mod f + start.
+// The 32-bit reciprocal trick is exact only for x < 2^31, but with 16-bit
+// renormalisation x reaches f*2^20 <= 2^32; skewed models (f > 2048) then
+// produced wrong quotients (observed as scale-stream desync).  Division keeps
+// the update exact for the full state range.
 static inline uint32_t update(uint32_t x,const EncMeta&m){
-    const uint32_t q=uint32_t((uint64_t(x)*m.rcp)>>32)>>m.shift();
-    return x+m.bias()+q*m.cmpl();
+    const uint32_t f=m.freq();
+    const uint32_t start=(f<2u)?(m.bias()-(M-1u)):m.bias();
+    const uint32_t q=x/f;
+    return (q<<SCALE_BITS)+(x-q*f)+start;
 }
 
 struct Scratch {std::vector<uint8_t> buf;Scratch(){buf.resize(1u<<18);}};

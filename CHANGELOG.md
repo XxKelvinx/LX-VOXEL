@@ -1,0 +1,167 @@
+# Changelog
+
+Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz stereo. "vs Opus" is LX-VOXEL minus
+Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
+48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## v0.56 (2026-12-04)
+
+- Fixed a decode mismatch between CPU paths. A file encoded on the AVX2 path and decoded on the SSE4.1 path (or the
+  reverse) could decode to noise (one test file at 48 kbit/s: SNR −23.8 dB). Cause: EFX counted holes as `X == 0` on
+  the float spectrum; the AVX2 build fuses the M/S reconstruction into an FMA and can leave a tiny rounding rest
+  instead of 0, so the EFX range decoder went out of sync.
+- EFX now takes the hole mask from the integer quantiser output and does its frequency test in integers.
+- Bitstream: new files set a flag in the EFX version byte (`| 0x80`). Old files decode bit-identically to v0.55.
+  Old decoders reject only the EFX trailer of new files and still decode the core.
+- Cross test, each file decoded on both paths: 381 hold/dev files at 48–256 kbit/s, six whole songs at 48–256 kbit/s,
+  and 249 of 250 stress files (silence, tonal, wide stereo, shifted). Largest SNR difference 0.0000 dB (v0.55 build:
+  up to 47.7 dB).
+- Quality unchanged: hold vs v0.55 at 48 / 64 / 96 / 128 kbit/s: LXP +0.00 / −0.00 / −0.00 / −0.01, MOS 0. vs Opus:
+  LXP +5.36 / +5.02 / +3.86 / +2.91.
+- Still open: the encoder crashes rarely under heavy load with two threads (access violation, about 5 in 2500 encodes
+  with 23 parallel processes). Present since v0.55, not in v0.54. With one thread (`LX_THREADS=1`, bit-identical
+  output) it did not occur (0 of 1152).
+
+## v0.55 (2026-12-04)
+
+- Encoder speed. The EFX analysis decode runs in a second thread through a pipe while the encoder quantises. The
+  re-transform for long overlaps runs on two threads. AVX2 path built with -O3 and isolated COMDAT copies so the linker
+  keeps the AVX2 code. Fewer log/exp calls in hot loops.
+- Rate loop: the first pass starts from a calibrated fine offset per rate (table in the encoder,
+  `bench/rate_calib.py`). Exact-rate encoding needs 2.3–2.7 passes instead of 2.7–3.3.
+- Bitstream unchanged. One and two threads give bit-identical files.
+- Exact-rate encoding at 48 / 96 / 128 kbit/s: 66.6 / 77.5 / 68.3× realtime (before 24.8 / 30.6 / 27.7×). Single
+  pass (research build): about 189× realtime against about 191× for Opus via ffmpeg.
+- Quality on hold at 48–128 kbit/s unchanged (LXP ±0.02).
+
+## v0.54 (2026-12-04)
+
+- All side information except the coefficients and the EFX trailer now goes through an adaptive binary range coder
+  (one stream per superframe, models run over the whole file): control fields, block sizes, intensity-stereo angles,
+  levels of parametric bands, SGC/SFC/IFC fields, step codes and L/R ratios. Superframe header 4 instead of 13 bytes.
+- Bitstream changed (header flags `0x0200` and `0x0400`). The decoder reads all older files. Older decoders reject new
+  files with an error message.
+- Side information on one whole song (bits per block) at 48 / 96 / 128 kbit/s: 169.6 → 120.2 / 158.1 → 111.1 /
+  156.9 → 104.3. At 48 kbit/s coefficients now take 75.0 % of the file instead of 69.7 %.
+- Hold vs v0.53 at 48 / 64 / 96 / 128 kbit/s: LXP +1.24 / +0.75 / +0.56 / +0.18, MOS +0.037 / +0.017 / +0.006 / +0.003.
+- Hold vs Opus at 48 / 64 / 96 / 128 / 192 / 256 kbit/s: LXP +5.35 / +5.02 / +3.88 / +2.90 / +2.30 / +2.56,
+  MOS +0.112 / +0.088 / +0.058 / +0.043 / +0.029 / +0.016.
+- Whole songs at 48 kbit/s vs v0.52: first window +1.95 LXP / +0.067 MOS, rest +1.05 / +0.023. Windows behind Opus in
+  LXP: 2 of 115 (v0.52: 11).
+
+## v0.53 (2026-12-04)
+
+- Forward (post-)masking in the psychoacoustic model: excitation decays into the following blocks with the time
+  constants of ITU-R BS.1387. Capped at four times the threshold, so details after an attack are coded more coarsely,
+  not dropped.
+- Time equalisation: sparse passages get finer steps, paid for by the masking above.
+- Encoder only, bitstream unchanged.
+- Whole songs at 48 kbit/s vs v0.52: first window +1.08 LXP / +0.037 MOS, rest +0.02 / −0.004.
+- Hold vs v0.52 at 48 / 64 / 96 / 128 / 192 kbit/s: LXP +0.27 / +0.10 / +0.06 / +0.05 / +0.05, MOS −0.002 / −0.004 /
+  −0.003 / −0.001 / 0.
+
+## v0.52 (2026-12-03)
+
+- Removed the per-superframe rate regulator. It coarsened the start of every file by about 9 step levels, because the
+  adaptive entropy models cost more than predicted while they are still learning.
+- The rate loop now moves a continuous global scale (secant steps plus bisection, up to 12 passes). Real rate / nominal
+  rate on hold: 0.9971 to 1.0004.
+- Encoder only, bitstream unchanged. A v0.51 decoder reads v0.52 files.
+- Whole songs, first window at 48 kbit/s: 68.6 / 4.263 (v0.51) → 74.0 / 4.503; Opus 72.5 / 4.475.
+- Hold vs v0.51: LXP +0.62 / +0.22 / +0.28 / +0.22 / +0.08 / +0.08 / +0.04 / +0.05. At 48 kbit/s 38 of 40 songs are
+  better in both metrics.
+- Hold vs Opus: LXP +3.84 / +4.17 / +4.09 / +3.26 / +2.67 / +2.08 / +2.20 / +2.51, MOS +0.076 / +0.075 / +0.070 /
+  +0.055 / +0.042 / +0.036 / +0.028 / +0.016.
+
+## v0.51 (2026-12-03)
+
+- Bit-free mirror from 20 to 21 kHz in the decoder. The encoder measures two attenuation values on the original and
+  stores them in the file header.
+- Bit-free gap fill above 88 kbit/s: zeroed coefficients from 9.5 kHz get noise at 1/16 of the band step. Not next to
+  digital silence, and per channel weighted by that channel's share of the decoded band energy.
+- Removed CPM line coding from the encoder (measured benefit 0.00 LXP / 0.0000 MOS). The decoder still reads CPM lines
+  in older files.
+- Bitstream: two previously unused header fields, no new flag. A v0.50 decoder decodes v0.51 files without mirror and
+  gap fill.
+- Hold vs v0.50: LXP +0.15 / +0.08 / +0.08 / +0.11 at 96 / 128 / 160 / 192 kbit/s, otherwise 0.00; MOS ±0.
+- Empty spectrogram cells on one song at 96 kbit/s (10–12 / 12–14 / 14–16.6 kHz): 2.7 / 7.4 / 10.9 % → 1.5 / 3.6 /
+  5.2 % (Opus 0.7 / 4.7 / 5.1 %).
+
+## v0.50 (2026-12-03)
+
+- No TNS in blocks whose high-band envelope repeats periodically (low harmonic-rich tones), as long as nothing new
+  starts in the block. A second-order TNS filter shaped such blocks wrongly.
+- Encoder only, bitstream unchanged.
+- Sawtooth bass at 48 / 64 / 96 kbit/s: LXP +4.8 / +4.5 / +2.6, MOS +0.41 / +0.07 / +0.02. Cello-like tone: LXP
+  +1.2 / +1.3 / +8.1.
+- Music unchanged (hold and dev: LXP ±0.03, MOS −0.001).
+- Still behind Opus at 48 / 64 kbit/s: sawtooth bass (−13 / −5 LXP) and cello-like tone (−7 / −3).
+
+## v0.49 (2026-12-03)
+
+- Block switching uses novelty: an attack only counts as far as its loudest cell pair exceeds that of the previous
+  1024 samples. Low harmonic-rich tones were read as a series of attacks and ran over 90 % in short blocks. Long
+  overlap also allowed for such pulse trains.
+- Fixed a bug present since v0.44: the first frame after digital silence got almost no bits (at 160 kbit/s one output
+  peak reached 133000 times full scale).
+- The dead-band fix from v0.48 is narrower: it only applies when no coefficient in the band reaches half a step.
+- Encoder only, bitstream unchanged.
+- Synthetic sounds at 48 kbit/s, LXP v0.48 → v0.49: held brass chords 25 → 55 (Opus 55), cello-like 23 → 53 (Opus
+  61), voice 61 → 74. Music with silence gaps at 48 / 96 / 160 / 256 kbit/s: LXP 68.9 / 73.0 / 54.5 / 76.7 → 75.3 /
+  86.8 / 92.4 / 96.3.
+- Hold vs v0.48: LXP +0.29 / +0.22 / +0.20 / +0.12 / +0.15 / +0.02 / +0.12 / +0.01, MOS +0.009 at 48 kbit/s,
+  otherwise unchanged.
+
+## v0.48 (2026-12-01)
+
+- High-rate profile: above 144 kbit/s bands above 16.6 kHz are coded directly and EFX uses 0.5 dB steps; above
+  244 kbit/s no rate term in the trellis, more weight on 16.6–20 kHz, and TNS, long overlap and the stereo threshold
+  apply there as well.
+- Fixed a bug present since v0.44: the encoder left values above the coded range, so encoder and decoder went out of
+  sync as soon as the top band was coded directly in short blocks.
+- Fixed silent blocks (since v0.45): at 41–88 kbit/s the trellis could put a non-zero value into a band at the
+  coarsest step, which decoded at up to 400 times full scale. Such bands are now forced to zero.
+- vs ULX-VOXEL at 256 / 320 / 480 kbit/s: LXP 98.53 / 99.56 / 99.96 against 97.39 / 98.69 / 100.00 (v0.47: 97.6 /
+  97.8 at 320 / 480).
+- Hold vs Opus: LXP +2.92 / +3.70 / +3.58 / +2.77 / +2.34 / +1.91 / +2.01 / +2.36, MOS +0.048 / +0.071 / +0.067 /
+  +0.054 / +0.041 / +0.036 / +0.028 / +0.016.
+
+## v0.47 (2026-12-01)
+
+- TNS (prediction over frequency) shapes quantisation and fill noise in time. Two ranges (4.9–9.4 kHz and above
+  9.4 kHz), order 2. Active at 41–244 kbit/s. Added because fast high-frequency attacks sounded smeared.
+- Bitstream changed: TNS parameters in the EFX stream (EFX version 4), about 0.2 kbit/s. A v0.46 decoder reads such
+  files without an error but decodes them wrongly. A v0.44 decoder cannot decode v0.47 files.
+- vs v0.46 on hold: LXP +0.5 to +1.4, MOS +0.047 at 48 and +0.037 at 64 kbit/s.
+- Hold vs Opus: LXP +2.9 / +3.7 / +3.6 / +2.8 / +2.3 / +1.8 / +1.7 / +0.6, MOS +0.048 / +0.071 / +0.067 / +0.054 /
+  +0.041 / +0.034 / +0.027 / +0.016. First version ahead of Opus at all eight rates in both metrics.
+
+## v0.46 (2026-12-01)
+
+- Variable window overlap: 512 instead of 128 samples between stationary 1024-sample blocks. Active up to 244 kbit/s.
+  Full 1024 overlap was worse in LXP.
+- Rate term in the trellis only in M/S blocks (on uncorrelated stereo it cost 4.8 LXP at 48 kbit/s).
+- Bitstream changed: header flag `0x0100`. Files without the flag are read as before.
+- Hold vs Opus: LXP +2.4 / +2.9 / +2.2 / +1.8 / +1.5 / +0.9 / +0.9 / +0.6, MOS +0.001 / +0.033 / +0.037 / +0.037 /
+  +0.035 / +0.031 / +0.025 / +0.016.
+- Open, non-blind listening at 48 and 64 kbit/s (four songs): clearly preferred over Opus.
+
+## v0.45 (2026-11-30)
+
+- Exact file rate: the encoder repeats the pass until core plus EFX trailer land in [nominal − 0.3 %, nominal]. Before,
+  48 kbit/s files were really 50.2 kbit/s, and at high rates 1–1.5 % stayed unused.
+- EFX (per-band level correction) at all rates instead of only up to 80 kbit/s; from 96 kbit/s level correction only,
+  no noise. Temporal envelope for the noise fill (4 segments per block) up to 88 kbit/s.
+- Profile changes at 41–88 kbit/s (rate term in the trellis, low-frequency tilt from 250 Hz, transient threshold 1) and
+  96–244 kbit/s; L/R stereo only with clear evidence.
+- Bitstream changed: EFX trailer versions 2 and 3. The decoder still reads version 1.
+- Hold vs Opus (v0.45c): LXP +2.4 / +2.7 / +2.2 / +1.6 / +1.3 / +0.9 / +1.0 / +0.6, MOS −0.015 / +0.024 / +0.031 /
+  +0.033 / +0.033 / +0.030 / +0.025 / +0.016.
+
+## v0.44 (low-rate source)
+
+- Starting point: `LX_VOXEL_v044_lowrate_src.zip` (BW64-native).
+- At an honest rate it was 1 to 4.5 LXP behind Opus at 96–160 kbit/s and 0.02 to 0.14 MOS behind at 48–80 kbit/s.
+- It overshot the rate at 48 kbit/s by 4.6 %, because the EFX trailer was not counted.
+- Hold vs Opus at 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s: LXP +2.18 (at 50.1 kbit/s) / +1.59 (at 65.2) /
+  +0.52 / −3.62 / −3.24 / −0.96 / +0.30 / +0.62.

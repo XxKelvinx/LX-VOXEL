@@ -1,0 +1,35 @@
+# Benchmark scripts
+
+These are the scripts behind the numbers in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md). They are not plug-and-play:
+the music isn't in the repo (for obvious reasons), and you need the metric tools yourself.
+
+What you need:
+
+- Python 3 with `numpy`, `scipy` and `soundfile`
+- ffmpeg with libopus (for the Opus side of the comparison)
+- a folder with music (FLAC or WAV): `LX_PLAYLIST`
+- Zimtohrli: `LX_ZIMTOHRLI` = path to `zimtohrli.exe`
+- LXP, my own perceptual model: `LX_LXP` = path to `lxp.exe`
+
+The usual round:
+
+```
+python -I bench/prepare.py                 # pick the dev/hold excerpts, write references and Opus files
+python -I bench/run.py mytag --build build --set hold
+python -I bench/run.py --report mytag
+```
+
+| Script | What it does |
+|---|---|
+| `common.py` | paths, rates, Ogg payload size, scoring helpers |
+| `prepare.py` | picks the 20-second excerpts (fixed seed) and makes the Opus files at the exact payload rate |
+| `run.py` | encodes with an LX-VOXEL build, scores it, compares with Opus and with an older run |
+| `sweep.py`, `per_song.py` | compact tables, per-song differences |
+| `wide_test.py` | uncorrelated and one-sided stereo, the cases where M/S tricks break |
+| `silence_test.py` | digital silence between music, checks the first frames after a pause |
+| `tonal_check.py` | synthetic tonal sounds (sawtooth bass, brass, bells, …) |
+| `vox_layout.py` | where the bits in a `.vox` file go |
+| `speed_check.py`, `tempo_vs_opus.py` | encoder speed against Opus |
+| `rate_calib.py` | calibrates the one-pass rate offset per bitrate |
+
+Results go to `bench/results/`, temporary files to `bench/tmp/` (both ignored by git).

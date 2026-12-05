@@ -4,9 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENC="${ENC:-$ROOT/build/lxvoxel-enc}"
 DEC="${DEC:-$ROOT/build/lxvoxel-dec}"
+PY="${PYTHON:-$(command -v python3 >/dev/null 2>&1 && python3 -c "" 2>/dev/null && echo python3 || echo python)}"
 DIR="$(mktemp -d)"
 trap 'rm -rf "$DIR"' EXIT
-python3 - "$DIR/source.f32" <<'PYPCM'
+"$PY" - "$DIR/source.f32" <<'PYPCM'
 import math, struct, sys
 with open(sys.argv[1], 'wb') as out:
     for n in range(48000):
@@ -18,7 +19,7 @@ PYPCM
 "$DEC" "$DIR/test.vox" "$DIR/decoded.f32"
 test -s "$DIR/test.vox"
 test -s "$DIR/decoded.f32"
-python3 - "$DIR/decoded.f32" <<'PYCHK'
+"$PY" - "$DIR/decoded.f32" <<'PYCHK'
 import math, struct, sys
 raw = open(sys.argv[1], 'rb').read()
 assert len(raw) % 4 == 0 and len(raw) > 0

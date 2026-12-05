@@ -27,10 +27,14 @@ static inline float lx_warp_mean(int mode,int n){
     if(mode==7) return 0.313309f; /* integral exp(-32x^2) */
     return 0.0f; // exact by symmetry/discrete roots for modes 1,4,5,6,8
 }
+// Configuration is read once at start-up; the product profile has warp off,
+// so the hot path is a single predictable load.
+struct LxWarpCfg { int mode; float a; int start; bool on; };
+inline const LxWarpCfg g_lx_warp=[](){ const int m=lx_warp_mode_cfg(); const float a=lx_warp_strength_cfg(); return LxWarpCfg{m,a,lx_warp_start_cfg(),m>0 && a!=0.0f}; }();
 static inline float lx_warp_weight(int band,int j,int n){
-    const int mode=lx_warp_mode_cfg(); const float a=lx_warp_strength_cfg();
-    if(mode<=0 || band<lx_warp_start_cfg() || n<=1 || a==0.0f) return 1.0f;
+    const LxWarpCfg& c=g_lx_warp;
+    if(!c.on || band<c.start || n<=1) return 1.0f;
     const float u=(float(j)+0.5f)/float(n);
-    const float z=lx_warp_shape_raw(mode,u)-lx_warp_mean(mode,n);
-    return std::exp(a*z);
+    const float z=lx_warp_shape_raw(c.mode,u)-lx_warp_mean(c.mode,n);
+    return std::exp(c.a*z);
 }

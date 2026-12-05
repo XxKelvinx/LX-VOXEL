@@ -1,7 +1,9 @@
 #pragma once
+#include "release_defaults.hpp"
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include "dsp/simd_math.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -417,9 +419,8 @@ static inline void analyse_features(const Static& st,State& state,Scratch& s,int
         const __m256 asym=_mm256_div_ps(_mm256_andnot_ps(sign,_mm256_sub_ps(ml,mr)),_mm256_add_ps(_mm256_add_ps(ml,mr),epsm));
         _mm256_storeu_ps(s.mask.data()+gm,_mm256_mul_ps(halfm,_mm256_add_ps(aud,asym)));
         const __m256 ratio=_mm256_div_ps(ag,_mm256_add_ps(c,epsm));
-        // Leave the normative log1p unchanged. SIMD only for its arguments.
-        alignas(32) float tmp[8];_mm256_store_ps(tmp,_mm256_mul_ps(ratio,ratio));
-        for(int j=0;j<8;++j)s.tmr[gm+j]=std::log1p(tmp[j]);
+        // Vector log1p (<= 1 ulp from the correctly rounded value, see dsp/simd_math.hpp).
+        _mm256_storeu_ps(s.tmr.data()+gm,lx_simd::log1p8(_mm256_mul_ps(ratio,ratio)));
     }
     for(;gm<n;++gm){
         const int l0=std::max(0,gm-R),r1=std::min(n,gm+1+R);
@@ -472,7 +473,7 @@ static inline const Fusion& fusion_params(){
         x.wht=envf("LX_FEAR_WHT",0); x.wpt=envf("LX_FEAR_WPT",0);
         x.wgmt=envf("LX_FEAR_WGMT",0); x.wpmt=envf("LX_FEAR_WPMT",0);
         x.wg3=envf("LX_FEAR_WG3",0); x.wh3=envf("LX_FEAR_WH3",0); x.wp3=envf("LX_FEAR_WP3",0);
-        x.scale=envf("LX_FEAR_FUSION_SCALE",x.scale); x.tonal_gain=envf("LX_FEAR_TONAL_GAIN",0.0f); x.tonal_gamma=envf("LX_FEAR_TONAL_GAMMA",0.0f);
+        { const char* q=::lxvoxel_release_env("LX_FEAR_FUSION_SCALE"); if(q) x.scale=std::strtof(q,nullptr); } x.tonal_gain=envf("LX_FEAR_TONAL_GAIN",0.0f); x.tonal_gamma=envf("LX_FEAR_TONAL_GAMMA",0.0f);
         return x;
     }();
     return f;

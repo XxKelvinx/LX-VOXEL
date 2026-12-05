@@ -1,0 +1,255 @@
+# LX-VOXEL benchmarks
+
+This file collects the measurements I use to tune LX-VOXEL and to compare it with Opus and with ULX-VOXEL.
+All numbers come from two full-reference metrics. There has been no blind listening test. Read the tables as
+"what the metrics say", not as proof that LX-VOXEL sounds better.
+
+Version history and per-version effects: [CHANGELOG.md](../CHANGELOG.md).
+
+## Method
+
+### Material
+
+- 20-second excerpts from my own music playlist.
+- Songs and start positions are drawn with a fixed random seed. Each excerpt starts somewhere between 25 % and 65 %
+  of the song.
+- Two sets:
+  - **dev**: 24 songs. Used for tuning.
+  - **hold**: 40 other songs. Used only for checking. All tables below use this set unless noted.
+- Reference: 48 kHz, 16-bit, stereo. Both codecs get exactly the same samples.
+
+### Opus
+
+- libopus through ffmpeg 8.1.
+- VBR, complexity 10, 20 ms frames, `application audio`.
+- The requested rate is re-adjusted per file until the Opus packets alone (without the Ogg container) carry at least
+  the nominal rate and at most 1 % more.
+
+### LX-VOXEL
+
+- The rate counts the whole `.vox` file: header, side information and the EFX trailer.
+- The encoder hits the nominal rate from below. In the comparison LX-VOXEL therefore has 0.2 to 1.2 kbit/s less
+  than Opus at each step (for example 47.96 against 48.18 kbit/s at 48, 255.70 against 256.71 at 256).
+- The decoder runs without any experimental switches.
+
+### Metrics
+
+- **LXP**: my own perceptual quality model, 0 to 100, higher is better.
+- **Zimtohrli MOS**: Google's perceptual similarity metric, mapped to MOS 1 to 5. I use a local C++ build. At high
+  rates the MOS saturates near 5, so the ULX table uses the Zimtohrli distance instead (smaller is better).
+
+Both are full-reference metrics: they compare the decoded signal with the original. LX-VOXEL was tuned against
+these two metrics, so a lead in them is not independent evidence of better sound.
+
+**Listening.** No blind test has been done. In my own open, non-blind comparison (four songs from the hold set,
+v0.46, 48 and 64 kbit/s) I clearly preferred LX-VOXEL over Opus. The one exception was fast high-frequency attacks
+in one song, which were less smeared in Opus; TNS was added in v0.47 for that case.
+
+**Single songs.** One song varies by about ±0.02–0.03 Zimtohrli MOS just from where the block grid falls. Claims
+about a single song need several time-shifted versions of it.
+
+## Main result: hold set against Opus
+
+Version: **v0.54** (`bench/results/verify_v054.txt`). v0.54 is the most recent version with hold measurements up to
+256 kbit/s. It was measured at 48, 64, 96, 128, 192 and 256 kbit/s. The rows for **80 and 160 kbit/s are from
+v0.52** (`bench/results/v052_hold.csv`), the last version measured at all eight rates. v0.54 scored higher than
+v0.52 in LXP at every rate where both were measured and equal or higher in Zimtohrli, so these two rows probably
+understate the current state.
+
+Diff = LX-VOXEL minus Opus, ± standard error over 40 songs. "Songs better" = songs where LX-VOXEL scores higher
+(LXP / Zimtohrli), out of 40.
+
+| kbit/s | Opus LXP | LX LXP | LXP diff | Opus MOS | LX MOS | MOS diff | Songs better (LXP / MOS) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 70.88 | 76.23 | +5.35 ± 0.22 | 4.488 | 4.599 | +0.112 ± 0.011 | 40 / 39 |
+| 64 | 76.71 | 81.73 | +5.02 ± 0.18 | 4.659 | 4.746 | +0.088 ± 0.006 | 40 / 40 |
+| 80 (v0.52) | 81.83 | 85.92 | +4.09 ± 0.19 | 4.768 | 4.837 | +0.070 ± 0.005 | 40 / 40 |
+| 96 | 85.74 | 89.61 | +3.88 ± 0.23 | 4.835 | 4.893 | +0.058 ± 0.004 | 40 / 40 |
+| 128 | 91.01 | 93.90 | +2.90 ± 0.22 | 4.906 | 4.949 | +0.043 ± 0.002 | 39 / 40 |
+| 160 (v0.52) | 93.55 | 95.63 | +2.08 ± 0.19 | 4.938 | 4.975 | +0.036 ± 0.001 | 38 / 40 |
+| 192 | 94.67 | 96.97 | +2.30 ± 0.21 | 4.957 | 4.986 | +0.029 ± 0.001 | 39 / 40 |
+| 256 | 96.18 | 98.73 | +2.56 ± 0.14 | 4.977 | 4.994 | +0.016 ± 0.001 | 40 / 40 |
+
+Worst single song (LXP diff) for v0.54: +2.81 / +3.29 / +1.14 / −0.14 / −0.20 / +0.09 at 48 / 64 / 96 / 128 / 192 /
+256 kbit/s.
+
+**Current version (v0.56).** v0.55 and v0.56 changed encoder speed and decoder robustness, not the coding tools. The
+v0.56 build was measured on the hold set at 48–128 kbit/s (`bench/results/verify_v056x.txt`, `v056x_hold.csv`):
+
+| kbit/s | LX LXP | LXP diff vs Opus | LX MOS | MOS diff vs Opus | Songs better (LXP / MOS) |
+|---:|---:|---:|---:|---:|---:|
+| 48 | 76.24 | +5.36 ± 0.22 | 4.601 | +0.113 ± 0.011 | 40 / 39 |
+| 64 | 81.72 | +5.02 ± 0.18 | 4.746 | +0.088 ± 0.006 | 40 / 40 |
+| 96 | 89.59 | +3.86 ± 0.23 | 4.893 | +0.058 ± 0.004 | 40 / 40 |
+| 128 | 93.91 | +2.91 ± 0.22 | 4.949 | +0.043 ± 0.002 | 39 / 40 |
+
+Against v0.55 the difference is +0.00 / −0.00 / −0.00 / −0.01 LXP and 0 MOS.
+
+## High rates: against ULX-VOXEL
+
+ULX-VOXEL is my low-latency codec. Here: encoder SDK 2.1.1, float decoder 0.8.0, constant bit rate; its rate is the
+size of the `.ulf` file (`bench/hi_compare.py`). Hold set, 40 songs. Zimtohrli is given as distance × 1e5 (smaller is
+better), because the MOS is above 4.99 for both codecs.
+
+Latest measurement: **v0.52**. v0.53 and v0.54 were not re-measured at 320 and 480 kbit/s.
+
+| kbit/s | ULX LXP | LX LXP | LX better / worse (LXP) | ULX Zimtohrli dist. | LX Zimtohrli dist. | LX better / worse (Zimtohrli) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 97.39 | 98.68 | 38 / 2 | 3.46 | 2.42 | 40 / 0 |
+| 320 | 98.69 | 99.48 | 38 / 0 | 1.17 | 0.99 | 31 / 9 |
+| 480 | 100.00 | 100.00 | 0 / 1 (39 equal) | 0.09 | 0.18 | 2 / 37 |
+
+- At 256 and 320 kbit/s LX-VOXEL is ahead in both metrics.
+- At 480 kbit/s both are at the LXP ceiling. Zimtohrli puts ULX very slightly ahead (MOS 4.9998 against 4.9995).
+  LX codes up to 20 kHz (20–21 kHz is a bit-free mirror since v0.51), ULX codes up to 21 kHz, and ULX keeps the low
+  end about 15 dB more accurate at this rate.
+- v0.47 was clearly behind ULX at 320 and 480 kbit/s (LXP 97.60 / 97.79). The high-rate profile of v0.48 fixed that.
+
+## Whole songs
+
+The 20-second excerpts come from the middle of songs. They contain no intros. To see what happens over a whole song I
+encode six complete songs and score them in 10-second windows (115 windows in total; windows of the original below
+−70 dBFS RMS are skipped). Scripts: `bench/make_full_songs.py`, `bench/window_scores.py`, `bench/win_summary.py`,
+`bench/win_rest.py`. Opus is rate-adjusted over the whole song in the same way as above.
+
+v0.54 against v0.52 and Opus (LXP / Zimtohrli MOS; `bench/results/verify_v054.txt`):
+
+| | kbit/s | All windows | First window | Weakest tenth | Windows behind Opus (LXP / MOS) |
+|---|---:|---:|---:|---:|---:|
+| Opus | 48 | 73.31 / 4.536 | 72.50 / 4.475 | 68.02 / 4.261 | – |
+| v0.52 | 48 | 76.37 / 4.597 | 74.01 / 4.503 | 71.48 / 4.416 | 11 / 20 of 115 |
+| v0.54 | 48 | 77.47 / 4.622 | 75.96 / 4.570 | 72.65 / 4.474 | 2 / 11 of 115 |
+| Opus | 64 | 78.09 / 4.683 | 78.91 / 4.665 | 72.40 / 4.511 | – |
+| v0.52 | 64 | 82.11 / 4.744 | 79.81 / 4.700 | 77.17 / 4.638 | 7 / 11 of 115 |
+| v0.54 | 64 | 82.79 / 4.757 | 81.46 / 4.729 | 77.88 / 4.679 | 1 / 7 of 115 |
+
+### The song intro finding (v0.52)
+
+Listening to whole songs showed a problem the excerpt sets could not show. The quiet, sparse intro of one song
+(CYPARISS – REDMIST) was full of spectral holes in LX-VOXEL at 48 kbit/s, while Opus at 48 kbit/s kept it intact.
+Opus at 48 even beat LX-VOXEL at 64 there.
+
+The cause was not the quiet content but the start of the file:
+
+- A per-superframe rate regulator compared written bits with predicted bits.
+- The adaptive entropy models are still learning at the start of a file, so symbols cost more than predicted there
+  (ratio 1.31 at the start of REDMIST, 0.71 at the end).
+- The regulator read this as "too expensive" and coarsened the start of every file by about 9 step levels
+  (1/16 octave each) in the first 10 seconds.
+- Test: the same music (REDMIST 60–70 s) placed at the start of a file got 28 % fewer non-zero coefficients and
+  68.9 instead of 74.6 LXP.
+
+v0.52 removed the regulator and hits the rate with a continuous global scale instead. First window at 48 kbit/s:
+
+| | First window, 48 kbit/s (LXP / MOS) |
+|---|---:|
+| Opus | 72.5 / 4.475 |
+| v0.51 | 68.6 / 4.263 |
+| v0.52 | 74.0 / 4.503 |
+
+The excerpt sets gained as well (+0.62 LXP at 48 kbit/s on hold), because every 20-second excerpt is its own file and
+also had a coarsened start.
+
+What remained after v0.52: the REDMIST intro itself is still behind Opus at 48 kbit/s (71.6 / 4.38 against
+74.7 / 4.69). Opus spends 53 kbit/s on that intro. Zeroed coefficients below the noise-fill limit (4.5 kHz at
+48 kbit/s) stay holes in LX-VOXEL, while Opus fills them by folding. v0.53 (forward masking with time equalisation)
+and v0.54 (entropy-coded side information) raised the first windows further, as the table above shows. One window of
+REDMIST (110–120 s) drops in Zimtohrli for all LX versions measured, although LXP is 4 points ahead of Opus there.
+The cause is not known.
+
+The whole-song set is small (six songs). Other kinds of intro, such as speech or silence with reverb, are not in it.
+
+## Speed
+
+Measured on an Intel Core Ultra 7 270K Plus with the AVX2 build of v0.55, six whole songs, one after another
+(`bench/tempo_vs_opus.py`, `bench/speed_check.py`). Times are wall-clock, best of several runs.
+
+| Mode | Encoding speed (× realtime) |
+|---|---:|
+| Opus via ffmpeg (complexity 10) | about 191× |
+| LX-VOXEL, single pass, 2 threads | about 189× (CPU time 140×) |
+| LX-VOXEL, single pass, 1 thread | about 129× |
+| LX-VOXEL, exact rate (default), 48 / 96 / 128 kbit/s | 66.6 / 77.5 / 68.3× |
+
+- **Exact rate** is what the release encoder always does: it repeats the pass until the whole file lands in
+  [nominal − 0.3 %, nominal]. With v0.55 this takes 2.3–2.7 passes on average. Before v0.55 it took 2.7–3.3 passes and
+  ran at 24.8 / 30.6 / 27.7× realtime.
+- **Single pass** (`LX_EXACT_RATE=0`) exists only in the research build. Its first pass starts from a calibrated
+  offset per rate and lands within ±0.4 % of the nominal rate on average (single songs ±3 %).
+- Both thread counts produce bit-identical files.
+- Decoder speed has not been measured.
+
+## Below 48 kbit/s
+
+The rate range from 48 kbit/s up is the one I have tuned. The profile below 41 kbit/s is still the one from v0.44.
+
+At 32 kbit/s (v0.54, six whole songs, `bench/results/vergleich_spectrostream_32k.txt`) LX-VOXEL is only on par with
+Opus in LXP and behind it in Zimtohrli. Zimtohrli is given as distance here (smaller is better). SpectroStream was run
+as two independent mono channels.
+
+| Codec | LXP | Zimtohrli distance |
+|---|---:|---:|
+| Opus 48 | 72.75 | 0.0021 |
+| LX-VOXEL v0.54, 48 | 76.99 | 0.0015 |
+| Opus 32 | 66.68 | 0.0035 |
+| LX-VOXEL v0.54, 32 | 66.99 | 0.0041 |
+| SpectroStream 32 | 67.53 | 0.0026 |
+
+At 32 kbit/s LX-VOXEL is behind Opus in LXP on two of the six songs (REDMIST and Cutting Crew).
+
+A mono core with parametric stereo for 16–47 kbit/s is in development. It is not part of any released version and has
+no published measurements yet.
+
+## Known weak spots
+
+- **Dense low pulse trains at 48–64 kbit/s.** A low, harmonic-rich solo tone (sawtooth bass, cello-like tone) is a
+  regular train of pulses in time. LX-VOXEL replaces most of its content above 3 kHz with shaped noise. Noise cannot
+  carry pulses, even with an ideal envelope. In music the high band is mostly noise-like and masked, which is why music
+  does well and an isolated low tone does not. Opus has a pitch pre-filter; the existing pitch switch in LX-VOXEL
+  did not help.
+  Synthetic test signals, LX-VOXEL minus Opus at 48 / 64 / 96 kbit/s (v0.50, `bench/tonal_check.py synth`; not
+  re-measured since):
+
+  | Signal | LXP diff | Zimtohrli MOS diff |
+  |---|---:|---:|
+  | Sawtooth bass | −13.0 / −5.4 / +3.9 | −1.70 / −0.82 / −0.17 |
+  | Cello-like tone | −7.2 / −3.0 / +16.7 | −0.18 / −0.03 / +0.05 |
+
+- **Noise hi-hat over a bass** is also behind Opus: LXP −2.8 / −3.6 / −2.5 and MOS −0.21 / −0.18 / −0.10 at
+  48 / 64 / 96 kbit/s (v0.50).
+- **Quiet, sparse passages at 48 kbit/s** keep more holes between 1 and 6 kHz than Opus (see the intro finding).
+- **End of file in loud material.** If a file ends in the middle of loud signal, the last ~1000 samples have a worse
+  signal-to-noise ratio. This has been the case since v0.44.
+- **Onsets just behind a block boundary** (250–500 samples) are not seen by the transient detector.
+
+## How to reproduce
+
+The scripts are Python 3 (numpy, scipy, soundfile) and are run from the workspace folder with `python -I`. They
+expect:
+
+- a local music folder (environment variable `LX_PLAYLIST`). The audio is not in this repository, so your excerpts
+  and results will differ from mine;
+- ffmpeg with libopus on the `PATH`;
+- the Zimtohrli and LXP executables (`LX_ZIMTOHRLI`, `LX_LXP`);
+- a build of the encoder and decoder (see the main README).
+
+Steps:
+
+```
+python -I bench/prepare.py                                   # draw dev/hold excerpts, encode and score Opus
+python -I bench/run.py mytag --build build --set hold
+python -I bench/run.py --report mytag                        # table against Opus
+python -I bench/run.py --report mytag --base othertag        # table against another LX run
+```
+
+Other scripts used above. The ones for whole songs, ULX and the 32 kbit/s comparison depend on my local setup and
+are not in the repository; the rest are in `bench/` (see [bench/README.md](../bench/README.md)):
+
+- `bench/hi_compare.py`: LX-VOXEL against ULX-VOXEL at 256 / 320 / 480 kbit/s.
+- `bench/make_full_songs.py`, `bench/window_scores.py`, `bench/win_summary.py`, `bench/win_rest.py`: whole songs in
+  10-second windows. One Zimtohrli run on a whole song can use about 8.6 GB of RAM; run at most two at once.
+- `bench/tempo_vs_opus.py`, `bench/speed_check.py`: encoding speed.
+- `bench/tonal_check.py synth`: synthetic test signals.
+- `bench/vergleich_32k.py`: the 32 kbit/s comparison.
+
+Results are written to `bench/results/`.

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -14,7 +15,11 @@
 namespace vox_beta {
 constexpr uint32_t MAGIC = 0x00584f56u; // "VOX\0" little-endian
 constexpr uint16_t MAJOR = 0;
-constexpr uint16_t MINOR = 36;
+constexpr uint16_t MINOR = 43; // TCQ + unary context coder on 2 interleaved rANS states
+// v0.41: band step codes live on a 1/2-octave grid (multiples of 8 in the
+// 1/16-octave delta table); only grid indices are entropy coded.
+constexpr int SCALE_GRID = 8;
+inline int lattice_family_of(uint16_t flags){ return int((flags>>1)&7u); }
 constexpr uint32_t SAMPLE_RATE = 48000;
 constexpr uint16_t CHANNELS = 2;
 constexpr uint16_t ERB_BANDS = 48;
@@ -31,7 +36,9 @@ struct Header {
     // v0.31: bits 8..15 are the global future-extension byte. Current
     // encoders MUST write zero and v0.31 decoders reject nonzero values. A
     // future bitstream revision may assign semantics explicitly.
-    uint16_t flags = 1; // bit0 = beta/unstable, bits8..15 reserved
+    uint16_t flags = 1; // bit0 = beta/unstable, bits1..3 = lattice family (v0.41: BW,D,Z,PL,TCQ), bit8 = variable overlap (v0.46),
+                        // bit9 = adaptive side information (v0.54), bit10 = step codes and L/R ratios in the side stream
+                        // (v0.54, only with bit9), bits11..15 reserved
     uint64_t total_samples_per_channel = 0;
     uint32_t frame_count = 0;
     uint16_t erb_bands = ERB_BANDS;
@@ -59,7 +66,11 @@ struct SuperframeHeader {
 struct SuperframePacket {
     SuperframeHeader h{};
     std::vector<uint8_t> side;      // 2 bytes/frame: control + packed IS angles
-    std::vector<uint8_t> block_hi;  // v0.11+: one additional block-size bit/frame, packed LSB-first
+                                    // v0.54, header flag 0x0200: the range-coded side stream of the superframe instead
+                                    // (ext/sidecoder.hpp); block_hi and sfc are then empty
+    std::vector<uint8_t> block_hi;  // v0.11+: one additional block-size bit/frame, packed LSB-first.
+                                    // v0.46, header flag 0x0100: a second bit plane of the same size follows; bit = long
+                                    // overlap at the right boundary of the frame (half-overlap in Header::reserved[1])
     // SFC v0.5 payload is bit-packed across the superframe. control[5:3]
     // carries k, the number of active top-8 SFC bands. Each active band carries
     // 7-bit gain + shared stereo AR(2). v0.12 adds 3-bit intraband spectral tilt per active band. v0.13 adds the zero-bit decoder-synchronous SFC Diffuse Guard behind that tilt. v0.14 adds one mode bit per active SFC band: 0 = existing SFC continuation, 1 = decoder-synchronous folding from the immediately preceding decoded ERB band. v0.15 makes this a true pSFC/fSFC syntax split: gain is always coded, then the mode bit; pSFC (mode=0) additionally codes AR(2)+tilt, while fSFC (mode=1) omits those 11 unused bits. The mode payload is followed by one IFC-present bit. If IFC
@@ -119,12 +130,91 @@ class Writer {
     std::vector<SuperframePacket> packets_;
     lxvoxel::metadata::Metadata metadata_;
     std::vector<uint8_t> pitch_payload_;
+    std::function<void(const uint8_t*,size_t,bool)> sink_;
+    std::function<void(class Writer&)> on_begin_;
+    std::vector<std::vector<uint8_t>> ser_;   // serialized superframes of a streamed encode (reused by write())
 public:
     explicit Writer(uint64_t ns,float base_delta,uint32_t frames){hdr_.total_samples_per_channel=ns;hdr_.base_delta=base_delta;hdr_.frame_count=frames;}
     void set_base_delta(float v){hdr_.base_delta=v;}
+    void set_lattice_family(int fam){hdr_.flags=uint16_t((hdr_.flags&~14u)|((unsigned(fam)&7u)<<1));}
+    void set_var_overlap(int half_overlap){hdr_.flags=uint16_t(hdr_.flags|0x0100u);hdr_.reserved[1]=uint32_t(half_overlap);}
+    // v0.51, Header::reserved[2] bits 0..7: upper end of the blind extension above the coded range in units of 100 Hz
+    // (0 = none), bits 8..15 / 16..23: its attenuation at the coded edge / at that end in steps of 0.5 dB.
+    // Header::reserved[3] bits 0..7: floor fill, level of the pseudo-noise put into coefficients that decoded to zero,
+    // in 1/64 of the band step (0 = none), bits 8..15: its lower frequency limit in units of 100 Hz.
+    // No header flag: older decoders ignore both fields and decode the file without extension and floor fill.
+    void set_top_extension(int top100,int att0,int att1){hdr_.reserved[2]=(unsigned(top100)&255u)|((unsigned(att0)&255u)<<8)|((unsigned(att1)&255u)<<16);}
+    void set_floor_fill(int level64,int fmin100,bool long_only){hdr_.reserved[3]=(unsigned(level64)&255u)|((unsigned(fmin100)&255u)<<8)|(long_only?0x10000u:0u);}   // bit 16: long blocks only
+    bool var_overlap() const {return (hdr_.flags&0x0100u)!=0;}
+    // v0.54, flag 0x0200: adaptive side information. SuperframePacket::side holds the range-coded side stream
+    // (control fields, block sizes, intensity angles, SGC, SFC, AC gains and the sizes of the scale / LR / escape
+    // streams, see ext/sidecoder.hpp); block_hi, sfc and class_rans are empty. Superframe header: 17-bit payload
+    // size, then the size of the side stream as 4-bit length n and n-1 mantissa bits, padded to a byte.
+    void set_side_ac(){hdr_.flags=uint16_t(hdr_.flags|0x0200u);}
+    bool side_ac() const {return (hdr_.flags&0x0200u)!=0;}
+    // v0.54, flag 0x0400 (only together with 0x0200): the step codes and the L/R step ratios are part of the side
+    // stream as well; scale_rans and lr_rans are empty.
+    void set_side_steps(){hdr_.flags=uint16_t(hdr_.flags|0x0400u);}
+    bool side_steps() const {return (hdr_.flags&0x0400u)!=0;}
     void set_metadata(lxvoxel::metadata::Metadata metadata){metadata_=std::move(metadata);}
     void set_pitch_payload(std::vector<uint8_t> payload){pitch_payload_=std::move(payload);}
-    void add(SuperframePacket&& p){packets_.push_back(std::move(p));}
+    // One superframe in the file syntax (header bits + payload streams), appended to out.
+    void serialize_packet(const SuperframePacket& p,std::vector<uint8_t>& out) const {
+            // v0.31 compact superframe framing. Global frame count and the
+            // normative 32-frame superframe size make per-superframe frame_count
+            // derivable. Symbol counts are also derivable and are not serialized.
+            std::vector<uint8_t> ch; ch.reserve(16);
+            const uint64_t payload64=uint64_t(p.side.size())+uint64_t(p.block_hi.size())+uint64_t(p.sfc.size())
+                +uint64_t(p.scale_rans.size())+uint64_t(p.lr_rans.size())+uint64_t(p.class_rans.size())+uint64_t(p.mag_rans.size())
+                +uint64_t(p.scale_raw.size())+uint64_t(p.lr_raw.size())+uint64_t(p.mag_raw.size());
+            constexpr uint32_t PAYLOAD_BITS=17u;
+            constexpr uint32_t PAYLOAD_LIMIT=uint32_t(1u)<<PAYLOAD_BITS;
+            if(payload64>=PAYLOAD_LIMIT){throw std::runtime_error("VOX superframe payload exceeds v0.31 17-bit limit");}
+            constexpr uint32_t sf_future_bits=0u; // 3 reserved bits
+            SfcBitWriter hb(ch);
+            hb.put(uint32_t(payload64),PAYLOAD_BITS);
+            if(side_ac()){
+                if(!p.block_hi.empty()||!p.sfc.empty()||!p.class_rans.empty()||p.side.size()>=32768u||(side_steps()&&(!p.scale_rans.empty()||!p.lr_rans.empty()))){throw std::runtime_error("VOX superframe does not fit the adaptive side syntax");}
+                unsigned n=0; for(uint32_t v=uint32_t(p.side.size());v;v>>=1)++n;
+                hb.put(n,4u); if(n>1u)hb.put(uint32_t(p.side.size())&((uint32_t(1)<<(n-1u))-1u),n-1u);
+                hb.finish();
+                out.insert(out.end(),ch.begin(),ch.end());
+                for(const auto* v:{&p.side,&p.scale_rans,&p.lr_rans,&p.mag_rans,&p.scale_raw,&p.lr_raw,&p.mag_raw}) out.insert(out.end(),v->begin(),v->end());
+                return;
+            }
+            hb.put(sf_future_bits,3u);
+            auto put_h_uleb=[&](uint32_t v){
+                do{uint8_t b=uint8_t(v&0x7fu);v>>=7;if(v)b|=0x80u;hb.put(b,8u);}while(v);
+            };
+            put_h_uleb(uint32_t(p.sfc.size()));
+            put_h_uleb(uint32_t(p.scale_rans.size()));
+            put_h_uleb(uint32_t(p.lr_rans.size()));
+            put_h_uleb(uint32_t(p.class_rans.size()));
+            put_h_uleb(uint32_t(p.mag_rans.size()));
+            put_h_uleb(uint32_t(p.scale_raw.size()));
+            put_h_uleb(uint32_t(p.lr_raw.size()));
+            hb.finish();
+            out.insert(out.end(),ch.begin(),ch.end());
+            for(const auto* v:{&p.side,&p.block_hi,&p.sfc,&p.scale_rans,&p.lr_rans,&p.class_rans,&p.mag_rans,&p.scale_raw,&p.lr_raw,&p.mag_raw}) out.insert(out.end(),v->begin(),v->end());
+        
+    }
+    // v0.55: streaming of the audio bitstream to a sink while the encoder produces it (the in-process EFX analysis
+    // decodes in a second thread). stream_begin() runs the callback (last header fields), then emits the header;
+    // every add() emits its superframe; stream_end() emits the pitch payload and the end. Same bytes as write().
+    using Sink=std::function<void(const uint8_t*,size_t,bool)>;
+    void set_stream(Sink sink,std::function<void(Writer&)> on_begin){ sink_=std::move(sink); on_begin_=std::move(on_begin); }
+    bool streaming() const { return bool(sink_); }
+    void stream_begin(uint32_t frames){
+        if(!sink_) return;
+        if(on_begin_) on_begin_(*this);
+        Header hh=hdr_; if(hh.frame_count==0) hh.frame_count=frames; hh.reserved[0]=uint32_t(pitch_payload_.size());
+        sink_(reinterpret_cast<const uint8_t*>(&hh),sizeof(hh),false);
+    }
+    void stream_end(){ if(!sink_) return; sink_(pitch_payload_.data(),pitch_payload_.size(),true); sink_=nullptr; }
+    void add(SuperframePacket&& p){
+        if(sink_){ std::vector<uint8_t> b; b.reserve(1u<<15); serialize_packet(p,b); sink_(b.data(),b.size(),false); if(ser_.size()==packets_.size()) ser_.push_back(std::move(b)); }
+        packets_.push_back(std::move(p));
+    }
     uint64_t write(const std::filesystem::path& path) const {
         // Reuse one OS-output buffer per writing thread. Avoid a per-file
         // allocation and collapse small superframe fwrite() calls into
@@ -147,39 +237,10 @@ public:
         Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
         hh.reserved[0]=uint32_t(pitch_payload_.size());
         wr(&hh,sizeof(hh));
-        for(const auto& p:packets_){
-            // v0.31 compact superframe framing. Global frame count and the
-            // normative 32-frame superframe size make per-superframe frame_count
-            // derivable. Symbol counts are also derivable and are not serialized.
-            std::vector<uint8_t> ch; ch.reserve(16);
-            const uint64_t payload64=uint64_t(p.side.size())+uint64_t(p.block_hi.size())+uint64_t(p.sfc.size())
-                +uint64_t(p.scale_rans.size())+uint64_t(p.lr_rans.size())+uint64_t(p.class_rans.size())+uint64_t(p.mag_rans.size())
-                +uint64_t(p.scale_raw.size())+uint64_t(p.lr_raw.size())+uint64_t(p.mag_raw.size());
-            constexpr uint32_t PAYLOAD_BITS=17u;
-            constexpr uint32_t PAYLOAD_LIMIT=uint32_t(1u)<<PAYLOAD_BITS;
-            if(payload64>=PAYLOAD_LIMIT){std::fclose(f);throw std::runtime_error("VOX superframe payload exceeds v0.31 17-bit limit");}
-            constexpr uint32_t sf_future_bits=0u; // 3 reserved bits
-            SfcBitWriter hb(ch);
-            hb.put(uint32_t(payload64),PAYLOAD_BITS);
-            hb.put(sf_future_bits,3u);
-            auto put_h_uleb=[&](uint32_t v){
-                do{uint8_t b=uint8_t(v&0x7fu);v>>=7;if(v)b|=0x80u;hb.put(b,8u);}while(v);
-            };
-            put_h_uleb(uint32_t(p.sfc.size()));
-            put_h_uleb(uint32_t(p.scale_rans.size()));
-            put_h_uleb(uint32_t(p.lr_rans.size()));
-            put_h_uleb(uint32_t(p.class_rans.size()));
-            put_h_uleb(uint32_t(p.mag_rans.size()));
-            put_h_uleb(uint32_t(p.scale_raw.size()));
-            put_h_uleb(uint32_t(p.lr_raw.size()));
-            hb.finish();
-            wr(ch.data(),ch.size());
-            wr(p.side.data(),p.side.size());
-            wr(p.block_hi.data(),p.block_hi.size());
-            wr(p.sfc.data(),p.sfc.size());
-            wr(p.scale_rans.data(),p.scale_rans.size()); wr(p.lr_rans.data(),p.lr_rans.size()); wr(p.class_rans.data(),p.class_rans.size()); wr(p.mag_rans.data(),p.mag_rans.size());
-            wr(p.scale_raw.data(),p.scale_raw.size()); wr(p.lr_raw.data(),p.lr_raw.size()); wr(p.mag_raw.data(),p.mag_raw.size());
-        }
+        std::vector<uint8_t> sb; sb.reserve(1u<<16);
+        const bool cached=!ser_.empty() && ser_.size()==packets_.size();
+        try{ if(cached){ for(const auto& b:ser_) wr(b.data(),b.size()); } else for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); wr(sb.data(),sb.size()); } }
+        catch(const std::runtime_error& e){ if(std::string(e.what())!=".vox write failed") std::fclose(f); throw; }
         wr(pitch_payload_.data(),pitch_payload_.size());
         const uint64_t audio_bytes=bytes;
         try { bytes+=lxvoxel::metadata::write_trailer(f,audio_bytes,metadata_); }

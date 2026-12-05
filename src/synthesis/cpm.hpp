@@ -23,7 +23,6 @@ static inline void physical_line_templates(lx_nsmdct::DCT4Ortho<N>& d,
                                            int ip, float* c5, float* s5){
     constexpr int OH=lx_nsmdct::OVERLAP/2;
     alignas(64) std::array<float,N+2*OH> xc{}, xs{};
-    alignas(64) std::array<float,N> out{};
     const double w=2.0*3.1415926535897932384626433832795*double(freq_hz)/48000.0;
     const double cw=std::cos(w), sw=std::sin(w);
     double c=std::cos(w*(double(pos)-double(OH))), s=std::sin(w*(double(pos)-double(OH)));
@@ -31,10 +30,8 @@ static inline void physical_line_templates(lx_nsmdct::DCT4Ortho<N>& d,
         const int j=n+OH; xc[j]=float(c); xs[j]=float(s);
         const double cn=c*cw-s*sw, sn=s*cw+c*sw; c=cn; s=sn;
     }
-    d.apply_lapped(xc.data()+OH,has_left,has_right,nullptr,nullptr,out.data());
-    for(int t=0;t<5;++t)c5[t]=out[ip+t-2];
-    d.apply_lapped(xs.data()+OH,has_left,has_right,nullptr,nullptr,out.data());
-    for(int t=0;t<5;++t)s5[t]=out[ip+t-2];
+    // Only the 5 bins around ip are used: direct projection instead of two full transforms.
+    d.template apply_lapped_bins2<5>(xc.data()+OH,xs.data()+OH,has_left,has_right,ip-2,c5,s5);
 }
 
 static inline void fit_complex_line5(const float* x,const float* c,const float* s,float& a,float& b){

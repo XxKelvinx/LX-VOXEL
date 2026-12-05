@@ -14,3 +14,11 @@ cmake-build-*/
 *.flac
 __pycache__/
 *.pyc
+build*/
+bench/data/
+bench/results/
+bench/tmp/
+metrics/
+music/
+*.wav
+*.opus

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.1.5 LANGUAGES CXX)
+project(LX_VOXEL VERSION 0.56.0 LANGUAGES CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -24,6 +24,10 @@ target_include_directories(lxvoxel_internal INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(lxvoxel_internal INTERFACE Threads::Threads)
+# MinGW: M_PI needs _USE_MATH_DEFINES.
+if(WIN32)
+  target_compile_definitions(lxvoxel_internal INTERFACE _USE_MATH_DEFINES)
+endif()
 # Compile-time removal of old environment-tuned research pathways.
 if(NOT MSVC)
   target_compile_options(lxvoxel_internal INTERFACE -include "${CMAKE_CURRENT_SOURCE_DIR}/src/release_defaults.hpp")
@@ -84,9 +88,30 @@ if(LXVOXEL_X86)
   endif()
   lxvoxel_apply_avx2_optimizations(lxvoxel_encoder_avx2)
 
+  # v0.55: the AVX2 objects get their own copies of the out-of-line header functions (COMDAT); without this the
+  # linker keeps the SSE4.1 copy for both paths (see cmake/lx_isolate_isa.py). MinGW only; else the plain objects.
+  set(LXVOXEL_ENCODER_AVX2_OBJ $<TARGET_OBJECTS:lxvoxel_encoder_avx2>)
+  set(LXVOXEL_DECODER_AVX2_OBJ $<TARGET_OBJECTS:lxvoxel_decoder_avx2>)
+  if(MINGW AND CMAKE_OBJCOPY AND CMAKE_OBJDUMP)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+      foreach(part encoder decoder)
+        string(TOUPPER "${part}" PART)
+        set(_iso "${CMAKE_CURRENT_BINARY_DIR}/lxvoxel_${part}_avx2_isa.obj")
+        add_custom_command(OUTPUT "${_iso}"
+          COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/cmake/lx_isolate_isa.py"
+                  "${CMAKE_OBJDUMP}" "${CMAKE_OBJCOPY}" "$<TARGET_OBJECTS:lxvoxel_${part}_avx2>" "${_iso}" _lxisa_avx2
+          DEPENDS lxvoxel_${part}_avx2 "$<TARGET_OBJECTS:lxvoxel_${part}_avx2>" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/lx_isolate_isa.py"
+          VERBATIM)
+        set_source_files_properties("${_iso}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        set(LXVOXEL_${PART}_AVX2_OBJ "${_iso}")
+      endforeach()
+    endif()
+  endif()
+
   set(LXVOXEL_ENCODER_OBJECTS
     $<TARGET_OBJECTS:lxvoxel_encoder_sse41>
-    $<TARGET_OBJECTS:lxvoxel_encoder_avx2>)
+    ${LXVOXEL_ENCODER_AVX2_OBJ})
 
   add_library(lxvoxel_decoder_sse41 OBJECT src/decoder/decoder_core.cpp)
   set_target_properties(lxvoxel_decoder_sse41 PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -102,7 +127,7 @@ if(LXVOXEL_X86)
 
   set(LXVOXEL_DECODER_OBJECTS
     $<TARGET_OBJECTS:lxvoxel_decoder_sse41>
-    $<TARGET_OBJECTS:lxvoxel_decoder_avx2>)
+    ${LXVOXEL_DECODER_AVX2_OBJ})
 else()
   add_library(lxvoxel_encoder_neon OBJECT src/encoder/main.cpp)
   target_link_libraries(lxvoxel_encoder_neon PRIVATE lxvoxel_internal)
@@ -120,8 +145,23 @@ else()
   set(LXVOXEL_DECODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_decoder_neon>)
 endif()
 
-add_executable(lxvoxel-enc tools/encoder_cli.cpp ${LXVOXEL_ENCODER_OBJECTS})
-target_link_libraries(lxvoxel-enc PRIVATE lxvoxel_internal lxvoxel_metadata lxvoxel_audio_input)
+# Normative BW64 lattice quantizer, linked into all encoder ISA dispatches.
+if(LXVOXEL_X86)
+  add_library(lxvoxel_bw64 OBJECT src/quant/bw64_r6_dispatch.cpp src/quant/bw64_r6_kernel.cpp src/quant/bw64_r6_scalar.cpp)
+  target_link_libraries(lxvoxel_bw64 PRIVATE lxvoxel_internal)
+  if(MSVC)
+    set_source_files_properties(src/quant/bw64_r6_kernel.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/quant/bw64_r6_kernel.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  endif()
+  list(APPEND LXVOXEL_ENCODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_bw64>)
+else()
+  add_library(lxvoxel_bw64_portable OBJECT src/quant/bw64_r6_fallback.cpp src/quant/bw64_r6_scalar.cpp)
+  target_link_libraries(lxvoxel_bw64_portable PRIVATE lxvoxel_internal)
+  list(APPEND LXVOXEL_ENCODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_bw64_portable>)
+endif()
+add_executable(lxvoxel-enc tools/encoder_cli.cpp src/dsp/huge_alloc.cpp ${LXVOXEL_ENCODER_OBJECTS})
+target_link_libraries(lxvoxel-enc PRIVATE lxvoxel_internal lxvoxel_metadata lxvoxel_audio_input lxvoxel_decoder_core)
 if(WIN32)
   target_link_libraries(lxvoxel-enc PRIVATE shell32)
 endif()
@@ -129,6 +169,13 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_options(lxvoxel-enc PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 lxvoxel_apply_portable_optimizations(lxvoxel-enc)
+# The encoder decodes its own core stream for EFX analysis; decode_stream keeps large arrays on the stack.
+# Windows gives a thread 1 MiB by default, so both command-line tools reserve 256 MiB (virtual, not committed).
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(lxvoxel-enc PRIVATE -Wl,--stack,268435456)
+elseif(MSVC)
+  target_link_options(lxvoxel-enc PRIVATE /STACK:268435456)
+endif()
 
 add_library(lxvoxel_decoder_core STATIC
   src/decoder/dispatch.cpp
@@ -149,12 +196,17 @@ if(LXVOXEL_BUILD_SHARED)
   lxvoxel_apply_optimizations(lxvoxel)
 endif()
 
-add_executable(lxvoxel-dec tools/decoder_cli.cpp)
+add_executable(lxvoxel-dec tools/decoder_cli.cpp src/dsp/huge_alloc.cpp)
 target_link_libraries(lxvoxel-dec PRIVATE lxvoxel_decoder_core)
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_options(lxvoxel-dec PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 lxvoxel_apply_optimizations(lxvoxel-dec)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_options(lxvoxel-dec PRIVATE -Wl,--stack,268435456)
+elseif(MSVC)
+  target_link_options(lxvoxel-dec PRIVATE /STACK:268435456)
+endif()
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT LXVOXEL_IPO_SUPPORTED OUTPUT LXVOXEL_IPO_ERROR)
@@ -171,7 +223,7 @@ if(LXVOXEL_BUILD_TESTS)
     add_test(NAME lxvoxel-smoke COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.sh")
     set_tests_properties(lxvoxel-smoke PROPERTIES ENVIRONMENT "ENC=$<TARGET_FILE:lxvoxel-enc>;DEC=$<TARGET_FILE:lxvoxel-dec>")
   endif()
-  if(WIN32)
+  if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_property_handler.cpp")
     add_executable(lxvoxel-test-property-handler tests/test_property_handler.cpp)
     target_link_libraries(lxvoxel-test-property-handler PRIVATE propsys shlwapi ole32 gdi32)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

@@ -1,111 +1,142 @@
 ![LX-VOXEL](LX-VOXEL-Logo.png)
 
-## Introduction
+# LX-VOXEL
 
-**LX-VOXEL — Low Complexity VOXEL — is an experimental lossy audio codec built around direct lattice vector quantisation (LVQ), fast rANS entropy coding, and an adaptive MDCT with a short overlap.**
+LX-VOXEL is a lossy audio codec I've been building for files: music you encode once and play many times. It is not a
+streaming codec. The encoder looks at the whole track before it decides where the bits go, and that is a big part of
+why it sounds the way it does.
 
-The codec combines four block sizes — **1024, 768, 512, and 384 samples** — with a fixed **128-sample overlap**. This provides a balance between frequency resolution, transient handling, and computational cost.
+The goal I set myself was simple to say and hard to do: beat Opus at the same bitrate, from 48 up to 256 kbit/s. As of
+v0.56 it does, in both metrics I measure with, on songs I never tuned on. Details and the honest caveats are below and
+in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-Its perceptual allocation is driven by **FEAR**, the **Fast Ear Auditory Rate-Model**. **FBR**, the **FEAR Bit Rate** system, translates this analysis into a global bit allocation through water-filling: it distributes the available budget across the track according to perceptual importance.
+It is still experimental. The file format can still change between versions, but the decoder keeps reading older files.
 
-LX-VOXEL brings together several months of research into vector quantisation, transform design, psychoacoustics, and energy preservation. Its central goal is to make these techniques work together in a fast, practical audio codec.
+## How it compares to Opus
 
-## Research Background
+Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 measures the same within ±0.01 at 48–128 kbit/s. Diff is
+LX minus Opus.
 
-### From PULSAR to VOXEL
+| kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 48 | 70.88 | 76.23 | **+5.35** | 4.488 | 4.599 | **+0.112** | 40 / 39 |
+| 64 | 76.71 | 81.73 | **+5.02** | 4.659 | 4.746 | **+0.088** | 40 / 40 |
+| 96 | 85.74 | 89.61 | **+3.88** | 4.835 | 4.893 | **+0.058** | 40 / 40 |
+| 128 | 91.01 | 93.90 | **+2.90** | 4.906 | 4.949 | **+0.043** | 39 / 40 |
+| 192 | 94.67 | 96.97 | **+2.30** | 4.957 | 4.986 | **+0.029** | 39 / 40 |
+| 256 | 96.18 | 98.73 | **+2.56** | 4.977 | 4.994 | **+0.016** | 40 / 40 |
 
-LX-VOXEL is the latest outcome of a longer research journey.
+At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480. Encoding a song
+in a single pass runs at about 189× realtime, roughly as fast as Opus through ffmpeg on the same machine (the
+exact-rate default takes 2–3 passes).
 
-The project began with **PULSAR**, an Opus-inspired experiment using pyramid vector quantisation (PVQ), a technique also used in [Opus/CELT](https://www.rfc-editor.org/rfc/rfc6716.html). Although PULSAR did not reach its intended goals, it provided a starting point for exploring different approaches to audio quantisation.
+A few things you should know about these numbers:
 
-The first **VOXEL** prototypes used scalar quantisation with a trellis search. This produced interesting results at higher bitrates, but the computational cost encouraged further research into alternative quantisers.
+- They come from 40 songs (20-second excerpts) that I kept aside and never tuned on. 24 other songs were used for tuning.
+- Opus is libopus through ffmpeg 8.1, VBR, complexity 10, 20 ms frames. I re-adjust its rate per file until the Opus
+  packets alone carry at least the nominal bitrate. LX-VOXEL is measured on the size of the whole `.vox` file, so if
+  anything LX is the one that gets slightly fewer bits.
+- LXP is my own perceptual model (0–100). Zimtohrli is Google's perceptual metric (MOS 1–5). Both compare against the
+  original, and tuning against metrics is not the same thing as sounding better.
+- I haven't done a blind listening test yet. In my own open listening at 48 and 64 kbit/s LX was clearly better than
+  Opus, and the quality is more predictable from song to song. That's my ears, not a study.
 
-### Exploring Lattice Vector Quantisation
+Where Opus still wins: very dense low impulse trains, like a solo sawtooth bass or a buzzy cello, at 48–64 kbit/s. Opus
+has a pitch pre-filter for that and I don't (yet). Below 48 kbit/s LX-VOXEL is currently only on par with Opus. A mono
+mode with cheap parametric stereo for 16–47 kbit/s is what I'm working on right now.
 
-The next stage explored LVQ, beginning with the **16-dimensional Barnes–Wall lattice**. Experiments expanded to 32 and 64 dimensions, and eventually included attempts to represent entire frames as single large vectors.
+## How it works (short version)
 
-These experiments showed benefits from larger vectors through **space-filling gain, or “room gain,” and more isotropic quantisation error**. A more isotropic error distribution spreads the error more evenly across directions in the vector space. In our experiments, this helped hide quantisation errors perceptually more effectively than scalar quantisation, contributing to better perceived audio quality.
+- **Transform.** An adaptive MDCT with block sizes of 1024, 768 and 512 samples (the format also has 384, but the
+  encoder only uses it at the very end of a file right now). The overlap is short (128 samples) around transients and
+  grows to 512 between stationary blocks. Short overlap keeps pre-echo tight, long
+  overlap keeps tonal sounds clean.
+- **FEAR** (Fast Ear Auditory Rate-Model) is the psychoacoustic model. It works out how much noise each band can hide,
+  including the masking that lingers after loud hits.
+- **FBR** (FEAR Bit Rate) takes those numbers for the *whole file* and water-fills the bit budget across it. The file
+  lands on the target size almost exactly, and a quiet intro is judged on its own instead of being starved because a
+  loud chorus comes later.
+- **Quantisation** is trellis coded (4-state dependent scalar quantisation). Before this I spent months on lattice vector
+  quantisation (Barnes–Wall, Dn, very large vectors). Those quantisers are still in the code as legacy options, and a lot
+  of what I learned there ended up in the trellis version.
+- **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
+- **Stereo** picks L/R or M/S per block and uses intensity stereo in the high bands when it pays off.
+- **Extras:** per-band level correction and shaped noise fill (EFX), a little TNS for sharp high-frequency hits, a
+  bit-free mirror of the 20–21 kHz band, and gap filling above 9.5 kHz at higher rates.
 
-A particularly promising approach was **direct vector quantisation without an explicit shape–gain split**. Instead of normalising a vector and coding its direction and magnitude separately, direct LVQ represents both through the selected lattice point at the chosen quantisation scale.
+The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-This allows the quantiser to represent amplitude as part of the vector itself and became one of the central ideas behind VOXEL.
+### Where it came from
 
-### Short Overlap and Adaptive Blocks
+LX-VOXEL started as PULSAR, an Opus-inspired experiment with pyramid vector quantisation. That didn't go where I
+wanted. The first VOXEL prototypes used scalar quantisation with a trellis, then I went deep into lattices: the
+16-dimensional Barnes–Wall lattice, then 32 and 64 dimensions, even whole frames as a single vector. Bigger vectors
+spread the error more evenly and hide it better, and quantising the coefficients directly, without splitting them into
+shape and gain, turned out to be one of the key ideas.
 
-Quantisation was only part of the problem. The transform also had a substantial effect on the character of the reconstructed audio.
+The "LX" (low complexity) part was about making all of that fast. Over time the trellis quantiser came back and won, the
+psychoacoustics got a lot smarter, and the bit allocation went global. The [changelog](CHANGELOG.md) tells the story
+from v0.44 on, with numbers for every step.
 
-In our experiments, longer overlaps could reduce spectral leakage for relatively stationary signals, but could also spread quantisation artefacts further in time. Around transients, this temporal smearing could be more objectionable than the spectral trade-offs of a shorter overlap.
+## Building
 
-These observations led to the short-overlap MDCT used in LX-VOXEL.
+You need CMake 3.16 or newer and a C++20 compiler. On Windows I build with MinGW-w64 (GCC) and Ninja:
 
-Adaptive block switching was then introduced, with the final block sizes settling at **1024, 768, 512, and 384 samples**. Longer blocks provide finer frequency resolution, while shorter blocks improve temporal localisation.
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
 
-The 384-sample minimum was a deliberate compromise. In our experiments, it retained useful frequency resolution while handling transients effectively in combination with the short overlap.
+That gives you `lxvoxel-enc`, `lxvoxel-dec` and the decoder library `lxvoxel` (DLL or shared library, C API in
+[include/lxvoxel/lxvoxel.h](include/lxvoxel/lxvoxel.h)). Linux builds the same way. If Python 3 is around, the MinGW
+build uses it for a small step that keeps the AVX2 code path from being swapped for the SSE one by the linker.
 
-### Building a Lower-Complexity Codec
+The encoder picks SSE4.1, AVX2+FMA or NEON at runtime, and all paths produce the same bits.
 
-LX-VOXEL emerged from the idea of turning the broader VOXEL research into a simpler, faster implementation.
+## Using it
 
-It uses the **Dₙ lattice** instead of the more complex lattices explored in earlier prototypes. Its simple structure allows quantisation to remain close to coordinate-wise rounding, followed by a parity correction.
+```
+lxvoxel-enc song.flac --kbps 96 -o song.vox
+lxvoxel-dec song.vox song.f32
+```
 
-Grouping more coefficients into a vector provided a practical way to retain useful vector-quantisation behaviour while keeping the underlying lattice inexpensive to process.
+- Input is FLAC (Windows only for now, through Media Foundation) or raw 48 kHz stereo float32 (`.f32`, interleaved).
+  FLAC tags and cover art are copied into the `.vox` file.
+- The decoder writes raw 48 kHz stereo float32. To listen to it:
+  `ffmpeg -f f32le -ar 48000 -ac 2 -i song.f32 song.wav`
+- `--kbps` is the rate of the whole file, everything included.
+- `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder usually runs its
+  pass 2–3 times (66–77× realtime). `--fbr` adds whole-track probes on top and is slower.
+- `--verify` decodes the finished file once more and checks it against the encoder's own decode.
 
-In our experiments, this approach brought the initial quantisation stage close to the speed of scalar quantisation, making it a promising foundation for a codec focused on low complexity.
+## Status and known issues
 
-### FEAR, Bit Allocation, and Energy Stability
+- **48 kHz stereo only.** No mono input, no 44.1 kHz (resample first), no WAV in or out yet. That's next on the list.
+- **Rare encoder crash with 2 threads**, roughly 1 in 300 runs under heavy load. With `LX_THREADS=1` it doesn't happen
+  and the output is bit-identical. I'm hunting it.
+- **Below 48 kbit/s** it is only on par with Opus for now (see above).
+- The code still carries a lot of research switches. Most of them only exist with `-DLXVOXEL_RESEARCH_ENV`; a few
+  environment variables (`LX_THREADS` and some diagnostics) are still read by normal builds.
 
-A fast quantiser still needs effective psychoacoustics.
+## Repository layout
 
-**FEAR** was developed and tuned using feedback from [Zimtohrli](https://github.com/google/zimtohrli), a perceptual audio similarity metric. The aim was to reduce perceptually significant errors by directing precision toward the regions where it mattered most.
-
-This research also highlighted the importance of temporal behaviour and energy stability. Minimising coefficient error alone did not consistently produce the most stable perceptual result: changes in reconstructed energy between frames could remain audible.
-
-To address the quantisation error and energy mismatch, LX-VOXEL incorporates **vector refinement that optimises mean squared error (MSE) and energy preservation**. A decoder-side conditional gain correction further adjusts reconstruction energy using information derived from the decoded lattice vectors.
-
-Together, these techniques improved energy stability and perceived consistency in our development tests.
-
-## Results and Findings
-
-The research led to several practical findings:
-
-- **Larger vectors provided perceptual benefits.** Space-filling gain and more isotropic quantisation error improved perceived quality, with isotropy helping hide errors more effectively than scalar quantisation.
-- **Simple lattices can be useful foundations for fast audio coding.** The Dₙ lattice offered a workable balance between vector quantisation and computational cost.
-- **Short overlap worked well with the selected block sizes.** This combination provided effective transient handling while retaining useful frequency resolution.
-- **MSE and energy preservation both matter.** Vector refinement optimises these two objectives, while decoder-side gain correction further improves reconstructed energy.
-- **Global allocation connects the individual components.** FEAR supplies the perceptual priorities, while FBR distributes the track’s available bit budget across them.
-
-The resulting implementation includes command-line encoding and decoding tools, metadata support, and a reusable decoder exposed through a C API. CPU dispatch provides an SSE4.1 baseline and an AVX2/FMA path on x86, with a NEON implementation for ARM.
-
-These findings describe the project’s development experience; quantitative comparisons require published benchmark conditions and results.
-
-## Use Cases
-
-**Offline audio encoding**
-
-The default global allocation approach is suited to file encoding, where the encoder can analyse the complete track before distributing its bit budget. The current audio format targets 48 kHz stereo.
-
-**Custom playback applications**
-
-The decoder C API supports integration into players and other applications, including PCM reads, seeking, and access to metadata and embedded cover art.
-
-**Audio codec research**
-
-LX-VOXEL provides an implementation for exploring direct LVQ, perceptual water-filling, adaptive transforms, and vector refinement that optimises MSE and energy preservation.
-
-## Summary
-
-LX-VOXEL brings the broader VOXEL research into a codec built around a computationally simple lattice and a carefully coordinated perceptual pipeline.
-
-Larger vectors offered benefits through space-filling gain and isotropic error behaviour. Short overlap and adaptive blocks shaped how those errors behaved in time, while FEAR and FBR directed precision toward perceptually important regions. Vector refinement and decoder-side gain correction helped preserve reconstruction energy.
-
-LX-VOXEL combines these lessons into a practical implementation for further experimentation and integration.
+| Folder | What's in it |
+|---|---|
+| `src/` | the codec: transform, psychoacoustics, quantisers, entropy coding, encoder and decoder |
+| `include/lxvoxel/` | public C API of the decoder |
+| `tools/` | command-line encoder and decoder |
+| `docs/` | how it works and how it was measured |
+| `bench/` | the scripts I measure with; they need your own music and the metric tools, see [bench/README.md](bench/README.md) |
+| `tests/` | a small encode/decode smoke test |
 
 ## License
 
-LX-VOXEL is distributed under the **LX-VOXEL Source License 1.2**. See [LICENSE](https://github.com/XxKelvinx/LX-VOXEL/blob/main/LICENSE) for the applicable terms.
+LX-VOXEL is released under the **LX-VOXEL Source License 1.2**, see [LICENSE](LICENSE).
 
-## Acknowledgements and AI Assistance
+## Thanks
 
-LX-VOXEL was developed with the help of **GPT 5.6 Sol**.
+To the people behind Opus and CELT, whose work I learned a lot from, and to the Zimtohrli authors at Google for a metric
+I could actually tune against.
 
-This README was also written and edited with AI assistance.
+I won't pretend I did this alone: a lot of the code, the measurements and these docs were done together with AI
+assistants (GPT 5.6 Sol early on, Claude for the later versions). The ideas, the direction and the listening are mine.

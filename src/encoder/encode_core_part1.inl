@@ -1,4 +1,5 @@
 Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nullptr,vox_beta::Writer* vox=nullptr,float physical_target_kbps=0.0f,float allocation_target_kbps=0.0f,size_t max_superframes=std::numeric_limits<size_t>::max(),double startup_pilot_entropy_bits=0.0,double startup_pilot_overhead_bits=0.0,PilotStats* pilot_stats=nullptr,const PilotStats* startup_pilots=nullptr){
+    LXT_MARK(0);
     // R220 low-rate profile.  Keep the frozen 20-kHz/48-ERB syntax, but at
     // <140 kbit/s encode only source support below 16.59 kHz.  Fast-FBR is first
     // solved in its calibrated full-band domain; a constrained post-solve then
@@ -87,7 +88,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
     cells.reserve(frame_capacity*ERB_BANDS);
     std::vector<uint8_t> modes;
     modes.reserve(frame_capacity);
-    std::vector<float> statStructMotion, statStereoNorm;
+    std::vector<float> statStructMotion, statStereoNorm, statFrameNov, statFramePer;
     statStructMotion.reserve(frame_capacity); statStereoNorm.reserve(frame_capacity);
     std::vector<std::array<float,ERB_BANDS>> statEL,statER,statCR,statL1LR,statL1MS,statMask,statRelMask,statEta,statNv,statLf,statFear4,statFearTonal,statLineC4,statLineCrest,statLineProm,statLineFreq,statLineWidth,statLinePeak,statLinePeakFreq;
     statEL.reserve(frame_capacity);statER.reserve(frame_capacity);statCR.reserve(frame_capacity);
@@ -109,6 +110,38 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 
     FearTemporalVariable48 tmL,tmR;
     tmL.init(fL,SR);tmR.init(fL,SR);
+    // Forward masking (LX_FM_TAU > 0): the threshold of a frame is computed from the energies of that frame alone, so
+    // the model does not know that a strong hit still masks quiet detail in the frames after it. fmL / fmR carry the
+    // full excitation (spread of all bands, own band included) forward with an exponential decay per band: time
+    // constant LX_FM_TAU * (8 ms + 100 Hz / f * 22 ms), the smearing of excitation patterns in ITU-R BS.1387. What the
+    // carried excitation exceeds the present one by is added to the threshold (times LX_FM_GAIN): nothing changes in a
+    // stationary signal, and the frames after a hit get the masking the hit leaves behind.
+    std::array<double,ERB_BANDS> fmL{},fmR{};
+    static const double fm_tau=[](){const char* p=::lxvoxel_release_env("LX_FM_TAU");return p?std::atof(p):0.0;}();
+    static const double fm_gain=[](){const char* p=::lxvoxel_release_env("LX_FM_GAIN");return p?std::atof(p):1.0;}();
+    // LX_FM_CAP > 1: the threshold rises by at most this factor, so masked detail is coded more coarsely, not dropped.
+    static const double fm_cap=[](){const char* p=::lxvoxel_release_env("LX_FM_CAP");return p?std::atof(p):0.0;}();
+    // Level-dependent masking (LX_LVL_GAMMA > 0): the masking part of the threshold (above the threshold in quiet) is
+    // scaled by (level / mean level of the file)^gamma, the level being the power of the input around the frame with
+    // a hold of LX_LVL_TAU seconds after loud frames. A quiet passage (an intro) then gets lower thresholds than the
+    // loud passages of the same file, which pay for it; the ratio is limited to -30 .. +10 dB.
+    static const double lvl_gamma=[](){const char* p=::lxvoxel_release_env("LX_LVL_GAMMA");return p?std::atof(p):0.0;}();
+    static const double lvl_tau=[](){const char* p=::lxvoxel_release_env("LX_LVL_TAU");return p?std::atof(p):0.2;}();
+    double lvl_mean=0.0, lvl_state=0.0;
+    // Upward spread of masking (LX_UP_DB < 0): the spreading kernel of the model is symmetric and falls by about
+    // 30 / 52 / 66 dB at 1 / 2 / 3 Bark, so a loud low masker (kick, bass) masks nothing a few Bark above it. Here the
+    // excitation of every band is carried upwards with the level-dependent slope of Terhardt
+    // (24 + 0.23 / f[kHz] - 0.2 L[dB SPL] dB per Bark, at least LX_UP_SMIN) and added to the bands above it,
+    // LX_UP_DB below the masker. Levels follow from the model's own threshold in quiet (full scale = 100 dB SPL).
+    static const double up_db=[](){const char* p=::lxvoxel_release_env("LX_UP_DB");return p?std::atof(p):0.0;}();
+    // research: noise-like bands mask their own quantisation noise (noise masks noise far better than a tone does).
+    // LX_NMT_DB < 0: a band whose coefficients are flat adds 10^(dB/10) of its own energy to its threshold.
+    static const double nmt_g=[](){const char* p=::lxvoxel_release_env("LX_NMT_DB");const double v=p?std::atof(p):0.0;return v<0.0?std::pow(10.0,v/10.0):0.0;}();
+    static const double nmt_lo=[](){const char* p=::lxvoxel_release_env("LX_NMT_LO");return p?std::atof(p):0.35;}();
+    static const double nmt_hi=[](){const char* p=::lxvoxel_release_env("LX_NMT_HI");return p?std::atof(p):0.60;}();
+    static const double nmt_cap=[](){const char* p=::lxvoxel_release_env("LX_NMT_CAP");return p?std::atof(p):0.0;}();
+    static const double up_smin=[](){const char* p=::lxvoxel_release_env("LX_UP_SMIN");return p?std::atof(p):6.0;}();
+    if(lvl_gamma>0.0){ for(size_t i=0;i<2*ns;++i) lvl_mean+=double(stereo[i])*double(stereo[i]); lvl_mean/=std::max<double>(1.0,double(ns)); }
 
     size_t pos=0,coff=0,qoff=0;
     double target_dims=0.0;
@@ -281,6 +314,10 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                          : max_k==K_SHORT ? BlockSize::Short512
                                          : BlockSize::Micro256;
         double frame_struct_motion=0.0;
+        float frame_nov=1.0e9f;   // novelty of the frame (block decision), for the TNS guard
+        float frame_per=0.0f;   // envelope periodicity around the block, optionally the largest of the positions -reach, 0, +reach
+        if(lx_tns::config().per>0.0 || lx_tns::config().per2>0.0){ const long long reach=(long long)lx_tns::config().per_reach;
+            for(long long o=-reach;o<=reach;o+=(reach>0?reach:1)){ const long long q=(long long)pos+o; if(q>=513 && q+1536<=(long long)ns) frame_per=std::max(frame_per,lx_envelope_periodicity(stereo+2*q)); } }
         static const bool disable_256=[](){const char* p=::lxvoxel_release_env("LX_DISABLE_256");return p && std::atoi(p)!=0;}();
         if(can_long){
             const bool left=!plan.empty();
@@ -296,11 +333,45 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             const float bal_pcm=2.0f*fall_pcm/(fall_pcm+lx_tf.rise+std::numeric_limits<float>::min());
             const double cert_hom=std::sqrt(std::max(double(lx_tf.duty)*double(lx_tf.hp_duty),
                                                      std::numeric_limits<double>::min()));
-            const double temporal_cert=(double(lx_tf.coarse_mask)*double(pgeom_pcm)*double(lx_tf.rise)
+            // Novelty: an attack counts only as far as it rises above what the preceding K_LONG samples already
+            // contained. A low pitched, overtone-rich tone (brass, bowed string, voice, saw bass) is a pulse train:
+            // its energy jumps from cell to cell, but every pulse was preceded by an equal one a few milliseconds
+            // earlier, so the long transform is the right one and its spread is covered by post-masking.
+            static const float nov_lo=[](){const char* p=::lxvoxel_release_env("LX_NOV_LO");return p?std::strtof(p,nullptr):0.0f;}();
+            static const float nov_hi=[](){const char* p=::lxvoxel_release_env("LX_NOV_HI");return p?std::strtof(p,nullptr):0.0f;}();
+            // LX_NOV_WIN=2 takes the quieter of the two preceding windows of K_LONG samples as the reference (the sound
+            // must have been going on for 2*K_LONG samples). Measured: no gain on music, slightly worse on pulse
+            // trains, so one window is the default.
+            static const int nov_win=[](){const char* p=::lxvoxel_release_env("LX_NOV_WIN");return p?std::atoi(p):1;}();
+            // LX_NOV_SLO / LX_NOV_SHI: own ramp for the ambiguous path below (default: the same ramp). The gate has to
+            // act there - on the certificate alone, pulse trains keep their short blocks.
+            static const float nov_slo=[](){const char* p=::lxvoxel_release_env("LX_NOV_SLO");return p?std::strtof(p,nullptr):-1.0f;}();
+            static const float nov_shi=[](){const char* p=::lxvoxel_release_env("LX_NOV_SHI");return p?std::strtof(p,nullptr):-1.0f;}();
+            float nov=1.0e9f, nov_scale=1.0f, nov_scale_s=1.0f;
+            if(nov_hi>nov_lo && pos>=size_t(K_LONG)+1){
+                float he=0.0f,hh=0.0f; lx_pair_history(stereo+2*pos,he,hh);
+                if(nov_win>=2){
+                    float he2=0.0f,hh2=0.0f;
+                    if(pos>=2u*size_t(K_LONG)+1u) lx_pair_history(stereo+2*(pos-size_t(K_LONG)),he2,hh2);
+                    he=std::min(he,he2); hh=std::min(hh,hh2);
+                }
+                const float tinyf=std::numeric_limits<float>::min();
+                nov=std::max(lx_tf.pair_e/(he+tinyf),lx_tf.pair_h/(hh+tinyf));
+                nov_scale=std::clamp((nov-nov_lo)/(nov_hi-nov_lo),0.0f,1.0f);
+                frame_nov=nov;
+                const float slo=nov_slo<0.0f?nov_lo:nov_slo, shi=nov_shi<0.0f?nov_hi:nov_shi;
+                nov_scale_s=shi>slo?std::clamp((nov-slo)/(shi-slo),0.0f,1.0f):1.0f;
+            }
+            const double temporal_cert=double(nov_scale)*(double(lx_tf.coarse_mask)*double(pgeom_pcm)*double(lx_tf.rise)
                                       *std::sqrt(std::max(0.0,1.0-double(lx_tf.hp_duty))))
                                      /(cert_hom*std::max(double(bal_pcm),
                                                         std::sqrt(std::numeric_limits<double>::min())));
+#ifdef LXVOXEL_RESEARCH_ENV
+            static const int research_maxlevel=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}();
+            const bool certified_short=temporal_cert>2.0 && research_maxlevel>0;   // level 0 needs the full long analysis
+#else
             const bool certified_short=temporal_cert>2.0;
+#endif
 
             if(certified_short){
                 // Preserve the most important part of R81's prospective memory
@@ -344,6 +415,11 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 }
                 int level=2;
                 if(!disable_256 && double(K_LONG)*double(lx_tf.hp_duty)<=double(K_256)) level=3;
+#ifdef LXVOXEL_RESEARCH_ENV
+                { static const int ml=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}(); level=std::min(level,ml);
+                  static const bool dmp=std::getenv("LX_DUMP_BLOCK")!=nullptr;
+                  if(dmp) std::fprintf(stderr,"BLK pos=%zu cert=1 nov=%.2f tc=%.3f peak=%.2f hpk=%.2f tv=%.3f rise=%.3f cm=%.3f duty=%.3f hpd=%.3f lvl=%d\n",pos,nov,temporal_cert,lx_tf.peak,lx_tf.hp_peak,lx_tf.tv,lx_tf.rise,lx_tf.coarse_mask,lx_tf.duty,lx_tf.hp_duty,level); }
+#endif
                 chosen=block_from_level(level);
             } else {
             // Ambiguous region: retain the original R81 prospective path exactly.
@@ -514,7 +590,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             // track-tuned or fixed scalar decision threshold.
             const float pgeom=pgeom_pcm;
             const float temporal_exposure=std::sqrt(std::max(0.0f,1.0f-lx_tf.hp_duty));
-            const float score=aud*lx_tf.coarse_mask*pgeom*lx_tf.rise*temporal_exposure;
+            const float score=nov_scale_s*aud*lx_tf.coarse_mask*pgeom*lx_tf.rise*temporal_exposure;
 
             const float sflat=std::sqrt(std::max(0.0f,flat));
             const float shpduty=std::sqrt(std::max(0.0f,lx_tf.hp_duty));
@@ -554,6 +630,25 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                             :(nineA < 64.0*B) ? 1
                             :(nineA < 256.0*B) ? 2 : 3;
             if(disable_256 && level==3) level=2;
+            // Onset alignment. The detector above judges the shape of the next K_LONG samples; an onset that sits
+            // late in them, or shortly behind them, would end up some hundred samples inside a block and its
+            // quantisation noise in front of it. Blocks can be 512, 768 or 1024 samples long, so a boundary can
+            // be put at most 255 samples in front of any onset that is at least 512 samples away: 512..767 -> 512,
+            // 768..1023 -> 768, 1280..1535 -> 768 now (and 512 next). Only raises the level, never lowers it.
+            // Off by default (LX_ONS_THR=0): with 16 it gains on clean synthetic hi-hats (Zimtohrli +0.07 at
+            // 48 kbit/s) but nothing on music (two songs, four time shifts each: LXP -0.2, Zimtohrli +-0).
+            static const float ons_thr=[](){const char* p=::lxvoxel_release_env("LX_ONS_THR");return p?std::strtof(p,nullptr):0.0f;}();
+            int ons_cell=-1;
+            if(ons_thr>0.0f && pos>=size_t(K_LONG)+1 && pos+size_t(13*128)<=ns){
+                ons_cell=lx_onset_cell(stereo+2*pos,12,ons_thr);
+                if(ons_cell==4 || ons_cell==5) level=std::max(level,2);
+                else if((ons_cell==6 || ons_cell==7 || ons_cell==10 || ons_cell==11) && level==0) level=1;
+            }
+#ifdef LXVOXEL_RESEARCH_ENV
+            { static const int ml=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}(); level=std::min(level,ml);
+              static const bool dmp=std::getenv("LX_DUMP_BLOCK")!=nullptr;
+              if(dmp) std::fprintf(stderr,"BLK pos=%zu oc=%d cert=0 nov=%.2f tc=%.3f peak=%.2f hpk=%.2f tv=%.3f rise=%.3f cm=%.3f duty=%.3f hpd=%.3f aud=%.3f score=%.4f thr=%.4f sm=%.4f press=%.3f A=%.4f B=%.4f conc=%.3f curv=%.3f nov=%.3f flat=%.3f lvl=%d\n",pos,ons_cell,nov,temporal_cert,lx_tf.peak,lx_tf.hp_peak,lx_tf.tv,lx_tf.rise,lx_tf.coarse_mask,lx_tf.duty,lx_tf.hp_duty,aud,score,threshold,struct_motion,pressure,A,B,md_pconc,md_curv,md_novel,flat,level); }
+#endif
             chosen=block_from_level(level);
             }
         }
@@ -595,9 +690,30 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             trJoint.push_back(_trJ); trPersist.push_back(_trP);
         }
         statStructMotion.push_back(float(frame_struct_motion));
+        statFrameNov.push_back(frame_nov); statFramePer.push_back(frame_per);
         cells.resize((fi+1)*ERB_BANDS);
 
+        // research port of TNS v2 (unified v2, out-of-band side file LX_TNS_SIDE): frequency-domain LPC over the
+        // HF region applied to the spectrum before analysis/quantisation; the decoder applies the inverse IIR.
+        if(lx_efx::control().capture && lx_efx::control().top100>0){   // v0.51: level above the coded range against its mirror image below
+            lx_efx::Control& xc=lx_efx::control(); const int cb=int(fr.coded_bins), n=lx_efx::top_bin(int(fr.k),xc.top100)-cb;
+            if(n>0 && cb-n>=0){ const float* a=cL.data()+coff; const float* b=cR.data()+coff; double eh=0.0,es=0.0;
+                for(int j=0;j<n;++j){ eh+=double(a[cb+j])*a[cb+j]+double(b[cb+j])*b[cb+j]; es+=double(a[cb-1-j])*a[cb-1-j]+double(b[cb-1-j])*b[cb-1-j];
+                    if(j==n/2-1 || j==n-1){ const int h=(j==n-1)?1:0; xc.topHi[h]+=eh; xc.topSrc[h]+=es; eh=0.0; es=0.0; } } } }
+        bool tns_on_frame=false;
+        lx_tns::P2 tns_frame{};
+        if(lx_tns::lo_band()<ERB_BANDS && lx_tns::v2() && lx_efx::control().capture){
+            const auto& tedge=edges_for(fr.block);
+            lx_tns::blockK()=int(fr.k); lx_tns::frame_novelty()=frame_nov; lx_tns::frame_periodicity()=frame_per;
+            const auto P2=lx_tns::analyse_v2(cL.data()+coff,cR.data()+coff,tedge,lx_tns::lo_band(),int(fr.coded_bins),lx_tns::order_for(int(fr.k)));
+            tns_frame=P2; tns_on_frame=((P2.mode[0]|P2.mode[1]|P2.mode[2]|P2.mode[3])&15)!=0;
+        }
         float*l=cL.data()+coff,*r=cR.data()+coff;
+        {   // research: dump the original L/R MDCT spectra per frame for decoder-side oracle studies
+            static FILE* dump=[](){const char*p=std::getenv("LX_DUMP_ORIG");return p?std::fopen(p,"wb"):nullptr;}();
+            lx_efx::Control& xc=lx_efx::control(); if(xc.capture){ xc.origL.emplace_back(l,l+fr.k); xc.origR.emplace_back(r,r+fr.k); lx_tns::captured().push_back(tns_frame); }
+            if(dump){ const int32_t kk=int32_t(fr.k); std::fwrite(&kk,4,1,dump); std::fwrite(l,4,size_t(fr.k),dump); std::fwrite(r,4,size_t(fr.k),dump); std::fflush(dump); }
+        }
         std::array<float,ERB_BANDS> enL{},enR{},cross{},l1LR{},l1MS{},slL{},slR{},nvL{},nvR{},rawL{},rawR{},imL{},imR{},maskERB{},relMaskERB{};
         std::array<float,ERB_BANDS> fear4_pressure{}, fear4_tonal{};
         fear4w.start(l,r,fr.k,fr.coded_bins,&fear4_pressure,&fear4_tonal);
@@ -606,7 +722,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         const auto& frame_spread=spread_for(fr.block);
         const auto& frame_w5=w5_for(fr.block);
 
-        if(fr.block==BlockSize::Long2048){
+        if(fr.block==BlockSize::Long2048 && !tns_on_frame){
             enL=longEL;enR=longER;cross=longCross;l1LR=longL1LR;l1MS=longL1MS;
         }else{
             for(int b=0;b<ERB_BANDS;++b){
@@ -704,6 +820,29 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         tmL.analyze(enL,fr.block,slL,nvL);tmR.analyze(enR,fr.block,slR,nvR);
         std::array<double,ERB_BANDS+4> baseThL{},baseThR{},baseRelL{},baseRelR{};
         std::array<double,ERB_BANDS> isoPre{};
+        std::array<double,ERB_BANDS> fmNowL{},fmNowR{};
+        std::array<double,ERB_BANDS> upL{},upR{};
+        if(up_db<0.0){
+            const double g=std::pow(10.0,up_db/10.0), df=double(SR)/(2.0*double(fr.k));
+            auto bark=[](double f){ return 13.0*std::atan(0.00076*f)+3.5*std::atan((f/7500.0)*(f/7500.0)); };
+            double cl=0.0, cr=0.0, zprev=0.0, fprev=100.0, athprev=1.0, athdbprev=0.0;
+            for(int b=0;b<ERB_BANDS;++b){
+                const double fc=0.5*double(frame_edge[b]+frame_edge[b+1])*df, z=bark(fc);
+                if(b>0){
+                    const double dz=z-zprev;
+                    auto fall=[&](double c){
+                        if(!(c>0.0)) return 0.0;
+                        const double lvl=athdbprev+10.0*std::log10(c/athprev);
+                        const double sl=std::max(up_smin,24.0+0.23/(fprev*0.001)-0.2*lvl);
+                        return c*std::pow(10.0,-sl*dz/10.0);
+                    };
+                    cl=fall(cl); cr=fall(cr);
+                    upL[b]=g*cl; upR[b]=g*cr;
+                }
+                cl=std::max(cl,double(enL[b])); cr=std::max(cr,double(enR[b]));
+                zprev=z; fprev=std::max(fc,20.0); athprev=std::max(double(frame_ath[b]),1e-30); athdbprev=Fear48::ath_db_spl(fc);
+            }
+        }
         // Pass 1: the production auditory spread.  This is the only dense 48x48 pass.
         for(int b=0;b<ERB_BANDS;++b){
             float xl=frame_ath[b],xr=xl;
@@ -716,8 +855,10 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #else
             for(int j=0;j<ERB_BANDS;++j){const float k=frame_spread[b][j];xl+=k*enL[j];xr+=k*enR[j];}
 #endif
+            if(up_db<0.0){ xl+=float(upL[b]); xr+=float(upR[b]); }
             const double ath=double(frame_ath[b]);
             const double diag=double(frame_spread[b][b]);
+            fmNowL[b]=double(xl); fmNowR[b]=double(xr);
             baseThL[b+2]=std::max(ath,double(xl)-diag*double(enL[b]));
             baseThR[b+2]=std::max(ath,double(xr)-diag*double(enR[b]));
             // Relative external masking only: remove the absolute ATH term and
@@ -729,18 +870,44 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             const double d=2.0*double(n),ee=double(enL[b])+double(enR[b]),l1=double(l1LR[b]);
             isoPre[b]=std::clamp((l1*l1)/(d*ee+std::numeric_limits<double>::min()),1.0/d,1.0);
         }
+        double lvl_factor=1.0;
+        if(lvl_gamma>0.0 && lvl_mean>0.0){
+            const size_t s0=std::min(size_t(fr.sample_pos),ns), s1=std::min(s0+size_t(fr.k),ns);
+            double p=0.0; for(size_t i=2*s0;i<2*s1;++i) p+=double(stereo[i])*double(stereo[i]);
+            p/=std::max<double>(1.0,double(s1-s0));
+            lvl_state=std::max(p,lvl_state*std::exp(-(double(fr.k)/double(SR))/lvl_tau));
+            lvl_factor=std::pow(std::clamp(lvl_state/lvl_mean,1.0e-3,10.0),lvl_gamma);
+        }
         // Pass 2: LX-FEAR Arith-5 production path. Five fixed taps, branchless on signal values.
         for(int b=0;b<ERB_BANDS;++b){
             const auto& W=frame_w5[b];
             const double* l=baseThL.data()+b;
             const double* r=baseThR.data()+b;
             const double ath=double(frame_ath[b]);
-            const double thL=std::max(ath,W[0]*l[0]+W[1]*l[1]+W[2]*l[2]+W[3]*l[3]+W[4]*l[4]);
-            const double thR=std::max(ath,W[0]*r[0]+W[1]*r[1]+W[2]*r[2]+W[3]*r[3]+W[4]*r[4]);
+            double thL=std::max(ath,W[0]*l[0]+W[1]*l[1]+W[2]*l[2]+W[3]*l[3]+W[4]*l[4]);
+            double thR=std::max(ath,W[0]*r[0]+W[1]*r[1]+W[2]*r[2]+W[3]*r[3]+W[4]*r[4]);
             const double* rl=baseRelL.data()+b;
             const double* rr=baseRelR.data()+b;
-            const double relL=std::max(0.0,W[0]*rl[0]+W[1]*rl[1]+W[2]*rl[2]+W[3]*rl[3]+W[4]*rl[4]);
-            const double relR=std::max(0.0,W[0]*rr[0]+W[1]*rr[1]+W[2]*rr[2]+W[3]*rr[3]+W[4]*rr[4]);
+            double relL=std::max(0.0,W[0]*rl[0]+W[1]*rl[1]+W[2]*rl[2]+W[3]*rl[3]+W[4]*rl[4]);
+            double relR=std::max(0.0,W[0]*rr[0]+W[1]*rr[1]+W[2]*rr[2]+W[3]*rr[3]+W[4]*rr[4]);
+            if(fm_tau>0.0){
+                const double fc=0.5*double(frame_edge[b]+frame_edge[b+1])*line_df;
+                const double tau=fm_tau*(0.008+100.0/std::max(fc,100.0)*0.022);
+                const double a=std::exp(-(double(fr.k)/double(SR))/tau);
+                const double kk=double(fr.k);                 // the state is a power (energy per coefficient): block sizes differ
+                const double cl=a*fmL[b]*kk, cr=a*fmR[b]*kk;
+                double xl=fm_gain*std::max(0.0,cl-fmNowL[b]), xr=fm_gain*std::max(0.0,cr-fmNowR[b]);
+                if(fm_cap>1.0){ xl=std::min(xl,(fm_cap-1.0)*thL); xr=std::min(xr,(fm_cap-1.0)*thR); }   // coarser, not dropped
+                thL+=xl; thR+=xr; relL+=xl; relR+=xr;
+                fmL[b]=std::max(fmNowL[b],cl)/kk; fmR[b]=std::max(fmNowR[b],cr)/kk;
+            }
+            if(nmt_g>0.0 && frame_edge[b+1]-frame_edge[b]>=4){
+                const double nl=std::clamp((isoPre[b]-nmt_lo)/(nmt_hi-nmt_lo),0.0,1.0);
+                double xl=nmt_g*nl*double(enL[b]), xr=nmt_g*nl*double(enR[b]);
+                if(nmt_cap>1.0){ xl=std::min(xl,(nmt_cap-1.0)*thL); xr=std::min(xr,(nmt_cap-1.0)*thR); }
+                thL+=xl; thR+=xr; relL+=xl; relR+=xr;
+            }
+            if(lvl_factor!=1.0){ thL=ath+(thL-ath)*lvl_factor; thR=ath+(thR-ath)*lvl_factor; relL*=lvl_factor; relR*=lvl_factor; }
             maskERB[b]=float(thL+thR);
             relMaskERB[b]=float(relL+relR);
             rawL[b]=float(fear_v3_error_importance(enL[b],slL[b],thL,nvL[b]));
@@ -752,6 +919,12 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             imL[b]=rawL[b]+nvL[b]/(1.f+nvL[b])*(smL-rawL[b]);
             imR[b]=rawR[b]+nvR[b]/(1.f+nvR[b])*(smR-rawR[b]);
         }
+#ifdef LXVOXEL_RESEARCH_ENV
+        { static FILE* fd=[](){const char*p=std::getenv("LX_DUMP_IM");return p?std::fopen(p,"w"):nullptr;}();
+          if(fd){ std::fprintf(fd,"I %zu pos %zu k %d |",fi,size_t(fr.sample_pos),int(fr.k));
+            for(int b=0;b<ERB_BANDS;b+=9) std::fprintf(fd," b%d en %.3g sl %.3g mask %.3g nv %.3g raw %.3g im %.3g |",b,double(enL[b]),double(slL[b]),double(maskERB[b]),double(nvL[b]),double(rawL[b]),double(imL[b]));
+            std::fprintf(fd,"\n"); std::fflush(fd); } }
+#endif
         // Frame-level psycho state.  FEAR already owns the fast/slow states;
         // preserve their sign instead of keeping only novelty=(fast-slow)^2/...
         // so attacks and decays remain distinguishable to the frame allocator.
@@ -877,6 +1050,85 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
 
         pos+=fr.k;coff+=fr.k;qoff+=fr.coded_bins;
+    }
+
+    // v0.46: long overlap between stationary long blocks (LX_OVL = half-overlap of the long transition, 0 = off).
+    LXT_MARK(1);
+    // Decided after the block plan is known: the boundary between two 1024-blocks gets the long transition when the
+    // energy of 16 cells of 128 samples around it (first difference of the mid signal) varies by less than
+    // LX_OVL_THR dB. The two frames are then transformed again; their psychoacoustic statistics stay those of the
+    // first transform (same signal, same band energies up to window leakage).
+    {
+        static const int ovl_cfg=[](){const char* p=::lxvoxel_release_env("LX_OVL");return p?std::atoi(p):0;}();
+        static const double ovl_thr=[](){const char* p=::lxvoxel_release_env("LX_OVL_THR");return p?std::atof(p):10.0;}();
+        static const double ovl_pair=[](){const char* p=::lxvoxel_release_env("LX_OVL_PAIR");return p?std::atof(p):0.0;}();
+        if(ovl_cfg>OVL/2 && plan.size()>4){
+            const int OHL=std::min(ovl_cfg&~1,K_LONG/2);
+            const auto sample=[&](size_t n,int ch)->float{ return n<ns?stereo[2*n+size_t(ch)]:0.0f; };
+            std::vector<uint8_t> lng(plan.size(),0);          // long transition at the right boundary of frame i
+            size_t n_long=0;
+            for(size_t i=1;i+2<plan.size();++i){
+                if(plan[i].block!=BlockSize::Long2048 || plan[i+1].block!=BlockSize::Long2048) continue;
+                const size_t bpos=plan[i+1].sample_pos;
+                if(bpos<size_t(K_LONG)+1u || bpos+size_t(K_LONG)>ns) continue;
+                double mn=std::numeric_limits<double>::max(),mx=0.0,cell[16];
+                for(int c=0;c<16;++c){
+                    double e=1e-9; const size_t s0=bpos-size_t(K_LONG)+size_t(c)*128u;
+                    for(size_t n=s0;n<s0+128u;++n){
+                        const double d=(double(stereo[2*n])+double(stereo[2*n+1]))-(double(stereo[2*n-2])+double(stereo[2*n-1]));
+                        e+=d*d;
+                    }
+                    mn=std::min(mn,e); mx=std::max(mx,e); cell[c]=e;
+                }
+                bool stationary=10.0*std::log10(mx/mn)<ovl_thr;
+                if(!stationary && ovl_pair>0.0){
+                    // Periodic pulse train (low pitched, overtone-rich tone): the cells differ, but the loudest pair of
+                    // adjacent cells is the same on both sides of the boundary.
+                    double pa=0.0,pb=0.0;
+                    for(int c=0;c<7;++c){ pa=std::max(pa,cell[c]+cell[c+1]); pb=std::max(pb,cell[8+c]+cell[9+c]); }
+                    stationary=std::fabs(10.0*std::log10(pa/pb))<ovl_pair;
+                }
+                if(stationary){ lng[i]=1; ++n_long; }
+            }
+#ifdef LXVOXEL_RESEARCH_ENV
+            if(std::getenv("LX_DUMP_BLOCK")) std::fprintf(stderr,"OVL long transitions %zu of %zu frames\n",n_long,plan.size());
+#endif
+            if(n_long){
+                lx_efx::Control& xc=lx_efx::control();
+                std::vector<size_t> work; work.reserve(2*n_long);
+                for(size_t i=0;i<plan.size();++i){
+                    const int ohl=(i>0 && lng[i-1])?OHL:OVL/2, ohr=lng[i]?OHL:OVL/2;
+                    plan[i].ohl=uint16_t(ohl); plan[i].ohr=uint16_t(ohr);
+                    if(ohl!=OVL/2 || ohr!=OVL/2) work.push_back(i);
+                }
+                // v0.55: every frame is independent here (own coefficients, own TNS/EFX slot; the TNS frame state is
+                // thread_local), so the list is split in two halves, the second on a helper thread with its own MDCT.
+                const auto redo=[&](DCT4Ortho<1024>& d,size_t w0,size_t w1){
+                    std::vector<float> bufL(size_t(K_LONG)+2u*size_t(OHL)),bufR(bufL.size());
+                    for(size_t w=w0;w<w1;++w){
+                        const size_t i=work[w]; const int ohl=plan[i].ohl, ohr=plan[i].ohr;
+                        const size_t len=size_t(K_LONG)+size_t(ohl)+size_t(ohr), p0=plan[i].sample_pos-size_t(ohl);
+                        for(size_t n=0;n<len;++n){ bufL[n]=sample(p0+n,0); bufR[n]=sample(p0+n,1); }
+                        float* l=cL.data()+plan[i].coeff_off; float* r=cR.data()+plan[i].coeff_off;
+                        d.apply_lapped_var(bufL.data()+ohl,ohl,ohr,l);
+                        d.apply_lapped_var(bufR.data()+ohl,ohl,ohr,r);
+                        if(lx_tns::lo_band()<ERB_BANDS && lx_tns::v2() && xc.capture && i<lx_tns::captured().size()){   // TNS again on the new coefficients
+                            lx_tns::blockK()=int(plan[i].k); lx_tns::frame_novelty()=i<statFrameNov.size()?statFrameNov[i]:1.0e9f; lx_tns::frame_periodicity()=i<statFramePer.size()?statFramePer[i]:0.0f;
+                            lx_tns::captured()[i]=lx_tns::analyse_v2(l,r,edges_for(plan[i].block),lx_tns::lo_band(),int(plan[i].coded_bins),lx_tns::order_for(int(plan[i].k)));
+                        }
+                        if(xc.capture && i<xc.origL.size() && i<xc.origR.size()){ xc.origL[i].assign(l,l+plan[i].k); xc.origR[i].assign(r,r+plan[i].k); }
+                    }
+                };
+                if(lx_threads()>1 && work.size()>=64){
+                    const size_t mid=work.size()/2;
+                    std::exception_ptr err;
+                    std::thread th([&]{ try{ redo(g_tables.dLongR,mid,work.size()); } catch(...){ err=std::current_exception(); } });
+                    try{ redo(dLong,0,mid); } catch(...){ th.join(); throw; }
+                    th.join(); if(err) std::rethrow_exception(err);
+                } else redo(dLong,0,work.size());
+                if(vox) vox->set_var_overlap(OHL);
+            }
+        }
     }
 
 
@@ -1417,6 +1669,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                     case 13:z=std::log1p(A/(mt+eps)); break;                               // predicted-distortion / total mask
                     case 14:z=std::log1p((A*aud)/(mr+eps)); break;                         // audible predicted residual
                     case 15:z=std::log1p((A*(0.5+0.5*imp))/(mr+eps)); break;               // residual + HF structure
+                    case 19:z=std::log(std::max(double(cells[ci].dim),1.0)); break;      // per-band (not per-coordinate) utility normalisation
                     default:z=0.0;break;
                 }
                 zz[b]=z; const double d=double(cells[ci].dim); sum+=d*z; dim+=d;
@@ -1429,6 +1682,38 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             for(int b=0;b<ERB_BANDS;++b){const size_t ci=f*ERB_BANDS+b;const double g=eq_alpha*(zz[b]-mean)*scale;gg[b]=g;gsum+=double(cells[ci].dim)*g;}
             const double common=gsum/std::max(dim,1.0);
             for(int b=0;b<ERB_BANDS;++b) cells[f*ERB_BANDS+b].loga += float(gg[b]-common);
+        }
+    }
+
+    // research (LF-tilt): bounded log-utility tilt below f0. Measured at 80 kbps:
+    // decoded noise/signal below 400 Hz is ~12 dB lower than Opus while 5-12 kHz
+    // is ~1 dB higher, i.e. the global KKT over-invests in low bands. The tilt
+    // lowers loga by k*log2(f0/fc) for band centres fc<f0 (and optionally raises
+    // a high window by k_hi); the dimension-weighted common mode is removed per
+    // frame, so it only redistributes rate. Encoder-only, no syntax change.
+    {
+        const double lf_k=[](){const char* p=::lxvoxel_release_env("LX_LF_TILT");return p?std::atof(p):0.0;}();
+        const double lf_f0=[](){const char* p=::lxvoxel_release_env("LX_LF_F0");return p?std::atof(p):500.0;}();
+        const double hi_k=[](){const char* p=::lxvoxel_release_env("LX_HI_TILT");return p?std::atof(p):0.0;}();
+        const double hi_lo=[](){const char* p=::lxvoxel_release_env("LX_HI_LO");return p?std::atof(p):4500.0;}();
+        const double hi_hi=[](){const char* p=::lxvoxel_release_env("LX_HI_HI");return p?std::atof(p):13000.0;}();
+        if(lf_k!=0.0 || hi_k!=0.0){
+            std::array<double,ERB_BANDS> tilt{};
+            double lo=0.0;
+            for(int b=0;b<ERB_BANDS;++b){
+                const double w=double(LX_ERB_WIDTH_2048[b]);
+                const double fc=std::max((lo+0.5*w)*(24000.0/2048.0),10.0);
+                double t=0.0;
+                if(fc<lf_f0) t-=lf_k*std::log2(lf_f0/fc);
+                if(fc>=hi_lo && fc<hi_hi) t+=hi_k;
+                tilt[b]=t; lo+=w;
+            }
+            for(size_t f=0;f<plan.size();++f){
+                double s=0.0,d=0.0;
+                for(int b=0;b<ERB_BANDS;++b){const double dm=double(cells[f*ERB_BANDS+b].dim);s+=dm*tilt[b];d+=dm;}
+                const double common=s/std::max(d,1.0);
+                for(int b=0;b<ERB_BANDS;++b) cells[f*ERB_BANDS+b].loga+=float(tilt[b]-common);
+            }
         }
     }
 
@@ -1458,8 +1743,18 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         auto ix=[&](long i)->size_t{return size_t(std::clamp<long>(i,0,long(nf)-1));};
         std::vector<double> g(nf,0.0), pressure(nf,0.0);
         double gsum=0.0, dsum=0.0, p2sum=0.0;
+        // v0.49 fix: a frame of digital silence has zero importance, so its log is that of the smallest double (-708).
+        // As a neighbour it gave the first frame after the silence (and the last one before it) a pressure of several
+        // hundred, which the saturation turned into the lowest possible weight: the attack after a pause received no
+        // bits at all, and the track's RMS pressure, the saturation scale of every frame, was inflated. Silent frames
+        // now exert no pressure, receive none and stay out of the RMS (LX_FBR_SILENCE=0 restores the old behaviour).
+        static const bool silence_fix=[](){const char* p=::lxvoxel_release_env("LX_FBR_SILENCE");return !p || std::atoi(p)!=0;}();
+        const auto silent=[&](const FbrFrameFeature& x){ return silence_fix && double(x.fear_loggeo)<-300.0; };
         for(size_t i=0;i<nf;++i){
-            const auto& f=fbr_feat[i]; const auto& fm=fbr_feat[ix(long(i)-1)]; const auto& fp=fbr_feat[ix(long(i)+1)];
+            const auto& f=fbr_feat[i];
+            if(silent(f)) continue;
+            const auto& fm=silent(fbr_feat[ix(long(i)-1)])?f:fbr_feat[ix(long(i)-1)];
+            const auto& fp=silent(fbr_feat[ix(long(i)+1)])?f:fbr_feat[ix(long(i)+1)];
             const double phi=2.0*double(f.fear_signed_novelty)-0.5*(double(fm.fear_signed_novelty)+double(fp.fear_signed_novelty));
             const double fc=double(f.fear_loggeo)-0.5*(double(fm.fear_loggeo)+double(fp.fear_loggeo));
             const double nc=double(f.fear_novelty)-0.5*(double(fm.fear_novelty)+double(fp.fear_novelty));
@@ -1564,6 +1859,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
     }
 
     double rd_budget_bpc=double(bpc);
+    double rate_bpc_cap=std::numeric_limits<double>::infinity();   // finest common scale the int32 coordinates allow
     double fbr_physical_kbps=double(physical_target_kbps);
     const double fbr_nominal_kbps=(allocation_target_kbps>0.0f)
         ? double(allocation_target_kbps) : double(physical_target_kbps);
@@ -1578,6 +1874,8 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         double inverse_beta;
     };
     std::vector<KktCell> kkt_workspace(cells.size());
+    const bool kkt_noclamp=[](){const char* p=::lxvoxel_release_env("LX_KKT_NOCLAMP");return p && std::atoi(p)!=0;}();
+    const double kkt_floor=[](){const char* p=::lxvoxel_release_env("LX_KKT_FLOOR");return p?std::atof(p):1e30;}();
     auto solve_kkt=[&](double budget_bpc,std::vector<float>& out){
         // Exact water-filling solution of
         //   r_i = max(0, (h_i - mu) / beta_i)
@@ -1617,6 +1915,18 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             weighted_height_sum-=removed_height_sum;
             active_weight_sum-=removed_weight_sum;
             water_level=(weighted_height_sum-budget_bits)/std::max(active_weight_sum,min_positive);
+        }
+        if(kkt_noclamp){
+            // Noise-allocation semantics: r_i only sets Delta_i ~ 2^{-r_i}; rate control
+            // rescales qbase.  The r>=0 clamp would pin every sub-water cell to the
+            // same global Delta_max, so the unconstrained solution N_i ~ 1/w_i is used,
+            // bounded below by -kkt_floor octaves.
+            double ws=0.0,whs=0.0;
+            for(size_t i=0;i<count;++i){ const double beta=std::max(rd_beta[i],min_positive); const double w=double(cells[i].dim)/beta; ws+=w; whs+=w*(double(cells[i].loga)+std::log(beta)); }
+            const double mu=(whs-budget_bits)/std::max(ws,min_positive);
+            out.resize(count);
+            for(size_t i=0;i<count;++i){ const double beta=std::max(rd_beta[i],min_positive); out[i]=float(std::max(-kkt_floor,(double(cells[i].loga)+std::log(beta)-mu)/beta)); }
+            fbr_debug_kkt_mu=mu; fbr_debug_kkt_C=ws; return;
         }
         fbr_debug_kkt_mu=water_level;
         fbr_debug_kkt_C=active_weight_sum;
@@ -1867,16 +2177,8 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             if(a<1e-15) return {0.0,-1.0};
             if(a>1.0-1e-12)
                 return {std::max(0.0,std::log2(2.0*std::numbers::e*meanabs/delta)),-1.0};
-            const double r=a*a, om=1.0-a, omr=1.0-r;
-            const double H=-om*std::log2(om)
-                          -a*std::log2(0.5*omr)
-                          -a*(1.0+r)/omr*std::log2(a);
-            const double gp=(1.0+r)/omr + 4.0*r/(omr*omr);
-            const double dHnat_da=(std::log(1.0-a)+1.0)
-                +(-std::log(0.5*omr)+2.0*r/omr)
-                +(-gp*std::log(a)-(1.0+r)/omr);
-            const double dHdx=-0.5*dd*a*dHnat_da;
-            return {std::max(H,0.0),dHdx};
+            const auto hs=lx_rate::laplace_hs_interior(dd,a);
+            return {std::max(hs.H,0.0),hs.dHdx};
         };
         const double q0=std::exp2(log2_qbase);
         double Hsum=0.0,Hdim=0.0,dHsum=0.0;
@@ -1923,6 +2225,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         if(qbase_min>0.0){const double lmin=std::log2(qbase_min);if(log2_qbase<lmin){log2_qbase=lmin;rate_saturated=true;}}
         const double C=std::sqrt(12.0/double(K_LONG));
         bpc=float(std::log2(C)-log2_qbase);
+        if(qbase_min>0.0) rate_bpc_cap=std::log2(C)-std::log2(qbase_min);
 
         // Commit the one FEAR KKT solution unchanged.  Entropy normalization
         // above changes only global qbase/bpc and never re-ranks FEAR cells.
@@ -2001,6 +2304,20 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             delta_scale[fi*ERB_BANDS+b]=uint16_t(sk);
         }
     }
+#ifdef LXVOXEL_RESEARCH_ENV
+    if(const char* dp=std::getenv("LX_DUMP_SK0")){        // research: allocation before the later scale stages
+        if(FILE* fd=std::fopen(dp,"w")){
+            std::fprintf(fd,"maxb %.3f bpc %.3f\n",double(maxb),double(bpc));
+            for(size_t fi=0;fi<plan.size();++fi){
+                std::fprintf(fd,"S %zu pos %zu k %d |",fi,size_t(plan[fi].sample_pos),int(plan[fi].k));
+                for(int b=0;b<ERB_BANDS;b+=3){ const auto& c=cells[fi*ERB_BANDS+size_t(b)]; std::fprintf(fd," %d(%.1f,%.1f,e%.1f,m%.1f)",int(delta_scale[fi*ERB_BANDS+size_t(b)]),double(c.loga),double(c.bpc),
+                    10.0*std::log10(double(statEL[fi][b])+double(statER[fi][b])+1e-30),10.0*std::log10(double(statMask[fi][b])+1e-30)); }
+                std::fprintf(fd,"\n");
+            }
+            std::fclose(fd);
+        }
+    }
+#endif
 
 
     if(lowrate128 && lowrate_tone_floor){
@@ -2101,16 +2418,19 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                         if(!(bs>0.0)) return 0.0;
                         const double d=delta/bs;
                         if(d>80.0) return 0.0;
-                        const double r=std::exp(-d), q=std::exp(-0.5*d);
+                        // v0.55: same closed form with 1 exp + 2 log instead of 3 + 3 (r = q^2, ln r = -d,
+                        // ln B = ln(1/2) + ln(1-q) + ln(1+q) + d/2; d <= 80 keeps q, r > 0 and 1-q > 0).
+                        const double q=std::exp(-0.5*d), r=q*q;
                         const double p0=1.0-q;
-                        const double B=0.5*(1.0-r)*std::exp(0.5*d);
                         const double S=0.5*q;
                         const double T=S/std::max(1.0-r,std::numeric_limits<double>::min());
                         const double invln2=1.0/LN2;
                         double H=0.0;
-                        if(p0>0.0) H-=p0*std::log(p0)*invln2;
-                        if(S>0.0 && B>0.0 && r>0.0)
-                            H-=2.0*(S*std::log(B)+T*std::log(r))*invln2;
+                        if(p0>0.0){
+                            const double l1=std::log(p0), lnB=-LN2+l1+std::log(1.0+q)+0.5*d;
+                            H-=p0*l1*invln2;
+                            H-=2.0*(S*lnB-T*d)*invln2;
+                        }
                         return std::max(H,0.0);
                     };
                     const double u=double(2*n)*(qlap_h(a)-qlap_h(m));
@@ -2132,11 +2452,19 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                             : (stereo_cfg==11)
                                 ? (old + stationary*unc*unc*unc*ent)
                                 : (old + stationary*unc*unc*unc*unc*ent);
-                modes[fi]=uint8_t(joint>0.0?StereoMode::MS:StereoMode::LR);
+                // LX_STEREO_BIAS > 0 prefers M/S: L/R is chosen only when the joint evidence for it exceeds the bias.
+                static const double ms_bias=[](){const char* p=::lxvoxel_release_env("LX_STEREO_BIAS");return p?std::atof(p):0.0;}();
+                modes[fi]=uint8_t(joint>-ms_bias?StereoMode::MS:StereoMode::LR);
             }else{
                 modes[fi]=uint8_t(score>0.0?StereoMode::MS:StereoMode::LR);
             }
         }
+    }
+    {   // research: stereo-mode statistics / override (1 = all M/S, 2 = all L/R). Encoder-only.
+        static const int force=[](){const char* p=::lxvoxel_release_env("LX_FORCE_STEREO");return p?std::atoi(p):0;}();
+        if(force==1) for(auto& m:modes) m=uint8_t(StereoMode::MS);
+        if(force==2) for(auto& m:modes) m=uint8_t(StereoMode::LR);
+        if(std::getenv("LX_STEREO_STATS")){ size_t ms=0; for(auto m:modes) ms+=(m==uint8_t(StereoMode::MS)); std::fprintf(stderr,"stereo MS frames %zu / %zu\n",ms,modes.size()); }
     }
 
 

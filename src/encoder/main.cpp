@@ -1,3 +1,6 @@
+#include "research/tns.hpp"
+#include "ext/efx.hpp"
+#include "decoder/decoder_core.hpp"
 
 #include <array>
 #include <bit>
@@ -45,11 +48,52 @@
 #include "FEAR/fear.hpp"
 #include "PitchPredictor/pitch_predictor.hpp"
 #include "quant/conditional_gain.hpp"
+#include "quant/bw64_r6_api.hpp"
+#include "quant/lattice_cfg.hpp"
+#include "quant/bw_tile.hpp"
+#include "quant/bw_family_quant.hpp"
+#include <mutex>
+#include <condition_variable>
+#include <streambuf>
+#include <exception>
+// v0.55: in-memory pipe from the encoder's Writer (producer thread) to the in-process EFX analysis decoder (consumer).
+struct LxPipeBuf : std::streambuf {
+    std::mutex m; std::condition_variable cv; std::vector<char> data; size_t rd=0; bool eof=false; std::vector<char> chunk;
+    void put(const uint8_t* p,size_t n,bool last){ { std::lock_guard<std::mutex> g(m); data.insert(data.end(),reinterpret_cast<const char*>(p),reinterpret_cast<const char*>(p)+n); if(last) eof=true; } cv.notify_one(); }
+    void close(){ { std::lock_guard<std::mutex> g(m); eof=true; } cv.notify_one(); }
+protected:
+    int_type underflow() override {
+        if(gptr()<egptr()) return traits_type::to_int_type(*gptr());
+        std::unique_lock<std::mutex> g(m); cv.wait(g,[&]{ return rd<data.size() || eof; });
+        if(rd>=data.size()) return traits_type::eof();
+        chunk.assign(data.begin()+std::ptrdiff_t(rd),data.end()); rd=data.size(); g.unlock();
+        setg(chunk.data(),chunk.data(),chunk.data()+chunk.size());
+        return traits_type::to_int_type(*gptr());
+    }
+};
+// v0.55: threads of one encode (LX_THREADS, default 2): the in-process EFX analysis decode runs alongside the quant
+// loop and a few independent per-frame loops are split in two. 1 = everything in the calling thread.
+static int lx_threads(){ static const int n=[](){ const char* q=std::getenv("LX_THREADS"); return q?std::max(1,std::min(2,std::atoi(q))):2; }(); return n; }
+// Lattice family of the direct tiles; set once by the CLI before encoding.
+static int g_lattice_family = lx_lattice::TCQ;
+static double g_rate_fine_oct = 0.0;
+#if defined(LXVOXEL_RESEARCH_ENV)
+static double g_tph[8]{};   // research timing of the core phases (LX_TIME)
+static inline double lx_tnow(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+#define LXT_MARK(i) (g_tph[i]=lx_tnow())
+static double g_seg_t[256]{}; static int g_seg_l[256]{}; static const char* g_seg_f[256]{}; static int g_seg_n=0;   // research: fine segment marks
+#define LXT_SEG() do{ if(g_seg_n<256){ g_seg_t[g_seg_n]=lx_tnow(); g_seg_f[g_seg_n]=__FILE__; g_seg_l[g_seg_n++]=__LINE__; } }while(0)
+#else
+#define LXT_MARK(i) ((void)0)
+#define LXT_SEG() ((void)0)
+#endif   // v0.52: fine common quantiser scale of the exact-rate loop, octaves (see encode_core_part2.inl)
+extern "C" float lx_bw64_sub2_quant(const float* y,float* out);
 #include "quant/warp.hpp"
 #include "FBR/rate_model.hpp"
-#include "synthesis/cpm.hpp"
+#include "rate/laplace_entropy.hpp"
 #include "synthesis/sfc.hpp"
 #include "synthesis/gain_predictor.hpp"
+#include "ext/sidecoder.hpp"
 #include "MDCT/block_switch.hpp"
 
 #ifndef LX_SFC_SEL_MODE
@@ -71,9 +115,6 @@
 #endif
 #ifndef LX_PREC_RES_MODE
 #define LX_PREC_RES_MODE 0
-#endif
-#ifndef LX_CPM_PREC_SHIFT
-#define LX_CPM_PREC_SHIFT 4
 #endif
 #ifndef LX_SFC_AUX_MODE
 #define LX_SFC_AUX_MODE 0
@@ -584,19 +625,6 @@ struct SfcFrameDecision {
     std::array<uint8_t,lx_sfc::SFC_BANDS> ifc_pos{};
     std::array<uint8_t,lx_sfc::SFC_BANDS> ifc_amp{};
 };
-
-struct CpmFrameDecision {
-    uint8_t on=0, anchor=0, band=0, pos=0;
-    uint16_t signs=0;
-    uint16_t nbits=0;
-};
-struct CpmTrackState {
-    bool valid=false; uint8_t band=0,pos=0; size_t frame=0; float freq_hz=0.f;
-    float al=0.f,bl=0.f,ar=0.f,br=0.f; // global cos/sin amplitudes in physical L/R space
-};
-static inline double cpm_int_rate(int32_t q){
-    return std::log2(1.0 + 2.0*std::fabs(double(q)));
-}
 
 static inline uint32_t sfc_rank_mask(uint8_t mask){
     const int k=std::popcount(unsigned(mask)); uint32_t r=0;
@@ -1585,7 +1613,80 @@ struct LXTransientFeatures {
     float coarse_mask = 0.0f;
     float duty = 1.0f;
     float hp_duty = 1.0f;
+    float pair_e = 0.0f;      // largest energy of two adjacent 128-sample cells
+    float pair_h = 0.0f;      // the same for the first-difference (high-pass) energy
 };
+
+// Largest two-cell energy in the K_LONG samples before `st` (interleaved stereo, needs K_LONG+1 samples of history).
+// Reference level for the novelty test of the block decision.
+static inline void lx_pair_history(const float* st,float& pe,float& ph) {
+    constexpr int TCELLS = K_LONG/128;
+    float e[TCELLS], h[TCELLS];
+    const float* p=st-2*K_LONG;
+    float pl=p[-2], pr=p[-1];
+    for(int c=0;c<TCELLS;++c){
+        float se=0.0f,sh=0.0f;
+        for(int i=0;i<128;++i){
+            const float l=p[0],r=p[1]; p+=2;
+            const float dl=l-pl,dr=r-pr;
+            se+=l*l+r*r; sh+=dl*dl+dr*dr; pl=l; pr=r;
+        }
+        e[c]=se; h[c]=sh;
+    }
+    pe=0.0f; ph=0.0f;
+    for(int c=0;c+1<TCELLS;++c){ pe=std::max(pe,e[c]+e[c+1]); ph=std::max(ph,h[c]+h[c+1]); }
+}
+
+// Periodicity of the high-pass envelope in the 2048 samples around a block that starts at `st` (interleaved stereo;
+// needs 513 samples before and 1536 after): energy of the first difference of the mid signal in cells of 16 samples,
+// normalised autocorrelation over lags of 48..1024 samples, value at its most prominent maximum (0 if the maximum
+// rises less than 0.3 above the preceding minimum). A pulse train of a low tone gives 0.6..1, music mostly below 0.5.
+static inline float lx_envelope_periodicity(const float* st) {
+    constexpr int CELL=16, NC=2048/CELL, KMAX=1024/CELL, KMIN=3;
+    float e[NC]; const float* p=st-2*512; float pm=0.5f*(p[-2]+p[-1]);
+    double mean=0.0;
+    for(int c=0;c<NC;++c){ float s=0.0f; for(int i=0;i<CELL;++i){ const float m=0.5f*(p[0]+p[1]); p+=2; const float d=m-pm; pm=m; s+=d*d; } e[c]=s; mean+=double(s); }
+    mean/=double(NC); double r0=0.0;
+    for(int c=0;c<NC;++c){ e[c]-=float(mean); r0+=double(e[c])*e[c]; }
+    if(!(r0>1.0e-30)) return 0.0f;
+    double runmin=1.0,best=0.0,bestr=0.0;
+    for(int k=1;k<=KMAX;++k){
+        double s=0.0; for(int c=0;c+k<NC;++c) s+=double(e[c])*e[c+k];
+        const double r=s/r0*double(NC)/double(NC-k);
+        runmin=std::min(runmin,r);
+        if(k>=KMIN){ const double prom=r-runmin; if(prom>best){ best=prom; bestr=r; } }
+    }
+    return best>=0.3?float(bestr):0.0f;
+}
+
+// First 128-sample cell of the next `ncell` cells from `st` whose two-cell energy (plain or first difference) exceeds
+// `thr` times the largest two-cell energy of the K_LONG samples in front of that cell; -1 if there is none.
+// Interleaved stereo; needs K_LONG+1 samples of history and (ncell+1)*128 samples ahead.
+static inline int lx_onset_cell(const float* st,int ncell,float thr) {
+    constexpr int HC = K_LONG/128, MAXC = 24;
+    ncell=std::min(ncell,MAXC);
+    float e[HC+MAXC+1], h[HC+MAXC+1];
+    const float* p=st-2*K_LONG;
+    float pl=p[-2], pr=p[-1];
+    const int nc=HC+ncell+1;
+    for(int c=0;c<nc;++c){
+        float se=0.0f,sh=0.0f;
+        for(int i=0;i<128;++i){
+            const float l=p[0],r=p[1]; p+=2;
+            const float dl=l-pl,dr=r-pr;
+            se+=l*l+r*r; sh+=dl*dl+dr*dr; pl=l; pr=r;
+        }
+        e[c]=se; h[c]=sh;
+    }
+    const float tiny=std::numeric_limits<float>::min();
+    for(int c=0;c<ncell;++c){
+        float re=0.0f,rh=0.0f;
+        for(int j=c;j+1<c+HC;++j){ re=std::max(re,e[j]+e[j+1]); rh=std::max(rh,h[j]+h[j+1]); }
+        const float ce=e[c+HC]+e[c+HC+1], ch=h[c+HC]+h[c+HC+1];
+        if(ce>thr*(re+tiny) || ch>thr*(rh+tiny)) return c;
+    }
+    return -1;
+}
 
 // LX-VOXEL temporal geometry detector: 16 x 128-sample cells over the
 // prospective 2048-sample long block. It measures temporal concentration and
@@ -1634,6 +1735,7 @@ static inline LXTransientFeatures lx_transient_features_2048(const float* L,cons
     const float tiny=std::numeric_limits<float>::min();
     LXTransientFeatures f;
     f.peak=float(TCELLS)*maxE/(sumE+tiny);
+    for(int c=0;c+1<TCELLS;++c){ f.pair_e=std::max(f.pair_e,e[c]+e[c+1]); f.pair_h=std::max(f.pair_h,h[c]+h[c+1]); }
     f.hp_peak=float(TCELLS)*maxH/(sumH+tiny);
     float tv=0.0f,htv=0.0f,rise=0.0f;
     for(int c=0;c<TCELLS-1;++c){
@@ -1757,7 +1859,9 @@ static int main_impl(int argc,char**argv){
             << "output options:\n"
             << "  -o, --output FILE   output .vox path (FLAC default: INPUT.vox)\n"
             << "  --recon FILE        optional reconstructed stereo float32 output\n"
-            << "  --no-metadata       do not import FLAC tags or cover art\n\n"
+            << "  --no-metadata       do not import FLAC tags or cover art\n"
+            << "  --lattice FAM       direct-coefficient quantiser: tcq = 4-state dependent\n"
+            << "                      scalar quantisation (default); bw, d, z, pl = legacy\n\n"
             << "runtime dispatch:\n"
             << "  --cpu-info           print the selected SSE4.1, AVX2+FMA, or NEON encoder path\n"
             << "  LXVOXEL_FORCE_BASELINE=1 forces the x86 SSE4.1 baseline for diagnostics\n\n"
@@ -1765,7 +1869,8 @@ static int main_impl(int argc,char**argv){
             << "  --fast-fbr   default: one-pass global noncausal perceptual FBR; no startup pilot or whole-track probe\n"
             << "  --tfbr       constrained track-level Fast-FBR; default envelope +/-2% of nominal rate\n"
             << "  --tfbr-span F  T-FBR fractional envelope (e.g. 0.02 = +/-2%)\n"
-            << "  --fbr        luxury mode: outer whole-track rate probes around the same noncausal core\n  --exact-fbr  compatibility alias for --fbr\n\n"
+            << "  --fbr        luxury mode: outer whole-track rate probes around the same noncausal core\n  --exact-fbr  compatibility alias for --fbr\n"
+            << "  --verify     decode the finished file once more and compare with the encoder's own decode (slower)\n\n"
             << "Fast FBR is the normative product/default path. FBR is opt-in; causal FBR is reserved for streaming.\n";
         return 0;
     }
@@ -1777,6 +1882,7 @@ static int main_impl(int argc,char**argv){
     int argi=2;
     if(argc>3 && std::strcmp(argv[2],"--kbps")==0){ target_kbps=std::stof(argv[3]); argi=4; }
     else if(argc>2 && argv[2][0]!='-'){ bpc=std::stof(argv[2]); argi=3; }
+    lxvoxel_profile::kbps()=target_kbps;
 
     // Fast FBR is intentionally the product default.  Exact FBR is an explicit
     // luxury option for offline encodes where tighter final-rate convergence is
@@ -1788,6 +1894,10 @@ static int main_impl(int argc,char**argv){
         else if(std::strcmp(m,"fast")==0) fast_fbr=true;
     }
     bool tfbr=false;
+    // v0.55: the second, stand-alone decode that checks the EFX trailer costs a quarter of the encode time and only
+    // guards against encoder bugs; --verify (or LX_VERIFY=1) runs it. The output file is the same either way.
+    bool verify_efx=false;
+    if(const char* q=std::getenv("LX_VERIFY")) verify_efx=std::atoi(q)!=0;
     bool import_metadata=true;
     std::optional<std::filesystem::path> explicit_output;
     std::optional<std::filesystem::path> explicit_recon;
@@ -1797,12 +1907,22 @@ static int main_impl(int argc,char**argv){
         else if(std::strcmp(argv[i],"--tfbr")==0){ fast_fbr=true; tfbr=true; }
         else if(std::strcmp(argv[i],"--tfbr-span")==0 && i+1<argc){ fast_fbr=true; tfbr=true; set_environment("LX_TFBR_SPAN",argv[++i]); }
         else if(std::strcmp(argv[i],"--fbr")==0 || std::strcmp(argv[i],"--exact-fbr")==0) fast_fbr=false;
+        else if(std::strcmp(argv[i],"--verify")==0) verify_efx=true;
         else if((std::strcmp(argv[i],"-o")==0 || std::strcmp(argv[i],"--output")==0) && i+1<argc)
             explicit_output=path_from_utf8(argv[++i]);
         else if(std::strcmp(argv[i],"--recon")==0 && i+1<argc)
             explicit_recon=path_from_utf8(argv[++i]);
         else if(std::strcmp(argv[i],"--no-metadata")==0) import_metadata=false;
-        else if(argv[i][0]=='-') throw std::runtime_error(std::string("unknown option: ")+argv[i]);
+        else if(std::strcmp(argv[i],"--lattice")==0 && i+1<argc){
+            const char* v=argv[++i];
+            if(std::strcmp(v,"bw")==0) g_lattice_family=lx_lattice::BW;
+            else if(std::strcmp(v,"d")==0) g_lattice_family=lx_lattice::D;
+            else if(std::strcmp(v,"z")==0) g_lattice_family=lx_lattice::Z;
+            else if(std::strcmp(v,"pl")==0) g_lattice_family=lx_lattice::PL;
+            else if(std::strcmp(v,"tcq")==0) g_lattice_family=lx_lattice::TCQ;
+            else throw std::runtime_error("--lattice expects tcq, bw, d, z or pl");
+        }
+        else if(argv[i][0]=='-' && argv[i][1]!='\0') throw std::runtime_error(std::string("unknown option: ")+argv[i]);
         else positional.push_back(argv[i]);
     }
     set_environment("LX_TFBR",tfbr?"1":"0");
@@ -1854,7 +1974,7 @@ static int main_impl(int argc,char**argv){
         if(std::atoi(sw)!=0){
             for(int cfg=0;cfg<=100;++cfg){
                 char zbuf[16]; std::snprintf(zbuf,sizeof(zbuf),"%d",cfg); set_environment("LX_TR_LOCAL",zbuf);
-                auto a0=Clock::now(); vox_beta::Writer vw0(ns,0.0f,0); if(pitch_enabled) vw0.set_pitch_payload(pitch_payload);
+                auto a0=Clock::now(); vox_beta::Writer vw0(ns,0.0f,0); vw0.set_lattice_family(g_lattice_family); if(pitch_enabled) vw0.set_pitch_payload(pitch_payload);
                 auto rr=encode(p,ns,bpc,nullptr,&vw0,0.0f); const uint64_t vb=vw0.write("/dev/null"); auto a1=Clock::now();
                 const size_t nlong=rr.frames-rr.b1024-rr.b512-rr.b256; ErbLayoutN<K_LONG> el;el.init(SR);ErbLayoutN<K_1024> e1;e1.init(SR);ErbLayoutN<K_SHORT> e2;e2.init(SR);ErbLayoutN<K_256> e3;e3.init(SR);
                 const double dims=2.0*(double(nlong)*el.coded_bins()+double(rr.b1024)*e1.coded_bins()+double(rr.b512)*e2.coded_bins()+double(rr.b256)*e3.coded_bins());
@@ -1868,6 +1988,39 @@ static int main_impl(int argc,char**argv){
     std::vector<float> recon;
     const bool want_recon=recon_path.has_value();
     const double bd=std::sqrt(12.0/double(K_LONG))*std::exp2(-double(bpc));
+    // Low-rate profile: the EFX extension is budgeted inside the nominal rate.
+    const bool efx_on=lxvoxel_profile::efx_rate() && vox_path.has_value() && [](){const char* q=std::getenv("LX_EFX");return !q||std::atoi(q)!=0;}();
+    float efx_budget=lxvoxel_profile::efx_budget_kbps();
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(const char* q=std::getenv("LX_EFX_BUDGET")) efx_budget=float(std::atof(q));
+#endif
+    const float nominal_kbps=target_kbps;   // the rate of the complete file, extension trailer included
+    {   // v0.47 TNS: encoder settings from the rate profile; its side information travels with EFX, so no EFX = no TNS
+        auto& tc=lx_tns::config(); tc=lx_tns::Config{};
+        lxvoxel_profile::tns_config(tc.lo,tc.order,tc.res,tc.nsplit,tc.split,tc.v2,tc.lagwin,tc.coef_bits,tc.per,tc.per_nov);
+#if defined(LXVOXEL_RESEARCH_ENV)
+        if(const char* q=std::getenv("LX_TNS_LO")) tc.lo=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_ORDER")) tc.order=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_RES")) tc.res=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_V2")) tc.v2=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_LAGWIN")) tc.lagwin=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_LAGSCALE")) tc.lagscale=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_CRIT")) tc.crit=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_COEF_BITS")) tc.coef_bits=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_FLAG_BITS")) tc.flag_bits=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_ADEQ")) tc.adeq=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_ADEQ_ORDER")) tc.adeq_order=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_NOV")) tc.nov=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_PER")) tc.per=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_PER2")) tc.per2=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_PERN")) tc.per_reach=std::atoi(q);
+        if(const char* q=std::getenv("LX_TNS_PERNOV")) tc.per_nov=std::atof(q);
+        if(const char* q=std::getenv("LX_TNS_SPLITS")){ tc.nsplit=0; const char* c=q; while(*c && tc.nsplit<3){ tc.split[tc.nsplit++]=std::atoi(c); while(*c && *c!=',') ++c; if(*c) ++c; } }
+#endif
+        tc.order=std::max(1,std::min(4,tc.order)); tc.res=std::max(2,std::min(6,tc.res));
+        if(!efx_on || tc.v2<1) tc.lo=99;
+    }
+    if(efx_on) target_kbps=std::max(4.f,target_kbps-efx_budget);
     float encode_target_kbps=target_kbps;
     if(const char* q=::lxvoxel_release_env("LX_FBR_ENCODE_TARGET")) encode_target_kbps=float(std::atof(q));
     double probe0_kbps=0.0,probe1_kbps=0.0;
@@ -1883,7 +2036,7 @@ static int main_impl(int argc,char**argv){
             // Otherwise the fixed-point solver and the startup Newton step form
             // a coupled feedback loop. Calibrate song-scale qbase first; apply
             // the local pilot only once in the final encode.
-            vox_beta::Writer probe(ns,float(bd),0); if(pitch_enabled) probe.set_pitch_payload(pitch_payload);
+            vox_beta::Writer probe(ns,float(bd),0); probe.set_lattice_family(g_lattice_family); if(pitch_enabled) probe.set_pitch_payload(pitch_payload);
             const auto pr=encode(p,ns,bpc,nullptr,&probe,float(t),target_kbps);
             const uint64_t pb=probe.write("/dev/null");
             return {8.0*double(pb)/dur/1000.0,pr.rate_saturated};
@@ -1909,15 +2062,215 @@ static int main_impl(int argc,char**argv){
     const int startup_pilot_sfs=(main_nc_mode==2)?0:[&](){const char* q=::lxvoxel_release_env("LX_FBR_PILOT_SFS");return q?std::clamp(std::atoi(q),1,16):(fast_fbr?3:1);}();
     PilotStats startup_pilot{};
     if(encode_target_kbps>0.0f && startup_pilot_sfs>0){
-        vox_beta::Writer pilot(ns,float(bd),0); if(pitch_enabled) pilot.set_pitch_payload(pitch_payload);
+        vox_beta::Writer pilot(ns,float(bd),0); pilot.set_lattice_family(g_lattice_family); if(pitch_enabled) pilot.set_pitch_payload(pitch_payload);
         (void)encode(p,ns,bpc,nullptr,&pilot,encode_target_kbps,target_kbps,size_t(startup_pilot_sfs),0.0,0.0,&startup_pilot,nullptr);
     }
     if(const char* dbg=::lxvoxel_release_env("LX_DEBUG_PILOT")){ if(std::atoi(dbg)!=0){ double pp=0,pe=0,po=0; for(double x:startup_pilot.packet_bits)pp+=x; for(double x:startup_pilot.entropy_bits)pe+=x; for(double x:startup_pilot.overhead_bits)po+=x; std::cout<<"pilot_packet_bits="<<pp<<" pilot_entropy_bits="<<pe<<" pilot_overhead_bits="<<po<<" "; }}
-    std::unique_ptr<vox_beta::Writer> vw; if(vox_path){vw=std::make_unique<vox_beta::Writer>(ns,float(bd),0);vw->set_metadata(imported_metadata);if(pitch_enabled)vw->set_pitch_payload(pitch_payload);}
-    auto r=encode(p,ns,bpc,want_recon?&recon:nullptr,vw.get(),encode_target_kbps,target_kbps,std::numeric_limits<size_t>::max(),0.0,0.0,nullptr,&startup_pilot);auto t1=Clock::now();
-    uint64_t vox_bytes=0;
+    std::unique_ptr<vox_beta::Writer> vw; auto make_writer=[&](){ if(vox_path){vw=std::make_unique<vox_beta::Writer>(ns,float(bd),0);vw->set_lattice_family(g_lattice_family);vw->set_metadata(imported_metadata);if(pitch_enabled)vw->set_pitch_payload(pitch_payload);} };
+    uint64_t vox_bytes=0, efx_bytes=0; size_t efx_frames=0; uint64_t efx_syms=0;
+    int top100=0, top_att0=-1, top_att1=-1;   // v0.51 blind extension above the coded range
+    int floor64=lxvoxel_profile::efx_floor_level64(); float floor_fmin=lxvoxel_profile::efx_floor_fmin_hz();   // v0.51 floor fill
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(const char* q=std::getenv("LX_FLOOR")) floor64=std::atoi(q);
+    if(const char* q=std::getenv("LX_FLOOR_FMIN")) floor_fmin=float(std::atof(q));
+#endif
+    if(!efx_on) floor64=0;
+    bool floor_long=lxvoxel_profile::efx_floor_long_only();
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(const char* q=std::getenv("LX_FLOOR_LONG")) floor_long=std::atoi(q)!=0;
+#endif
+    if(efx_on){ float hz=lxvoxel_profile::efx_top_hz();
+#if defined(LXVOXEL_RESEARCH_ENV)
+        if(const char* q=std::getenv("LX_EFX_TOP")) hz=float(std::atof(q));
+#endif
+        top100=(hz>20000.f && hz<=23500.f)?int(hz/100.f+0.5f):0; }
+    // One complete encode at the physical core target `enc_target`: core stream, extension pass, file on disk.
+    auto encode_pass=[&](float enc_target)->Result{
+#if defined(LXVOXEL_RESEARCH_ENV)
+    static const bool tlog=std::getenv("LX_TIME")!=nullptr;
+    auto tnow=[](){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double tp0=tnow(), tp1=tp0, tp2=tp0, tp3=tp0, tp4=tp0, tp5=tp0;
+#endif
+    make_writer(); vox_bytes=0; efx_bytes=0; efx_frames=0; efx_syms=0;
+    if(efx_on){ auto& xc=lx_efx::control(); xc.origL.clear(); xc.origR.clear(); lx_tns::captured().clear(); xc.capture=true; xc.top100=top100; for(int h=0;h<2;++h){ xc.topHi[h]=0.0; xc.topSrc[h]=0.0; } }
+    // Header fields that are known only after analysis + allocation (top extension from the captured levels, floor fill).
+    auto set_tail_fields=[&](vox_beta::Writer& w){
+        if(efx_on && top100>0){ top_att0=top_att1=-1;
+            if(lx_efx::top_ramp_for(lx_efx::control().topHi,lx_efx::control().topSrc,top_att0,top_att1)) w.set_top_extension(top100,top_att0,top_att1); }
+        if(floor64>0) w.set_floor_fill(floor64,int(floor_fmin/100.f+0.5f),floor_long);
+    };
+    // EFX pass 2: decode the core stream in-process, derive the per-group energy indices from the
+    // original spectra against the exact decoder state, range-code them and store them in the trailer.
+    auto efx_begin=[&](){
+        lx_efx::Params ep; ep.q=lxvoxel_profile::efx_q(); ep.max=lxvoxel_profile::efx_max_db(); ep.bands=lxvoxel_profile::efx_bands(); ep.fillmin=lxvoxel_profile::efx_fillmin(); ep.tslots=lxvoxel_profile::efx_tslots();
+        { const auto& tc=lx_tns::config(); ep.tns_lo=tc.lo; ep.tns_order=tc.order; ep.tns_res=tc.res; ep.tns_nsplit=tc.nsplit; for(int i=0;i<3;++i) ep.tns_split[i]=tc.split[i]; }
+        ep.robust=true;   // v0.56: holes from the integers, files decode alike on every ISA path (lx_efx::Params::robust)
+#if defined(LXVOXEL_RESEARCH_ENV)
+        if(const char* q=std::getenv("LX_EFX_ROBUST")) ep.robust=std::atoi(q)!=0;   // research: 0 = v0.55 trailer
+
+        if(const char* q=std::getenv("LX_EFX_Q")) ep.q=float(std::atof(q));
+        if(const char* q=std::getenv("LX_EFX_BANDS")) ep.bands=std::atoi(q);
+        if(const char* q=std::getenv("LX_EFX_FILLMIN")) ep.fillmin=float(std::atof(q));
+        if(const char* q=std::getenv("LX_EFX_MAX")) ep.max=float(std::atof(q));
+        if(const char* q=std::getenv("LX_EFX_TSLOTS")) ep.tslots=std::atoi(q);
+        if(const char* q=std::getenv("LX_EFX_TQ")) ep.tq=float(std::atof(q));
+#endif
+        if(ep.tslots>0){ if(const char* q=::lxvoxel_release_env("LX_NMAP")) ep.nmap=std::max(0,std::min(16,std::atoi(q)));
+                         if(const char* q=::lxvoxel_release_env("LX_NMAP_FLOOR")) ep.nfloor=std::max(0,std::min(255,std::atoi(q)));
+                         if(const char* q=::lxvoxel_release_env("LX_NMAP_MODE")) ep.nmode=std::max(1,std::min(4,std::atoi(q)));
+                         if(const char* q=::lxvoxel_release_env("LX_NMAP_TILT")) ep.ntilt=std::max(0,std::min(255,int(std::atof(q)*4.0+0.5))); }
+        efx_frames=lx_efx::control().origL.size();
+        lx_efx::begin_analyse(ep);
+        lx_efx::control().spectra_only=!verify_efx;   // the PCM of this decode is only needed for --verify
+        return ep;
+    };
+    // v0.55: the analysis decode runs in a second thread on the superframes as the quant loop emits them
+    // (header + superframes stream through an in-memory pipe). LX_OVERLAP=0 restores the sequential order.
+    static const bool overlap_on=[]{ const char* q=std::getenv("LX_OVERLAP"); return lx_threads()>1 && !(q && std::atoi(q)==0); }();
+    lx_efx::Params ep; lxvoxel::DecodedAudio dec;
+    LxPipeBuf pipe; std::thread dthr; std::exception_ptr derr; bool streamed=false;
+    if(vw && efx_on && overlap_on){
+        vw->set_stream([&](const uint8_t* b,size_t n,bool last){ pipe.put(b,n,last); },
+                       [&](vox_beta::Writer& w){
+                           set_tail_fields(w); ep=efx_begin(); streamed=true;
+                           dthr=std::thread([&]{ try{ std::istream is(&pipe); (void)lxvoxel::decode_stream(is,dec); } catch(...){ derr=std::current_exception(); } });
+                       });
+    }
+    Result r;
+    try{ r=encode(p,ns,bpc,want_recon?&recon:nullptr,vw.get(),enc_target,target_kbps,std::numeric_limits<size_t>::max(),0.0,0.0,nullptr,&startup_pilot); }
+    catch(...){ pipe.close(); if(dthr.joinable()) dthr.join(); lx_efx::control().capture=false; throw; }
+    lx_efx::control().capture=false;
+#if defined(LXVOXEL_RESEARCH_ENV)
+    tp1=tnow();
+#endif
+    if(vw && vw->streaming()) vw->stream_end();
+    pipe.close();
+    if(dthr.joinable()) dthr.join();
+    if(derr) std::rethrow_exception(derr);
     if(vw){
-        vox_bytes=vw->write(*vox_path);
+        if(!streamed){ set_tail_fields(*vw); vox_bytes=vw->write(*vox_path); }
+        if(efx_on){
+#if defined(LXVOXEL_RESEARCH_ENV)
+            tp2=tnow();
+#endif
+            if(!streamed){ ep=efx_begin(); (void)lxvoxel::decode_file(*vox_path,dec); }
+#if defined(LXVOXEL_RESEARCH_ENV)
+            tp3=tnow();
+#endif
+            efx_syms=lx_efx::control().nsym;
+            if(ep.nmap>0) std::fprintf(stderr,"noise map: bits %llu / %llu, frame kind %llu / %llu\n",(unsigned long long)lx_efx::control().nmapBits[0],(unsigned long long)lx_efx::control().nmapBits[1],(unsigned long long)lx_efx::control().nmapTypeN[0],(unsigned long long)lx_efx::control().nmapTypeN[1]);
+            const size_t used=lx_efx::control().pos;
+            auto ext=lx_efx::end_analyse();
+            if(used!=efx_frames) throw std::runtime_error("EFX analysis frame mismatch");
+            auto md=imported_metadata; md.ext_efx=ext; efx_bytes=ext.size();
+            vw->set_metadata(md);
+            vox_bytes=vw->write(*vox_path);
+#if defined(LXVOXEL_RESEARCH_ENV)
+            tp4=tnow();
+#endif
+            // self-check: the stand-alone decode path (trailer -> range decoder) must reproduce pass 2 bit-exactly
+            if(verify_efx){ lxvoxel::DecodedAudio chk; (void)lxvoxel::decode_file(*vox_path,chk);
+              if(chk.pcm.size()!=dec.pcm.size() || std::memcmp(chk.pcm.data(),dec.pcm.data(),dec.pcm.size()*sizeof(float))!=0)
+                  throw std::runtime_error("EFX self-check failed: decoder output differs from encoder analysis"); }
+#if defined(LXVOXEL_RESEARCH_ENV)
+            tp5=tnow();
+#endif
+            auto& xc=lx_efx::control(); std::vector<std::vector<float>>().swap(xc.origL); std::vector<std::vector<float>>().swap(xc.origR);
+        }
+    }
+#if defined(LXVOXEL_RESEARCH_ENV)
+    if(tlog) std::fprintf(stderr,"core phases: analysis %.3f  allocation %.3f  quant+entropy %.3f s\n",g_tph[1]-g_tph[0],g_tph[2]-g_tph[1],g_tph[3]-g_tph[2]);
+    if(tlog && g_seg_n){ for(int i=0;i<g_seg_n;++i){ const double t1=(i+1<g_seg_n && g_seg_t[i+1]>=g_seg_t[i])?g_seg_t[i+1]:g_tph[2]; const double d=t1-g_seg_t[i];
+            if(d>0.004){ const char* f=std::strrchr(g_seg_f[i],'/'); const char* f2=std::strrchr(g_seg_f[i],'\\'); if(f2>f) f=f2; std::fprintf(stderr,"  seg %s:%d  %.3f s\n",f?f+1:g_seg_f[i],g_seg_l[i],d); } }
+        std::fprintf(stderr,"  (first seg at +%.3f s after analysis start)\n",g_seg_t[0]-g_tph[0]); g_seg_n=0; }
+    if(tlog) std::fprintf(stderr,"time: core %.3f  write %.3f  analyse-decode %.3f  write %.3f  check-decode %.3f  total %.3f s\n"
+                                  "rate: target %.3f  core %.3f  efx %.3f  file %.3f kbit/s  (efx frames %zu syms %llu)\n",
+                          tp1-tp0,tp2-tp1,tp3-tp2,tp4-tp3,tp5-tp4,tnow()-tp0,
+                          double(enc_target),8.0*double(vox_bytes)/dur/1000.0,8.0*double(efx_bytes)/dur/1000.0,8.0*double(vox_bytes+efx_bytes)/dur/1000.0,
+                          efx_frames,(unsigned long long)efx_syms);
+#endif
+    return r;
+    };
+    const bool sf_feedback=[](){const char* p=::lxvoxel_release_env("LX_FBR_SF_FEEDBACK");return !p || std::atoi(p)!=0;}();
+    // v0.55: the first pass already starts at the measured median common-scale offset of the exact-rate result
+    // (bench/rate_calib.py: one pass with offset 0 lands at +11 % at 48 kbit/s, -2..-3 % at 160..224, +4 % at 512).
+    // The allocation itself stays that of the R339 rate model, which the low-rate profile is tuned to: a recalibrated
+    // rate model hit the rate as well but cost 0.27 LXP at 48 kbit/s (36 of 40 hold songs), the offset costs nothing.
+    if(!sf_feedback && nominal_kbps>0.f){
+        double f0=[](double kb){
+            static constexpr double R[19]={32,40,48,56,64,72,80,96,112,128,144,160,192,224,256,320,384,448,512};
+            static constexpr double F[19]={-0.6034,-0.4261,-0.1652,-0.1250,-0.0815,-0.0535,-0.0565,0.0011,0.0182,0.0343,
+                                           0.0423,0.0704,0.0712,0.0877,0.0149,-0.0116,-0.0784,-0.1049,-0.1514};
+            if(kb<=R[0]) return F[0]; if(kb>=R[18]) return F[18];
+            int i=1; while(R[i]<kb) ++i;
+            const double t=std::log(kb/R[i-1])/std::log(R[i]/R[i-1]); return F[i-1]+t*(F[i]-F[i-1]); }(double(nominal_kbps));
+#if defined(LXVOXEL_RESEARCH_ENV)
+        if(const char* q=std::getenv("LX_FINE0")) f0=std::atof(q);
+#endif
+        g_rate_fine_oct=f0;
+    }
+    auto r=encode_pass(encode_target_kbps);
+    // Exact file rate: the core target is corrected until core + extension land in [nominal - 0.3 %, nominal].
+    // (The one-pass rate model misses by up to a few per cent, and the extension size is only known after the encode.)
+    int rate_passes=1;
+    {
+        bool exact=vw && nominal_kbps>0.f;
+#if defined(LXVOXEL_RESEARCH_ENV)
+        if(const char* q=std::getenv("LX_EXACT_RATE")) exact=exact && std::atoi(q)!=0;
+#endif
+        if(exact){
+            const auto file_kbps=[&](){ return 8.0*double(vox_bytes+efx_bytes)/dur/1000.0; };
+            const double aim=double(nominal_kbps)*0.9985;
+            double t_cur=double(encode_target_kbps), t_prev=0.0, k_cur=file_kbps(), k_prev=0.0;
+            if(sf_feedback){   // up to v0.51: the core target moves, the superframe feedback follows it
+            for(;rate_passes<6;++rate_passes){
+                if(k_cur<=double(nominal_kbps) && k_cur>=double(nominal_kbps)*0.997) break;
+                double slope=1.0;
+                if(rate_passes>1 && t_cur!=t_prev){ slope=(k_cur-k_prev)/(t_cur-t_prev); if(!(slope>0.3)) slope=0.3; if(slope>3.0) slope=3.0; }
+                const double t_new=std::max(4.0,t_cur+(aim-k_cur)/slope);
+                if(r.rate_saturated && t_new>t_cur) break;      // transparent material: more bits cannot be spent
+                t_prev=t_cur; k_prev=k_cur; t_cur=t_new;
+                r=encode_pass(float(t_cur)); k_cur=file_kbps();
+#if defined(LXVOXEL_RESEARCH_ENV)
+                if(std::getenv("LX_RATE_LOG")) std::fprintf(stderr,"rate pass %d: target %.4f -> file %.4f kbit/s (slope %.3f)\n",rate_passes+1,t_cur,k_cur,slope);
+#endif
+            }
+            }else{
+            // v0.52, without the superframe feedback: the allocation of the first pass stays, and only the common
+            // scale moves (g_rate_fine_oct, octaves). The file rate is a smooth, rising function of it; moving the
+            // core target instead changes the step codes, which are whole 1/16 octaves, so the rate moved in stairs of
+            // 1..4 % and a few files could not be brought into the window. Secant steps, the first with a slope
+            // of 35 % of the rate per octave; once both sides of the window are known, the next value stays between.
+            double f_cur=g_rate_fine_oct, f_prev=0.0, f_lo=-1.0e9, f_hi=1.0e9;   // f_lo: rate below the window, f_hi: above (v0.55: starts at the first-pass offset)
+            for(;rate_passes<12;++rate_passes){
+                if(k_cur<=double(nominal_kbps) && k_cur>=double(nominal_kbps)*0.997) break;
+                if(k_cur<double(nominal_kbps)) f_lo=std::max(f_lo,f_cur); else f_hi=std::min(f_hi,f_cur);
+                // v0.55: first step with the measured median slope (file rate per octave of the common scale, relative
+                // to the nominal rate; 24 dev excerpts): 0.65 at 48 kbit/s down to 0.25 at 384 (was a fixed 0.35).
+                const double slope0=[](double kb){
+                    static constexpr double R[7]={48,64,96,128,192,256,384}, S[7]={0.651,0.557,0.406,0.370,0.309,0.267,0.251};
+                    if(kb<=R[0]) return S[0]; if(kb>=R[6]) return S[6];
+                    int i=1; while(R[i]<kb) ++i;
+                    const double t=std::log(kb/R[i-1])/std::log(R[i]/R[i-1]); return S[i-1]+t*(S[i]-S[i-1]); }(double(nominal_kbps));
+                double slope=slope0*double(nominal_kbps);
+                if(rate_passes>1 && f_cur!=f_prev){ slope=(k_cur-k_prev)/(f_cur-f_prev); slope=std::clamp(slope,0.05*double(nominal_kbps),3.0*double(nominal_kbps)); }
+                double f_new=f_cur+std::clamp((aim-k_cur)/slope,-1.0,1.0);
+                if(f_lo>-1.0e8 && f_hi<1.0e8 && !(f_new>f_lo && f_new<f_hi)) f_new=0.5*(f_lo+f_hi);
+                if(r.rate_saturated && f_new>f_cur) break;      // transparent material: more bits cannot be spent
+                f_prev=f_cur; k_prev=k_cur; f_cur=f_new; g_rate_fine_oct=f_cur;
+                r=encode_pass(float(t_cur)); k_cur=file_kbps();
+#if defined(LXVOXEL_RESEARCH_ENV)
+                if(std::getenv("LX_RATE_LOG")) std::fprintf(stderr,"rate pass %d: fine %+.5f oct -> file %.4f kbit/s (slope %.2f)\n",rate_passes+1,f_cur,k_cur,slope);
+#endif
+            }
+            g_rate_fine_oct=0.0;
+            }
+            encode_target_kbps=float(t_cur);
+        }
+        g_rate_fine_oct=0.0;
+    }
+    auto t1=Clock::now();
+    if(vw){
         notify_output_updated(*vox_path);
     }
     if(want_recon){if(pitch_enabled)lx_pitch::postfilter(recon,ns,pitch_schedule);std::ofstream fo(*recon_path,std::ios::binary);fo.write((const char*)recon.data(),std::streamsize(recon.size()*sizeof(float)));}double sec=std::chrono::duration<double>(t1-t0).count();
@@ -1934,7 +2287,7 @@ static int main_impl(int argc,char**argv){
              <<" spectral_MSE="<<(r.mse/_dims)<<" spectral_SNR_dB="<<10*std::log10(r.energy/r.mse)
              <<" rans_ns_per_symbol="<<(r.entropy_symbols?r.entropy_ns/double(r.entropy_symbols):0.0)
              <<" rans_symbols="<<r.entropy_symbols<<" pitch_side_bits="<<(pitch_enabled?8ull*pitch_payload.size():0ull)
-             <<(vox_bytes?" vox_kbps=":"")<<(vox_bytes?8.0*double(vox_bytes)/dur/1000.0:0.0)<<"\n";
+             <<" top_att="<<top_att0<<"/"<<top_att1<<" floor64="<<floor64<<" efx_frames="<<efx_frames<<" efx_symbols="<<efx_syms<<" efx_kbps="<<8.0*double(efx_bytes)/dur/1000.0<<(vox_bytes?" vox_kbps=":"")<<(vox_bytes?8.0*double(vox_bytes)/dur/1000.0:0.0)<<"\n";
     return 0;
 }
 

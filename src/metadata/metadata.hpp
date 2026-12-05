@@ -24,7 +24,8 @@ enum class Field : uint16_t {
     comment = 12,
     copyright = 13,
     encoder = 14,
-    cover_art = 0x100
+    cover_art = 0x100,
+    ext_efx = 0x200   // binary: low-rate energy-fill extension (see src/ext/efx.hpp)
 };
 
 struct TextEntry {
@@ -47,6 +48,7 @@ struct Metadata {
     std::vector<TextEntry> text;
     CoverArt cover;
     bool has_cover = false;
+    std::vector<uint8_t> ext_efx;   // empty = not present
     uint64_t audio_bytes = 0;
     uint32_t average_bitrate_bps = 0;
 

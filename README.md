@@ -91,12 +91,15 @@ The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/A
 
 LX-VOXEL started as PULSAR, an Opus-inspired experiment with pyramid vector quantisation. That didn't go where I
 wanted. The first VOXEL prototypes used scalar quantisation with a trellis, then I went deep into lattices: the
-16-dimensional Barnes–Wall lattice, then 32 and 64 dimensions, even whole frames as a single vector. Bigger vectors
-spread the error more evenly and hide it better, and quantising the coefficients directly, without splitting them into
-shape and gain, turned out to be one of the key ideas.
+16-dimensional Barnes–Wall lattice, then 32 and 64 dimensions, even whole frames as a single vector. I expected bigger
+vectors to keep paying off, but they ran into sparsity: at normal bitrates most coefficients in a large vector are
+zero, and a lattice spends its strength on points that sparse vectors almost never use. For that kind of data scalar
+quantisation is still the best choice. What did survive from the lattice days is quantising the coefficients
+directly, without splitting them into shape and gain.
 
-The "LX" (low complexity) part was about making all of that fast. Over time the trellis quantiser came back and won, the
-psychoacoustics got a lot smarter, and the bit allocation went global. The [changelog](CHANGELOG.md) tells the story
+So LX-VOXEL went back to scalar quantisation and puts a trellis on top of it, which gets back part of what the
+lattices promised without their problems. The "LX" (low complexity) part was about making all of that fast. Along the
+way the psychoacoustics got a lot smarter and the bit allocation went global. The [changelog](CHANGELOG.md) tells the story
 from v0.44 on, with numbers for every step.
 
 ## Building

@@ -51,7 +51,6 @@ inline bool has_avx2_fma() noexcept {
 
 inline bool force_baseline() noexcept {
     const char* value = std::getenv("LXVOXEL_FORCE_BASELINE");
-    if (!value) value = std::getenv("LXVOXEL_FORCE_SCALAR"); // old research switch
     return value && std::atoi(value) != 0;
 }
 

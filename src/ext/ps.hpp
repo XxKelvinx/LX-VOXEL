@@ -1,5 +1,5 @@
 #pragma once
-// LX-VOXEL v0.57 parametric stereo (PS) for the mono core below 48 kbit/s.
+// LX-VOXEL parametric stereo (PS) for the mono core (since v0.57; default below 32 kbit/s since v0.58).
 //
 // Carried as binary metadata entry 0x201 in the .vox trailer (like EFX, entry 0x200). The core (header flag 0x0800)
 // codes only M = (L+R)/2; after the core decode the decoder rebuilds L and R from M in an STFT (1024-point sine

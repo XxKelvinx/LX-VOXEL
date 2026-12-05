@@ -1,5 +1,4 @@
-Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nullptr,vox_beta::Writer* vox=nullptr,float physical_target_kbps=0.0f,float allocation_target_kbps=0.0f,size_t max_superframes=std::numeric_limits<size_t>::max(),double startup_pilot_entropy_bits=0.0,double startup_pilot_overhead_bits=0.0,PilotStats* pilot_stats=nullptr,const PilotStats* startup_pilots=nullptr){
-    LXT_MARK(0);
+Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nullptr,vox_beta::Writer* vox=nullptr,float physical_target_kbps=0.0f,float allocation_target_kbps=0.0f){
     // R220 low-rate profile.  Keep the frozen 20-kHz/48-ERB syntax, but at
     // <140 kbit/s encode only source support below 16.59 kHz.  Fast-FBR is first
     // solved in its calibrated full-band domain; a constrained post-solve then
@@ -267,20 +266,8 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     } fear4w(fear4_static);
 
-    Rfft512LocalTR rfft_local_tr;
-    const bool tr_analysis_enabled=[](){
-        auto nz=[](const char* n){const char* p=std::getenv(n);return p && std::atoi(p)!=0;};
-        return nz("LX_TR_LOCAL") || nz("LX_TR_TEMP") || nz("LX_TR_TEMP2");
-    }();
-    std::vector<std::array<float,ERB_BANDS>> trTensor,trRidge,trJoint,trPersist;
-    if(tr_analysis_enabled){
-        trTensor.reserve(ns/K_LONG+128); trRidge.reserve(ns/K_LONG+128);
-        trJoint.reserve(ns/K_LONG+128); trPersist.reserve(ns/K_LONG+128);
-    }
-
     // R219: encode configuration is immutable for the lifetime of one encode.
     // Keep libc/environment lookup entirely out of the per-frame hot path.
-    const char* const gain32_dump_path=::lxvoxel_release_env("LX_GAIN32_DUMP");
     const double log_k_long =std::log(double(K_LONG));
     const double log_k_1024 =std::log(double(K_1024));
     const double log_k_short=std::log(double(K_SHORT));
@@ -366,12 +353,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                                       *std::sqrt(std::max(0.0,1.0-double(lx_tf.hp_duty))))
                                      /(cert_hom*std::max(double(bal_pcm),
                                                         std::sqrt(std::numeric_limits<double>::min())));
-#ifdef LXVOXEL_RESEARCH_ENV
-            static const int research_maxlevel=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}();
-            const bool certified_short=temporal_cert>2.0 && research_maxlevel>0;   // level 0 needs the full long analysis
-#else
             const bool certified_short=temporal_cert>2.0;
-#endif
 
             if(certified_short){
                 // Preserve the most important part of R81's prospective memory
@@ -415,11 +397,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 }
                 int level=2;
                 if(!disable_256 && double(K_LONG)*double(lx_tf.hp_duty)<=double(K_256)) level=3;
-#ifdef LXVOXEL_RESEARCH_ENV
-                { static const int ml=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}(); level=std::min(level,ml);
-                  static const bool dmp=std::getenv("LX_DUMP_BLOCK")!=nullptr;
-                  if(dmp) std::fprintf(stderr,"BLK pos=%zu cert=1 nov=%.2f tc=%.3f peak=%.2f hpk=%.2f tv=%.3f rise=%.3f cm=%.3f duty=%.3f hpd=%.3f lvl=%d\n",pos,nov,temporal_cert,lx_tf.peak,lx_tf.hp_peak,lx_tf.tv,lx_tf.rise,lx_tf.coarse_mask,lx_tf.duty,lx_tf.hp_duty,level); }
-#endif
                 chosen=block_from_level(level);
             } else {
             // Ambiguous region: retain the original R81 prospective path exactly.
@@ -644,11 +621,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 if(ons_cell==4 || ons_cell==5) level=std::max(level,2);
                 else if((ons_cell==6 || ons_cell==7 || ons_cell==10 || ons_cell==11) && level==0) level=1;
             }
-#ifdef LXVOXEL_RESEARCH_ENV
-            { static const int ml=[](){const char* p=std::getenv("LX_BLOCK_MAXLEVEL");return p?std::atoi(p):9;}(); level=std::min(level,ml);
-              static const bool dmp=std::getenv("LX_DUMP_BLOCK")!=nullptr;
-              if(dmp) std::fprintf(stderr,"BLK pos=%zu oc=%d cert=0 nov=%.2f tc=%.3f peak=%.2f hpk=%.2f tv=%.3f rise=%.3f cm=%.3f duty=%.3f hpd=%.3f aud=%.3f score=%.4f thr=%.4f sm=%.4f press=%.3f A=%.4f B=%.4f conc=%.3f curv=%.3f nov=%.3f flat=%.3f lvl=%d\n",pos,ons_cell,nov,temporal_cert,lx_tf.peak,lx_tf.hp_peak,lx_tf.tv,lx_tf.rise,lx_tf.coarse_mask,lx_tf.duty,lx_tf.hp_duty,aud,score,threshold,struct_motion,pressure,A,B,md_pconc,md_curv,md_novel,flat,level); }
-#endif
             chosen=block_from_level(level);
             }
         }
@@ -683,12 +655,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         plan.push_back(fr);
         const size_t fi=plan.size()-1;
         modes.push_back(0);
-        std::array<float,ERB_BANDS> _trT{},_trR{},_trJ{},_trP{};
-        if(tr_analysis_enabled) rfft_local_tr.analyse(stereo,ns,fr.sample_pos+size_t(fr.k/2),_trT,_trR,_trJ,_trP);
-        if(tr_analysis_enabled){
-            trTensor.push_back(_trT); trRidge.push_back(_trR);
-            trJoint.push_back(_trJ); trPersist.push_back(_trP);
-        }
         statStructMotion.push_back(float(frame_struct_motion));
         statFrameNov.push_back(frame_nov); statFramePer.push_back(frame_per);
         cells.resize((fi+1)*ERB_BANDS);
@@ -709,10 +675,8 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             tns_frame=P2; tns_on_frame=((P2.mode[0]|P2.mode[1]|P2.mode[2]|P2.mode[3])&15)!=0;
         }
         float*l=cL.data()+coff,*r=cR.data()+coff;
-        {   // research: dump the original L/R MDCT spectra per frame for decoder-side oracle studies
-            static FILE* dump=[](){const char*p=std::getenv("LX_DUMP_ORIG");return p?std::fopen(p,"wb"):nullptr;}();
+        {   // EFX pass 2 needs the original L/R MDCT spectra of every frame
             lx_efx::Control& xc=lx_efx::control(); if(xc.capture){ xc.origL.emplace_back(l,l+fr.k); xc.origR.emplace_back(r,r+fr.k); lx_tns::captured().push_back(tns_frame); }
-            if(dump){ const int32_t kk=int32_t(fr.k); std::fwrite(&kk,4,1,dump); std::fwrite(l,4,size_t(fr.k),dump); std::fwrite(r,4,size_t(fr.k),dump); std::fflush(dump); }
         }
         std::array<float,ERB_BANDS> enL{},enR{},cross{},l1LR{},l1MS{},slL{},slR{},nvL{},nvR{},rawL{},rawR{},imL{},imR{},maskERB{},relMaskERB{};
         std::array<float,ERB_BANDS> fear4_pressure{}, fear4_tonal{};
@@ -738,29 +702,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #else
                 for(int i=lo;i<hi;++i){const float ll=l[i],rr=r[i],mm=(ll+rr)*INV_SQRT2,ss=(ll-rr)*INV_SQRT2;enL[b]+=ll*ll;enR[b]+=rr*rr;cross[b]+=ll*rr;l1LR[b]+=std::fabs(ll)+std::fabs(rr);l1MS[b]+=std::fabs(mm)+std::fabs(ss);}
 #endif
-            }
-        }
-
-        if(const char* gp=gain32_dump_path) {
-            static std::ofstream gout(gp);
-            if(gout && gout.tellp()==std::streampos(0)) gout << "frame,band,center_hz,ch,gain_db,q32\n";
-            const double normN = double(fr.k);
-            constexpr double GMIN_DB = -70.0;
-            constexpr double GMAX_DB = 0.0;
-            constexpr double GSTEP_DB = (GMAX_DB-GMIN_DB)/31.0;
-            for(int gb=0; gb<ERB_BANDS; ++gb){
-                const int lo=frame_edge[gb];
-                const int hi=frame_edge[gb+1];
-                const double df=48000.0/(2.0*double(fr.k));
-                const double center=0.5*double(lo+hi)*df;
-                const double gl=std::sqrt(std::max(0.0,double(enL[gb]))/normN);
-                const double gr=std::sqrt(std::max(0.0,double(enR[gb]))/normN);
-                const double dl=20.0*std::log10(std::max(gl,1e-30));
-                const double dr=20.0*std::log10(std::max(gr,1e-30));
-                const int ql=std::clamp(int(std::nearbyint((dl-GMIN_DB)/GSTEP_DB)),0,31);
-                const int qr=std::clamp(int(std::nearbyint((dr-GMIN_DB)/GSTEP_DB)),0,31);
-                gout << fi << ',' << gb << ',' << center << ",L," << dl << ',' << ql << '\n';
-                gout << fi << ',' << gb << ',' << center << ",R," << dr << ',' << qr << '\n';
             }
         }
 
@@ -919,12 +860,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             imL[b]=rawL[b]+nvL[b]/(1.f+nvL[b])*(smL-rawL[b]);
             imR[b]=rawR[b]+nvR[b]/(1.f+nvR[b])*(smR-rawR[b]);
         }
-#ifdef LXVOXEL_RESEARCH_ENV
-        { static FILE* fd=[](){const char*p=std::getenv("LX_DUMP_IM");return p?std::fopen(p,"w"):nullptr;}();
-          if(fd){ std::fprintf(fd,"I %zu pos %zu k %d |",fi,size_t(fr.sample_pos),int(fr.k));
-            for(int b=0;b<ERB_BANDS;b+=9) std::fprintf(fd," b%d en %.3g sl %.3g mask %.3g nv %.3g raw %.3g im %.3g |",b,double(enL[b]),double(slL[b]),double(maskERB[b]),double(nvL[b]),double(rawL[b]),double(imL[b]));
-            std::fprintf(fd,"\n"); std::fflush(fd); } }
-#endif
         // Frame-level psycho state.  FEAR already owns the fast/slow states;
         // preserve their sign instead of keeping only novelty=(fast-slow)^2/...
         // so attacks and decays remain distinguishable to the frame allocator.
@@ -1053,7 +988,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
     }
 
     // v0.46: long overlap between stationary long blocks (LX_OVL = half-overlap of the long transition, 0 = off).
-    LXT_MARK(1);
     // Decided after the block plan is known: the boundary between two 1024-blocks gets the long transition when the
     // energy of 16 cells of 128 samples around it (first difference of the mid signal) varies by less than
     // LX_OVL_THR dB. The two frames are then transformed again; their psychoacoustic statistics stay those of the
@@ -1090,9 +1024,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 }
                 if(stationary){ lng[i]=1; ++n_long; }
             }
-#ifdef LXVOXEL_RESEARCH_ENV
-            if(std::getenv("LX_DUMP_BLOCK")) std::fprintf(stderr,"OVL long transitions %zu of %zu frames\n",n_long,plan.size());
-#endif
             if(n_long){
                 lx_efx::Control& xc=lx_efx::control();
                 std::vector<size_t> work; work.reserve(2*n_long);
@@ -1131,60 +1062,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     }
 
-
-    // 100 local Tensor x Ridge distribution laws.
-    // 5 feature definitions x 5 local/temporal maps x 4 uses = 100.
-    // Every log-utility path is dimension-weighted zero-common-mode per frame,
-    // so it redistributes precision locally without changing the frame budget.
-    const int tr_local_cfg=[](){const char* p=::lxvoxel_release_env("LX_TR_LOCAL");return p?std::atoi(p):0;}();
-    std::vector<double> tr_beta_signal;
-    if(tr_local_cfg>0 && tr_local_cfg<=100){
-        tr_beta_signal.assign(cells.size(),0.0);
-        const int z=tr_local_cfg-1, feat=z/20, rem=z%20, map=rem/4, use=rem%4;
-        for(size_t f=0;f<plan.size();++f){
-            std::array<double,ERB_BANDS> x{}, y{};
-            for(int b=0;b<ERB_BANDS;++b){
-                const double T=std::clamp(double(trTensor[f][b]),0.0,1.0);
-                const double R=std::max(0.0,double(trRidge[f][b]));
-                const double J=std::max(0.0,double(trJoint[f][b]));
-                const double P=std::clamp(double(trPersist[f][b]),0.0,1.0);
-                switch(feat){
-                    case 0: x[b]=std::sqrt(std::max(0.0,T*R)); break;
-                    case 1: x[b]=J; break;
-                    case 2: x[b]=T*R; break;
-                    case 3: x[b]=std::sqrt(T)*R; break;
-                    default:x[b]=std::sqrt(std::max(0.0,T*R))*P; break;
-                }
-            }
-            double frame_sum=0.0,frame_dim=0.0;
-            for(int b=0;b<ERB_BANDS;++b){ const double d=double(cells[f*ERB_BANDS+b].dim); frame_sum+=d*x[b]; frame_dim+=d; }
-            const double fm=frame_sum/std::max(frame_dim,1.0);
-            for(int b=0;b<ERB_BANDS;++b){
-                const int bm=std::max(0,b-1),bp=std::min(ERB_BANDS-1,b+1);
-                const double sm=0.25*(x[bm]+2.0*x[b]+x[bp]);
-                double prev=x[b];
-                if(f){ const double Tp=std::clamp(double(trTensor[f-1][b]),0.0,1.0), Rp=std::max(0.0,double(trRidge[f-1][b])), Jp=std::max(0.0,double(trJoint[f-1][b])), Pp=std::clamp(double(trPersist[f-1][b]),0.0,1.0); switch(feat){case 0:prev=std::sqrt(std::max(0.0,Tp*Rp));break;case 1:prev=Jp;break;case 2:prev=Tp*Rp;break;case 3:prev=std::sqrt(Tp)*Rp;break;default:prev=std::sqrt(std::max(0.0,Tp*Rp))*Pp;break;} }
-                switch(map){
-                    case 0:y[b]=x[b];break;
-                    case 1:y[b]=sm;break;
-                    case 2:y[b]=x[b]/(x[b]+sm+1e-12);break;
-                    case 3:y[b]=x[b]/(x[b]+fm+1e-12);break;
-                    default:y[b]=std::sqrt(std::max(0.0,x[b]*prev));break;
-                }
-            }
-            double sum=0.0,dim=0.0;
-            for(int b=0;b<ERB_BANDS;++b){const double d=double(cells[f*ERB_BANDS+b].dim);sum+=d*y[b];dim+=d;}
-            const double common=sum/std::max(dim,1.0);
-            for(int b=0;b<ERB_BANDS;++b){
-                const size_t ci=f*ERB_BANDS+b;
-                const double q=y[b]-common;
-                if(use==0) cells[ci].loga += float(0.25*q);
-                else if(use==1) cells[ci].loga += float(0.5*q);
-                else if(use==2) tr_beta_signal[ci]=q;
-                else { cells[ci].loga += float(0.25*q); tr_beta_signal[ci]=0.5*q; }
-            }
-        }
-    }
 
     // give the *intra-frame* FEAR allocator the same centered temporal
     // geometry that FBR already uses at frame scale.  This is deliberately
@@ -1547,55 +1424,8 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     }
 
-    // research: tonal/audibility-dependent RD decay.  The baseline high-rate
-    // model is D=a*exp(-beta*r), beta=2 ln 2.  beta is now allowed to vary
-    // continuously per cell.  Configs are runtime-only experimental controls.
-    // cfg 0 means exact R38 baseline. cfg 1..100 = 5 features x 4 maps x 5 strengths.
-    const int rd_cfg=[](){const char* p=::lxvoxel_release_env("LX_RD_CFG"); return p?std::atoi(p):0;}();
-    const int cpm_warp_mode=[](){const char* p=::lxvoxel_release_env("LX_CPM_WARP_MODE");return p?std::atoi(p):0;}();
-    const double cpm_warp_alpha=[](){const char* p=::lxvoxel_release_env("LX_CPM_WARP_ALPHA");return p?std::atof(p):1.0;}();
+    // High-rate RD model D = a*exp(-beta*r), beta = 2 ln 2 per cell (scaled by the FEAR-v4 fragility below).
     std::vector<double> rd_beta(cells.size(),2.0*LN2);
-    if(tr_local_cfg>0 && tr_local_cfg<=100){
-        const int use=(tr_local_cfg-1)%4;
-        if(use==2 || use==3) for(size_t ci=0;ci<rd_beta.size();++ci){
-            const double q=tr_beta_signal[ci];
-            rd_beta[ci]=(2.0*LN2)*std::exp(-0.25*q);
-        }
-    }
-    // Modes 2/3 alter the high-rate RD slope rather than only the amplitude prior.
-    // A stable tone then keeps marginal utility for additional bits for longer.
-    if(cpm_warp_mode==2 || cpm_warp_mode==3){
-        for(size_t ci=0;ci<cells.size();++ci){
-            const double p=std::clamp(cpm_tone_conf[ci],0.0,1.0);
-            const double g=p*p;
-            rd_beta[ci]=(2.0*LN2)/(1.0+cpm_warp_alpha*g);
-        }
-    }
-    if(rd_cfg>0){
-        static constexpr double A[5]={0.125,0.25,0.5,1.0,2.0};
-        const int z=rd_cfg-1, feat=z/20, rem=z%20, map=rem/5, ai=rem%5;
-        const double alpha=A[ai];
-        for(size_t ci=0;ci<cells.size();++ci){
-            const double t=rd_tau[ci], af=rd_athf[ci], u=rd_urr[ci], qs=rd_qsat[ci];
-            double psi=0.0;
-            switch(feat){
-                case 0: psi=t*u; break;
-                case 1: psi=t*t*u; break;
-                case 2: psi=t*af*u; break;
-                case 3: psi=t*t*af*u; break;
-                default: psi=t*qs*(0.25+0.75*af); break;
-            }
-            psi=std::clamp(psi,0.0,1.0);
-            double g=1.0;
-            switch(map){
-                case 0: g=std::exp(-alpha*psi); break;              // slower decay for tonal/exposed
-                case 1: g=1.0/(1.0+alpha*psi); break;               // rational slower decay
-                case 2: g=std::exp(+alpha*psi); break;              // control: faster decay
-                default: g=1.0+alpha*psi; break;                     // control: linear faster decay
-            }
-            rd_beta[ci]=(2.0*LN2)*g;
-        }
-    }
 
     // FEAR-v4 structural fragility on the RD slope.  The same zero-common-mode
     // pressure used for the amplitude prior now changes how long marginal utility
@@ -1610,17 +1440,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 const double p4=double(statFear4[f][b]);
                 rd_beta[ci] *= std::exp(-fear4_beta_alpha*p4);
             }
-        }
-    }
-
-    // Tone-aware psychoacoustic warp on the distortion prior.  This is a
-    // zero-common-mode redistribution, hence no extra frame rate request.
-    if(cpm_warp_mode==1 || cpm_warp_mode==3){
-        for(size_t f=0;f<plan.size();++f){
-            double sum=0.0,dim=0.0;
-            for(int b=0;b<ERB_BANDS;++b){const size_t ci=f*ERB_BANDS+b;const double g=cpm_warp_alpha*cpm_tone_conf[ci]*cpm_tone_conf[ci];const double d=double(cells[ci].dim);sum+=d*g;dim+=d;}
-            const double common=sum/std::max(dim,1.0);
-            for(int b=0;b<ERB_BANDS;++b){const size_t ci=f*ERB_BANDS+b;const double g=cpm_warp_alpha*cpm_tone_conf[ci]*cpm_tone_conf[ci];cells[ci].loga+=float(g-common);}
         }
     }
 
@@ -2005,7 +1824,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                     case 8: structure=std::sqrt(lp*std::clamp(double(statLineProm[fi][b]),0.0,1.0)); break;
                     case 9: structure=std::sqrt(lp*std::clamp(double(statLineCrest[fi][b]),0.0,1.0)); break;
                     case 10: structure=std::sqrt(lp*std::clamp(double(statFearTonal[fi][b]),0.0,1.0)); break;
-                    case 11: structure=std::sqrt(lp*std::clamp(double(trTensor[fi][b]),0.0,1.0)); break;
                     default: structure=lp; break;
                 }
                 double g=structure*innovation;
@@ -2065,27 +1883,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     }
 
-    // T-FBR: track-level constrained Fast-FBR.  The inner FEAR/KKT
-    // geometry is untouched; only the scalar total track budget moves.
-    // Local KKT sensitivity is exact inside the active set:
-    //   dmu/dB = -1/C,  B in bits.
-    // Therefore C*(mu-mu_ref) is the first-order number of bits needed to
-    // bring this track to the corpus reference marginal RD level.  tanh gives
-    // a continuous hard-bounded product envelope without signal-value branches.
-    const bool tfbr_on=[](){const char* p=::lxvoxel_release_env("LX_TFBR");return p&&std::atoi(p)!=0;}();
-    if(tfbr_on && physical_target_kbps>0.0f && fbr_nominal_kbps>0.0){
-        const double duration_s=double(ns)/double(SR);
-        const double span_frac=[](){const char* p=::lxvoxel_release_env("LX_TFBR_SPAN");return p?std::max(0.0,std::atof(p)):0.02;}();
-        const double span_kbps=fbr_nominal_kbps*span_frac;
-        if(span_kbps>0.0 && duration_s>0.0){
-            const double mu_ref=tfbr_mu_ref(fbr_nominal_kbps);
-            const double raw_delta_kbps=fbr_debug_kkt_C*(fbr_debug_kkt_mu-mu_ref)/(1000.0*duration_s);
-            const double delta_kbps=span_kbps*std::tanh(raw_delta_kbps/span_kbps);
-            fbr_physical_kbps=std::max(std::numeric_limits<double>::min(),fbr_nominal_kbps+delta_kbps);
-            rd_budget_bpc=(fbr_physical_kbps*1000.0*duration_s)/std::max(target_dims,1.0);
-            solve_kkt(rd_budget_bpc,allocation_bpc);
-        }
-    }
     const double fbr_target_bits=(fbr_physical_kbps>0.0)
         ? fbr_physical_kbps*1000.0*(double(ns)/double(SR)) : 0.0;
 
@@ -2304,20 +2101,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             delta_scale[fi*ERB_BANDS+b]=uint16_t(sk);
         }
     }
-#ifdef LXVOXEL_RESEARCH_ENV
-    if(const char* dp=std::getenv("LX_DUMP_SK0")){        // research: allocation before the later scale stages
-        if(FILE* fd=std::fopen(dp,"w")){
-            std::fprintf(fd,"maxb %.3f bpc %.3f\n",double(maxb),double(bpc));
-            for(size_t fi=0;fi<plan.size();++fi){
-                std::fprintf(fd,"S %zu pos %zu k %d |",fi,size_t(plan[fi].sample_pos),int(plan[fi].k));
-                for(int b=0;b<ERB_BANDS;b+=3){ const auto& c=cells[fi*ERB_BANDS+size_t(b)]; std::fprintf(fd," %d(%.1f,%.1f,e%.1f,m%.1f)",int(delta_scale[fi*ERB_BANDS+size_t(b)]),double(c.loga),double(c.bpc),
-                    10.0*std::log10(double(statEL[fi][b])+double(statER[fi][b])+1e-30),10.0*std::log10(double(statMask[fi][b])+1e-30)); }
-                std::fprintf(fd,"\n");
-            }
-            std::fclose(fd);
-        }
-    }
-#endif
 
 
     if(lowrate128 && lowrate_tone_floor){
@@ -2460,133 +2243,10 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             }
         }
     }
-    {   // research: stereo-mode statistics / override (1 = all M/S, 2 = all L/R). Encoder-only.
-        static const int force=[](){const char* p=::lxvoxel_release_env("LX_FORCE_STEREO");return p?std::atoi(p):0;}();
-        if(force==1 || lxvoxel_profile::mono()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
-        if(force==2) for(auto& m:modes) m=uint8_t(StereoMode::LR);
-        if(std::getenv("LX_STEREO_STATS")){ size_t ms=0; for(auto m:modes) ms+=(m==uint8_t(StereoMode::MS)); std::fprintf(stderr,"stereo MS frames %zu / %zu\n",ms,modes.size()); }
+    {
+        if(lxvoxel_profile::mono()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
     }
 
-
-    // PSQ: per-band stereo-basis detector.  The decoder-facing research
-    // syntax is one basis bit per ERB (0=L/R, 1=M/S).  The spatial precision
-    // curve itself is deterministic from band index and therefore costs no bits.
-    std::vector<std::array<uint8_t,ERB_BANDS>> psq_mode(plan.size());
-    for(size_t fi=0;fi<plan.size();++fi){
-        psq_mode[fi].fill(modes[fi]);
-        if(!psq_enable_cfg()) continue;
-        const auto& fr=plan[fi]; const float* L=cL.data()+fr.coeff_off; const float* R=cR.data()+fr.coeff_off;
-        const auto& ed=edges_for(fr.block);
-        for(int b=0;b<ERB_BANDS;++b){
-            const int lo=ed[b],hi=ed[b+1],n=hi-lo;
-            if(n<=0){psq_mode[fi][b]=modes[fi];continue;}
-            const double el=statEL[fi][b],er=statER[fi][b],cr=statCR[fi][b];
-            const int sk=int(delta_scale[fi*ERB_BANDS+b]),oct=sk>>4,frac=sk&15;
-            const double d=std::ldexp(qbase*double(LX_DELTA_FRAC16[frac]),oct);
-            const double g=double(psq_side_gain(b));
-            const double dM=d*g,dS=d/g;
-            auto exact_cost=[&](bool ms,int kind)->double{
-                double et=0.0,es=0.0,sideE=0.0;
-                double qel=0.0,qer=0.0,qcr=0.0;
-                for(int i=lo;i<hi;++i){
-                    const double l=L[i],r=R[i]; double lq,rq;
-                    if(!ms){lq=std::nearbyint(l/d)*d;rq=std::nearbyint(r/d)*d;}
-                    else{
-                        const double m=(l+r)*double(INV_SQRT2),sd=(l-r)*double(INV_SQRT2);
-                        const double mq=std::nearbyint(m/dM)*dM,sq=std::nearbyint(sd/dS)*dS;
-                        lq=(mq+sq)*double(INV_SQRT2);rq=(mq-sq)*double(INV_SQRT2);
-                    }
-                    const double dl=l-lq,dr=r-rq,ss=l-r,ssq=lq-rq;
-                    et+=dl*dl+dr*dr;es+=(ss-ssq)*(ss-ssq);sideE+=ss*ss;
-                    qel+=lq*lq;qer+=rq*rq;qcr+=lq*rq;
-                }
-                const double tiny=std::numeric_limits<double>::min();
-                const double rel=et/(el+er+tiny), srel=es/(sideE+tiny);
-                if(kind==3) return et;
-                if(kind==4) return rel+srel;
-                const double rho=cr/std::sqrt(el*er+tiny),rhoq=qcr/std::sqrt(qel*qer+tiny);
-                if(kind==5) return rel+(rho-rhoq)*(rho-rhoq);
-                const double ild=std::log((el+tiny)/(er+tiny)),ildq=std::log((qel+tiny)/(qer+tiny));
-                if(kind==6) return rel+(rho-rhoq)*(rho-rhoq)+(ild-ildq)*(ild-ildq);
-                if(kind==7){const double x=double(b)/double(ERB_BANDS-1);return x*rel+(1.0-x)*srel;}
-                return rel;
-            };
-            auto refine_metric=[&](bool refined,int kind)->double{
-                const bool frame_ms=(modes[fi]!=0);
-                double et=0.0,es=0.0,tw=0.0,ang=0.0,sideE=0.0,totE=0.0;
-                double qel=0.0,qer=0.0,qcr=0.0;
-                for(int i=lo;i<hi;++i){
-                    const double l=L[i],r=R[i]; double lq,rq;
-                    if(refined){
-                        const double m=(l+r)*double(INV_SQRT2),sd=(l-r)*double(INV_SQRT2);
-                        const double mq=std::nearbyint(m/dM)*dM,sq=std::nearbyint(sd/dS)*dS;
-                        lq=(mq+sq)*double(INV_SQRT2);rq=(mq-sq)*double(INV_SQRT2);
-                    }else if(frame_ms){
-                        const double m=(l+r)*double(INV_SQRT2),sd=(l-r)*double(INV_SQRT2);
-                        const double mq=std::nearbyint(m/d)*d,sq=std::nearbyint(sd/d)*d;
-                        lq=(mq+sq)*double(INV_SQRT2);rq=(mq-sq)*double(INV_SQRT2);
-                    }else{lq=std::nearbyint(l/d)*d;rq=std::nearbyint(r/d)*d;}
-                    const double dl=l-lq,dr=r-rq,ss=l-r,ssq=lq-rq,x2=l*l+r*r,e2=dl*dl+dr*dr;
-                    et+=e2;es+=(ss-ssq)*(ss-ssq);sideE+=ss*ss;totE+=x2;tw+=x2*e2;
-                    const double a0=std::atan2(r,l),a1=std::atan2(rq,lq);double da=std::remainder(a0-a1,2.0*double(LX_PI));ang+=x2*da*da;
-                    qel+=lq*lq;qer+=rq*rq;qcr+=lq*rq;
-                }
-                const double tiny=std::numeric_limits<double>::min();
-                const double rel=et/(totE+tiny),srel=es/(sideE+tiny),trel=tw/(totE*totE/double(n)+tiny),arel=ang/(totE+tiny);
-                const double rho=cr/std::sqrt(el*er+tiny),rhoq=qcr/std::sqrt(qel*qer+tiny);
-                const double ild=std::log((el+tiny)/(er+tiny)),ildq=std::log((qel+tiny)/(qer+tiny));
-                switch(kind){
-                    case 10:return et;
-                    case 11:return srel;
-                    case 12:return rel+srel;
-                    case 13:return rel+(rho-rhoq)*(rho-rhoq);
-                    case 14:return rel+(rho-rhoq)*(rho-rhoq)+(ild-ildq)*(ild-ildq);
-                    case 15:{const double x=double(b)/double(ERB_BANDS-1);return x*rel+(1.0-x)*srel;}
-                    case 16:return trel;
-                    case 17:return trel+srel;
-                    case 18:return arel;
-                    case 19:return arel+rel;
-                    default:return rel;
-                }
-            };
-            bool use_ms=false;
-            switch(psq_detector_cfg()){
-                case 0: use_ms=(std::abs(2.0*cr)>std::abs(el-er)); break;
-                case 1: use_ms=(double(statL1MS[fi][b])<double(statL1LR[fi][b])); break;
-                case 2:{
-                    auto qlap_h=[&](double l1)->double{
-                        const double dim=double(2*n),bs=l1/std::max(dim,1.0); if(!(bs>0.0))return 0.0;
-                        const double dd=d/bs;if(dd>80.0)return 0.0;const double rr=std::exp(-dd),q=std::exp(-0.5*dd),p0=1.0-q;
-                        const double B=0.5*(1.0-rr)*std::exp(0.5*dd),S=0.5*q,T=S/std::max(1.0-rr,std::numeric_limits<double>::min());
-                        double H=0.0;if(p0>0)H-=p0*std::log2(p0);if(S>0&&B>0&&rr>0)H-=2.0*(S*std::log2(B)+T*std::log2(rr));return H;
-                    };
-                    use_ms=qlap_h(double(statL1MS[fi][b]))<qlap_h(double(statL1LR[fi][b]));break;
-                }
-                case 3: use_ms=exact_cost(true,3)<exact_cost(false,3);break;
-                case 4: use_ms=exact_cost(true,4)<exact_cost(false,4);break;
-                case 5: use_ms=exact_cost(true,5)<exact_cost(false,5);break;
-                case 6: use_ms=exact_cost(true,6)<exact_cost(false,6);break;
-                case 7: use_ms=exact_cost(true,7)<exact_cost(false,7);break;
-                case 8:{
-                    // KLT-axis proximity: choose the canonical basis whose first
-                    // axis lies closest to the covariance principal axis.
-                    const double th=0.5*std::atan2(2.0*cr,el-er);
-                    const double dlr=std::abs(std::remainder(th,LX_PI));
-                    const double dms=std::abs(std::remainder(th-0.25*LX_PI,LX_PI));
-                    use_ms=dms<dlr;break;
-                }
-                case 10: case 11: case 12: case 13: case 14:
-                case 15: case 16: case 17: case 18: case 19:
-                    // Here the bit means "PSQ refinement active", not a raw basis
-                    // selection. Bit 0 reproduces the frame baseline exactly;
-                    // bit 1 switches this ERB to M/S and applies the deterministic
-                    // side-protection curve.
-                    use_ms=refine_metric(true,psq_detector_cfg()) < refine_metric(false,psq_detector_cfg()); break;
-                default:use_ms=(modes[fi]!=0);break;
-            }
-            psq_mode[fi][b]=uint8_t(use_ms);
-        }
-    }
 
     std::vector<uint8_t> is_start(plan.size(),uint8_t(ERB_BANDS));
     std::vector<std::array<uint8_t,ERB_BANDS>> is_angle(plan.size());

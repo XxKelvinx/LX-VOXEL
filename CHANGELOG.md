@@ -4,6 +4,25 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.58 (2026-12-05)
+
+- Mono core + parametric stereo is now the default from 16 to 31 kbit/s (before: mono up to 23, PS at 24–25, stereo
+  core from 26). From 32 kbit/s the output is bit-identical to v0.56/v0.57. Reason: below 32 kbit/s artefacts matter
+  more than the stage. Six songs at 28 kbit/s, mono + PS against the stereo core: LXP −6.1 (Raum −7 to −16,
+  Sauberheit +3 to +8), MOS −0.15 (two of six songs better with PS). At 25 kbit/s: LXP −4.0, MOS +0.015.
+- New options `--ps`, `--stereo` (from 25 kbit/s) and `--mono`. `--kbps` must be a whole number.
+- Mono songs (side signal at least 60 dB below the mid, or a mono FLAC) get the mono core without PS at every rate.
+- FLAC input at any sample rate from 8 to 384 kHz, mono or stereo: converted to 48 kHz stereo with LXSRC
+  (`src/io/lxsrc`, spectral resampler, 32-bit build, about −134 dB, 1540× realtime on one thread; spread over N−1
+  threads, the result does not depend on the thread count).
+- Clean-up: the lattice quantisers (Barnes–Wall, Dn), the pitch predictor, the older side-info syntax, the research
+  switches and dead encoder modes are gone (about 5200 lines, 28 %). The decoder only accepts the current bitstream
+  (v0.56 and newer files); older files are rejected with a message. Only `LX_THREADS` and `LXVOXEL_FORCE_BASELINE` are
+  read from the environment. Checked bit-identical to v0.57 on 158 encodes and decodes (16–480 kbit/s, `--fbr`, SSE4.1
+  path) before the new modes went in.
+- Tried: more bits for PS (finer time grid, 32 bands, finer level steps, up to 7 kbit/s) brings back at most 3 of the
+  11 lost Raum points at 28 kbit/s. The loss comes from PS itself, not from too few bits.
+
 ## v0.57 (2026-12-05)
 
 - New mode below 26 kbit/s: **mono core**. The encoder codes M = (L+R)/2 only (header flag 0x0800: all blocks M/S, the

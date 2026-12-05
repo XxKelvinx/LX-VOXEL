@@ -7,15 +7,16 @@ streaming codec. The encoder looks at the whole track before it decides where th
 why it sounds the way it does.
 
 The goal I set myself was simple to say and hard to do: beat Opus at the same bitrate, from 48 up to 256 kbit/s. As of
-v0.57 it does, in both metrics I measure with, on songs I never tuned on. Details and the honest caveats are below and
+v0.58 it does, in both metrics I measure with, on songs I never tuned on. Details and the honest caveats are below and
 in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The file format can still change between versions, but the decoder keeps reading older files.
+It is still experimental. The file format can still change between versions, and for now the decoder only reads files
+from the current format (v0.56 and newer).
 
 ## How it compares to Opus
 
-Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 and v0.57 measure the same within ±0.01 at 48–128 kbit/s
-(from 26 kbit/s up, v0.57 produces exactly the same files as v0.56). Diff is LX minus Opus.
+Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 to v0.58 measure the same within ±0.01 at 48–128 kbit/s
+(from 32 kbit/s up, v0.58 produces exactly the same files as v0.56). Diff is LX minus Opus.
 
 | kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -46,12 +47,19 @@ has a pitch pre-filter for that and I don't (yet).
 
 ### Below 48 kbit/s
 
-This is where Opus is still better, and I'd rather say it plainly. Since v0.57 LX-VOXEL goes down to 16 kbit/s:
+This is where Opus is still better, and I'd rather say it plainly. LX-VOXEL goes down to 16 kbit/s:
 
-- **16–25 kbit/s:** mono core. Only the mid channel is coded. From 24 kbit/s a tiny parametric stereo layer
-  (about 0.8 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
-- **26–47 kbit/s:** the normal stereo core, unchanged.
+- **16–31 kbit/s:** mono core plus parametric stereo. Only the mid channel is coded, and a small parametric stereo
+  layer (about 1–2 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
+- **From 32 kbit/s:** the normal stereo core.
 - **Under 16 kbit/s** the encoder refuses.
+
+Why PS all the way up to 31: at these rates I care more about artefacts than about the stage. On six songs at 28 kbit/s
+the mono core is clearly cleaner (LXP "Sauberheit" +3 to +8), but you lose part of the stereo image (LXP "Raum" −7 to
+−16). Both metrics still prefer the stereo core there overall, so if the stage matters to you, use `--stereo`
+(allowed from 25 kbit/s).
+
+Hold set against Opus, measured with v0.57 (mono up to 23, mono + PS at 24–25, stereo core from 26):
 
 | kbit/s | LXP vs Opus | Zimtohrli vs Opus |
 |---:|---:|---:|
@@ -63,8 +71,8 @@ This is where Opus is still better, and I'd rather say it plainly. Since v0.57 L
 | 48 | **+5.36** | **+0.113** |
 
 The mono core helped a lot at 16 kbit/s (Zimtohrli +0.46 over the old stereo core, better on all 40 songs), but Opus
-with its speech/music hybrid is simply hard to beat this low. The 26 kbit/s switch point is where the two LX modes
-cross in Zimtohrli. I haven't listened through the low-rate samples properly yet, so this may still move.
+with its speech/music hybrid is simply hard to beat this low. Next thing I want to try is a hybrid: real stereo below
+1–2 kHz, where it is cheap and still carries a lot of the stage, and parametric stereo above.
 
 ## How it works (short version)
 
@@ -78,8 +86,7 @@ cross in Zimtohrli. I haven't listened through the low-rate samples properly yet
   lands on the target size almost exactly, and a quiet intro is judged on its own instead of being starved because a
   loud chorus comes later.
 - **Quantisation** is trellis coded (4-state dependent scalar quantisation). Before this I spent months on lattice vector
-  quantisation (Barnes–Wall, Dn, very large vectors). Those quantisers are still in the code as legacy options, and a lot
-  of what I learned there ended up in the trellis version.
+  quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
 - **Stereo** picks L/R or M/S per block and uses intensity stereo in the high bands when it pays off.
 - **Extras:** per-band level correction and shaped noise fill (EFX), a little TNS for sharp high-frequency hits, a
@@ -125,22 +132,26 @@ lxvoxel-dec song.vox song.f32
 ```
 
 - Input is FLAC (Windows only for now, through Media Foundation) or raw 48 kHz stereo float32 (`.f32`, interleaved).
+  FLAC can have any sample rate from 8 to 384 kHz, mono or stereo. It is converted to 48 kHz stereo with LXSRC, my
+  own resampler ([src/io/lxsrc](src/io/lxsrc)), which takes about 30 ms for a four-minute song.
   FLAC tags and cover art are copied into the `.vox` file.
 - The decoder writes raw 48 kHz stereo float32. To listen to it:
   `ffmpeg -f f32le -ar 48000 -ac 2 -i song.f32 song.wav`
-- `--kbps` is the rate of the whole file, everything included.
+- `--kbps` is the rate of the whole file, everything included, as a whole number from 16 up.
+- Stereo mode: `--ps` (mono core + parametric stereo, default below 32 kbit/s), `--stereo` (the stereo core, default
+  from 32, allowed from 25) or `--mono`. A mono song (left = right) gets the mono core automatically.
 - `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder usually runs its
   pass 2–3 times (66–77× realtime). `--fbr` adds whole-track probes on top and is slower.
 - `--verify` decodes the finished file once more and checks it against the encoder's own decode.
 
 ## Status and known issues
 
-- **48 kHz stereo only.** No mono input, no 44.1 kHz (resample first), no WAV in or out yet. That's next on the list.
+- **No WAV in or out yet**, and FLAC input needs Windows. Raw `.f32` input has to be 48 kHz stereo.
 - **Rare encoder crash with 2 threads**, roughly 1 in 300 runs under heavy load. With `LX_THREADS=1` it doesn't happen
   and the output is bit-identical. I'm hunting it.
-- **Below 48 kbit/s** Opus is still ahead (see above). Files from the mono core (16–25 kbit/s) need a v0.57 decoder.
-- The code still carries a lot of research switches. Most of them only exist with `-DLXVOXEL_RESEARCH_ENV`; a few
-  environment variables (`LX_THREADS` and some diagnostics) are still read by normal builds.
+- **Below 48 kbit/s** Opus is still ahead (see above). Files from the mono core need a v0.57 or newer decoder.
+- The only environment variables are `LX_THREADS` (1 or 2) and `LXVOXEL_FORCE_BASELINE` (forces the SSE4.1 path).
+  All tuning is a fixed profile in [src/release_defaults.hpp](src/release_defaults.hpp).
 
 ## Repository layout
 

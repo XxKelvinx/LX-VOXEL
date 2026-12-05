@@ -1,4 +1,6 @@
 #include "io/audio_input.hpp"
+#include "lxsrc/lxsrc.h"
+#include <thread>
 #include "io/fast_io.hpp"
 
 #include <algorithm>
@@ -82,6 +84,34 @@ private:
     bool uninitialize_com_ = false;
 };
 
+// Interleaved mono or stereo at fs_in -> interleaved stereo at 48 kHz. Mono is doubled first; the rate is
+// converted with LXSRC (src/io/lxsrc, spectral resampler, ~150 dB), its blocks spread over `threads` threads.
+std::vector<float> to_48k_stereo(const std::vector<float>& in, unsigned channels, long fs_in, unsigned threads) {
+    std::vector<float> st;
+    const std::vector<float>* x = &in;
+    if (channels == 1) {
+        st.resize(in.size() * 2);
+        for (size_t i = 0; i < in.size(); ++i) st[2 * i] = st[2 * i + 1] = in[i];
+        x = &st;
+    }
+    if (fs_in == 48000) return *x;
+    const long nin = long(x->size() / 2);
+    lxsrc* s = lxsrc_create(fs_in, 48000, nullptr);
+    if (!s) throw std::runtime_error("LXSRC: unsupported sample rate");
+    std::vector<float> y(size_t(lxsrc_offline_frames(s, nin)) * 2 + 2);
+    const long nblk = lxsrc_offline_blocks(s, nin);
+    const long nt = std::max(1L, std::min<long>(long(threads), nblk));
+    std::vector<std::thread> pool;
+    for (long t = 0; t < nt; ++t) {
+        const long b0 = nblk * t / nt, b1 = nblk * (t + 1) / nt;
+        pool.emplace_back([=, &y] { lxsrc_offline_range(s, x->data(), nin, y.data(), b0, b1); });
+    }
+    for (auto& th : pool) th.join();
+    y.resize(size_t(lxsrc_offline_frames(s, nin)) * 2);
+    lxsrc_destroy(s);
+    return y;
+}
+
 AudioInput read_flac_windows(const std::filesystem::path& path) {
     MediaFoundationLifetime lifetime;
     ComPtr<IMFAttributes> attributes;
@@ -101,15 +131,10 @@ AudioInput read_flac_windows(const std::filesystem::path& path) {
     check_hresult(MFCreateMediaType(requested.put()), "MFCreateMediaType");
     check_hresult(requested->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio), "set audio major type");
     check_hresult(requested->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float), "set float PCM subtype");
-    check_hresult(requested->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000), "set 48-kHz output");
-    check_hresult(requested->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2), "set stereo output");
-    check_hresult(requested->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32), "set float width");
-    check_hresult(requested->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 8), "set audio block alignment");
-    check_hresult(requested->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000U * 8U),
-        "set float PCM byte rate");
+    // rate and channel count stay as in the file; LXSRC converts to 48 kHz stereo afterwards
     check_hresult(reader->SetCurrentMediaType(
         MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, requested.get()),
-        "configure FLAC decoder/resampler");
+        "configure FLAC decoder");
 
     ComPtr<IMFMediaType> actual;
     check_hresult(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, actual.put()),
@@ -123,10 +148,16 @@ AudioInput read_flac_windows(const std::filesystem::path& path) {
         "read decoded channel count");
     check_hresult(actual->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits),
         "read decoded sample width");
-    if (subtype != MFAudioFormat_Float || sample_rate != 48000 || channels != 2 || bits != 32)
-        throw std::runtime_error("Media Foundation did not produce 48-kHz stereo float PCM");
+    if (subtype != MFAudioFormat_Float || bits != 32)
+        throw std::runtime_error("Media Foundation did not produce float PCM");
+    if (channels != 1 && channels != 2)
+        throw std::runtime_error("only mono and stereo FLAC is supported");
+    if (sample_rate < 8000 || sample_rate > 384000)
+        throw std::runtime_error("unsupported FLAC sample rate");
 
     AudioInput output;
+    output.source_rate = sample_rate;
+    output.source_channels = uint16_t(channels);
     for (;;) {
         DWORD stream_index = 0;
         DWORD flags = 0;
@@ -148,8 +179,8 @@ AudioInput read_flac_windows(const std::filesystem::path& path) {
             check_hresult(buffer->Lock(&bytes, &maximum_bytes, &current_bytes),
                 "lock decoded FLAC sample");
             try {
-                if ((current_bytes % (2U * sizeof(float))) != 0)
-                    throw std::runtime_error("decoded FLAC sample is not stereo-frame aligned");
+                if ((current_bytes % (channels * sizeof(float))) != 0)
+                    throw std::runtime_error("decoded FLAC sample is not frame aligned");
                 const size_t float_count = current_bytes / sizeof(float);
                 if (float_count > output.interleaved.max_size() - output.interleaved.size())
                     throw std::runtime_error("decoded FLAC is too large for memory");
@@ -165,6 +196,13 @@ AudioInput read_flac_windows(const std::filesystem::path& path) {
         if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) break;
     }
     if (output.interleaved.empty()) throw std::runtime_error("FLAC contains no decodable audio");
+    if (sample_rate != 48000 || channels != 2) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned threads = hw > 1 ? hw - 1 : 1;   // keep one core free
+        output.interleaved = to_48k_stereo(output.interleaved, channels, long(sample_rate), threads);
+        output.sample_rate = 48000;
+        output.channels = 2;
+    }
     return output;
 }
 #endif

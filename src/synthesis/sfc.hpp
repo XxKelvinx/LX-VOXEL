@@ -473,17 +473,59 @@ static inline float ac_irwin_hall4(uint32_t frame,uint32_t channel,uint32_t bin)
     const float u3=ac_hash01(frame,channel,bin,0x299F31D0u);
     return (u0+u1+u2+u3)-2.0f;
 }
+#if defined(__AVX2__) && defined(LXVOXEL_DECODER_ENTRY)
+// AVX2 decoder of LX-VOXEL v0.57: GCC vectorised the M/S and L/R loops below in blocks of 4 bins and computed the
+// last n%4 bins with the four hashes in one vector (lanes u3,u2,u0,u1; sum (u3+u0)+(u2+u1) of the raw 24-bit values,
+// scaled by fused multiply-add).  ac_tail_* write exactly that, so the result no longer depends on GCC's choices.
+static inline float ac_hsum4_avx2(uint32_t frame,uint32_t channel,uint32_t bin){
+    const uint32_t base=bin ^ (frame*0x9E3779B9u) ^ (channel*0x85EBCA6Bu);
+    __m128i x=_mm_xor_si128(_mm_set1_epi32(int(base)),_mm_set_epi32(0x13198A2E,0x243F6A88,int(0xA4093822u),0x299F31D0));
+    x=_mm_xor_si128(x,_mm_srli_epi32(x,16)); x=_mm_mullo_epi32(x,_mm_set1_epi32(0x7FEB352D));
+    x=_mm_xor_si128(x,_mm_srli_epi32(x,15)); x=_mm_mullo_epi32(x,_mm_set1_epi32(int(0x846CA68Bu)));
+    x=_mm_xor_si128(x,_mm_srli_epi32(x,16));
+    const __m128 h=_mm_cvtepi32_ps(_mm_srli_epi32(x,8));
+    const __m128 t=_mm_add_ps(h,_mm_movehl_ps(h,h));
+    return _mm_cvtss_f32(_mm_add_ss(_mm_shuffle_ps(t,t,0x55),t));
+}
+static inline double ac_tail_ms_avx2(float* L,float* R,int i,uint32_t frame,double e){
+    const __m128 sa=_mm_set_ss(ac_hsum4_avx2(frame,0,uint32_t(i))),sb=_mm_set_ss(ac_hsum4_avx2(frame,1,uint32_t(i)));
+    const __m128 l=_mm_mul_ss(_mm_fmadd_ss(_mm_add_ss(sb,sa),_mm_set_ss(0x1p-24f),_mm_set_ss(-4.0f)),_mm_set_ss(0.7071067811865475f));
+    const __m128 r=_mm_mul_ss(_mm_sub_ss(sa,sb),_mm_set_ss(0.7071067811865475f*0x1p-24f));
+    L[i]=_mm_cvtss_f32(l); R[i]=_mm_cvtss_f32(r);
+    const __m128d ld=_mm_cvtss_sd(_mm_setzero_pd(),l),rd=_mm_cvtss_sd(_mm_setzero_pd(),r);
+    return _mm_cvtsd_f64(_mm_fmadd_sd(ld,ld,_mm_fmadd_sd(rd,rd,_mm_set_sd(e))));
+}
+static inline double ac_tail_lr_avx2(float* L,float* R,int i,uint32_t frame,double e){
+    const __m128 l=_mm_fmadd_ss(_mm_set_ss(ac_hsum4_avx2(frame,0,uint32_t(i))),_mm_set_ss(0x1p-24f),_mm_set_ss(-2.0f));
+    const __m128 r=_mm_fmadd_ss(_mm_set_ss(ac_hsum4_avx2(frame,1,uint32_t(i))),_mm_set_ss(0x1p-24f),_mm_set_ss(-2.0f));
+    L[i]=_mm_cvtss_f32(l); R[i]=_mm_cvtss_f32(r);
+    const __m128d ld=_mm_cvtss_sd(_mm_setzero_pd(),l),rd=_mm_cvtss_sd(_mm_setzero_pd(),r);
+    return _mm_cvtsd_f64(_mm_add_sd(_mm_set_sd(e),_mm_fmadd_sd(ld,ld,_mm_mul_sd(rd,rd))));
+}
+#define LX_AC_TAIL_AVX2 1
+#endif
 static inline void anti_collapse_stereo_band(float* L,float* R,int lo,int hi,float target_l2,
                                               uint32_t frame,bool intensity,float ct,float st,bool ms){
     const int n=hi-lo;
     if(n<=0 || !(target_l2>0.0f)){for(int i=lo;i<hi;++i){L[i]=0.0f;R[i]=0.0f;}return;}
     double e=0.0;
+#if defined(LX_AC_TAIL_AVX2)
+    const int nv=n&~3;
+#else
+    const int nv=n;
+#endif
     if(intensity){
         for(int i=0;i<n;++i){const float a=ac_irwin_hall4(frame,0,uint32_t(lo+i));L[lo+i]=ct*a;R[lo+i]=st*a;e+=double(a)*a;}
     }else if(ms){
-        for(int i=0;i<n;++i){const float a=ac_irwin_hall4(frame,0,uint32_t(lo+i));const float b=ac_irwin_hall4(frame,1,uint32_t(lo+i));const float l=(a+b)*0.7071067811865475f,r=(a-b)*0.7071067811865475f;L[lo+i]=l;R[lo+i]=r;e+=double(l)*l+double(r)*r;}
+        for(int i=0;i<nv;++i){const float a=ac_irwin_hall4(frame,0,uint32_t(lo+i));const float b=ac_irwin_hall4(frame,1,uint32_t(lo+i));const float l=(a+b)*0.7071067811865475f,r=(a-b)*0.7071067811865475f;L[lo+i]=l;R[lo+i]=r;e+=double(l)*l+double(r)*r;}
+#if defined(LX_AC_TAIL_AVX2)
+        for(int i=nv;i<n;++i) e=ac_tail_ms_avx2(L,R,lo+i,frame,e);
+#endif
     }else{
-        for(int i=0;i<n;++i){const float l=ac_irwin_hall4(frame,0,uint32_t(lo+i));const float r=ac_irwin_hall4(frame,1,uint32_t(lo+i));L[lo+i]=l;R[lo+i]=r;e+=double(l)*l+double(r)*r;}
+        for(int i=0;i<nv;++i){const float l=ac_irwin_hall4(frame,0,uint32_t(lo+i));const float r=ac_irwin_hall4(frame,1,uint32_t(lo+i));L[lo+i]=l;R[lo+i]=r;e+=double(l)*l+double(r)*r;}
+#if defined(LX_AC_TAIL_AVX2)
+        for(int i=nv;i<n;++i) e=ac_tail_lr_avx2(L,R,lo+i,frame,e);
+#endif
     }
     const float sc=float(double(target_l2)/std::sqrt(std::max(e,std::numeric_limits<double>::min())));
     for(int i=lo;i<hi;++i){L[i]*=sc;R[i]*=sc;}

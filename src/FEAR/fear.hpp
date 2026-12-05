@@ -447,33 +447,17 @@ static inline void analyse_features(const Static& st,State& state,Scratch& s,int
     state.prev2=state.prev; state.prev=s.a; state.primed=true;
 }
 
-// Research fusion for the six independent sensor families.  Runtime controls are
-// read once per process, outside all signal-value hot loops.  This lets us fit
-// the analytic FEAR utility without recompiling hundreds of candidates; the
-// production constants are selected after validation.
+// Fusion of the six independent sensor families: the frozen production law (linear weights; the cross, cubic and
+// tonal-object terms of the research fusion were measured and left at zero). Only the overall scale comes from the
+// rate profile.
 struct Fusion {
     float wg=0.5f, wh=1.0f, wp=1.5f, wm=1.5f, wt=1.0f, ws=0.1f;
-    float wgh=0.0f, wgp=0.0f, whp=0.0f, whm=0.0f, wpm=0.0f, wht=0.0f, wpt=0.0f;
-    float wgmt=0.0f, wpmt=0.0f;
-    float wg3=0.0f, wh3=1.0f, wp3=0.0f;
-    float scale=0.08f; float tonal_gain=1.0f; float tonal_gamma=1.0f;
+    float scale=0.08f;
 };
-
-static inline float envf(const char* n,float d){
-    const char* p=std::getenv(n); return p?std::strtof(p,nullptr):d;
-}
 static inline const Fusion& fusion_params(){
     static const Fusion f=[](){
         Fusion x;
-        x.wg=envf("LX_FEAR_WG",x.wg); x.wh=envf("LX_FEAR_WH",x.wh);
-        x.wp=envf("LX_FEAR_WP",x.wp); x.wm=envf("LX_FEAR_WM",x.wm);
-        x.wt=envf("LX_FEAR_WT",x.wt); x.ws=envf("LX_FEAR_WS",x.ws);
-        x.wgh=envf("LX_FEAR_WGH",0); x.wgp=envf("LX_FEAR_WGP",0); x.whp=envf("LX_FEAR_WHP",0);
-        x.whm=envf("LX_FEAR_WHM",0); x.wpm=envf("LX_FEAR_WPM",0);
-        x.wht=envf("LX_FEAR_WHT",0); x.wpt=envf("LX_FEAR_WPT",0);
-        x.wgmt=envf("LX_FEAR_WGMT",0); x.wpmt=envf("LX_FEAR_WPMT",0);
-        x.wg3=envf("LX_FEAR_WG3",0); x.wh3=envf("LX_FEAR_WH3",0); x.wp3=envf("LX_FEAR_WP3",0);
-        { const char* q=::lxvoxel_release_env("LX_FEAR_FUSION_SCALE"); if(q) x.scale=std::strtof(q,nullptr); } x.tonal_gain=envf("LX_FEAR_TONAL_GAIN",0.0f); x.tonal_gamma=envf("LX_FEAR_TONAL_GAMMA",0.0f);
+        if(const char* q=::lxvoxel_release_env("LX_FEAR_FUSION_SCALE")) x.scale=std::strtof(q,nullptr);
         return x;
     }();
     return f;
@@ -489,21 +473,16 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
     for(int g=0;g<n;++g){mean[0]+=s.geom[g];mean[1]+=s.harm[g];mean[2]+=s.periodic[g];mean[3]+=s.mask[g];mean[4]+=s.temp[g];mean[5]+=s.stereo[g];}
     const float invn=1.0f/float(std::max(n,1)); for(float& x:mean)x=x*invn+EPS;
     const Fusion& f=fusion_params();
-    // Production/experimental mode is frame-invariant.  Decide once, never once per
-    // lattice cell.  The production polynomial is also evaluated eight cells at
-    // a time on AVX2; the ERB scatter remains scalar and tiny.
-    const bool prod = f.wgh==0.0f && f.wgp==0.0f && f.whp==0.0f && f.whm==0.0f && f.wpm==0.0f
-                   && f.wht==0.0f && f.wpt==0.0f && f.wgmt==0.0f && f.wpmt==0.0f
-                   && f.wg3==0.0f && f.wp3==0.0f;
+    // The polynomial is evaluated eight cells at a time on AVX2; the ERB scatter remains scalar and tiny.
     out.fill(0.0f); if(tonal_out) tonal_out->fill(0.0f);
 #if defined(__AVX2__)
-    if(prod){
+    {
         alignas(64) std::array<float,GRID> fused{};
         const __m256 two=_mm256_set1_ps(2.0f), one=_mm256_set1_ps(1.0f), eps=_mm256_set1_ps(EPS);
         const __m256 mg=_mm256_set1_ps(mean[0]), mh=_mm256_set1_ps(mean[1]), mp=_mm256_set1_ps(mean[2]);
         const __m256 mm=_mm256_set1_ps(mean[3]), mt=_mm256_set1_ps(mean[4]), ms=_mm256_set1_ps(mean[5]);
         const __m256 wg=_mm256_set1_ps(f.wg), wh=_mm256_set1_ps(f.wh), wp=_mm256_set1_ps(f.wp);
-        const __m256 wm=_mm256_set1_ps(f.wm), wt=_mm256_set1_ps(f.wt), ws=_mm256_set1_ps(f.ws), wh3=_mm256_set1_ps(f.wh3);
+        const __m256 wm=_mm256_set1_ps(f.wm), wt=_mm256_set1_ps(f.wt), ws=_mm256_set1_ps(f.ws);
         int g=0;
         for(;g+8<=n;g+=8){
             const __m256 G=_mm256_loadu_ps(s.geom.data()+g), H=_mm256_loadu_ps(s.harm.data()+g);
@@ -518,7 +497,6 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
             __m256 e=_mm256_mul_ps(wg,zg);
             e=_mm256_fmadd_ps(wh,zh,e); e=_mm256_fmadd_ps(wp,zp,e); e=_mm256_fmadd_ps(wm,zm,e);
             e=_mm256_fmadd_ps(wt,zt,e); e=_mm256_fmadd_ps(ws,zs,e);
-            e=_mm256_fmadd_ps(wh3,_mm256_mul_ps(_mm256_mul_ps(zh,zh),zh),e);
             _mm256_store_ps(fused.data()+g,e);
         }
         for(;g<n;++g){
@@ -528,11 +506,11 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
             const float zm=2.0f*s.mask[g]/(s.mask[g]+mean[3]+EPS)-1.0f;
             const float zt=2.0f*s.temp[g]/(s.temp[g]+mean[4]+EPS)-1.0f;
             const float zs=2.0f*s.stereo[g]/(s.stereo[g]+mean[5]+EPS)-1.0f;
-            fused[g]=f.wg*zg + f.wh*zh + f.wp*zp + f.wm*zm + f.wt*zt + f.ws*zs + f.wh3*zh*zh*zh;
+            fused[g]=f.wg*zg + f.wh*zh + f.wp*zp + f.wm*zm + f.wt*zt + f.ws*zs;
         }
         for(int k=0;k<n;++k) out[st.erb[k]] += f.scale*fused[k];
-    } else
-#endif
+    }
+#else
     {
         for(int g=0;g<n;++g){
             const float zg=2.0f*s.geom[g]/(s.geom[g]+mean[0]+EPS)-1.0f;
@@ -541,21 +519,15 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
             const float zm=2.0f*s.mask[g]/(s.mask[g]+mean[3]+EPS)-1.0f;
             const float zt=2.0f*s.temp[g]/(s.temp[g]+mean[4]+EPS)-1.0f;
             const float zs=2.0f*s.stereo[g]/(s.stereo[g]+mean[5]+EPS)-1.0f;
-            float e = f.wg*zg + f.wh*zh + f.wp*zp + f.wm*zm + f.wt*zt + f.ws*zs + f.wh3*zh*zh*zh;
-            e += f.wgh*zg*zh + f.wgp*zg*zp + f.whp*zh*zp + f.whm*zh*zm + f.wpm*zp*zm
-               + f.wht*zh*zt + f.wpt*zp*zt + f.wgmt*zg*zm*zt + f.wpmt*zp*zm*zt
-               + f.wg3*zg*zg*zg + f.wp3*zp*zp*zp;
+            const float e = f.wg*zg + f.wh*zh + f.wp*zp + f.wm*zm + f.wt*zt + f.ws*zs;
             out[st.erb[g]] += f.scale*e;
         }
     }
+#endif
     for(int b=0;b<48;++b) out[b]*=st.inv_count[b];
-    // v6 aggressive tonal-object utility.  A coherent ridge is a sparse
-    // auditory object, so arithmetic ERB averaging is the wrong reduction:
-    // it attenuates one narrow line in proportion to ERB width.  Use the L4
-    // generalized mean of positive ridge utility instead.  L4 is continuous,
-    // branchless on signal values and approaches peak sensitivity while still
-    // pooling evidence from multiple coherent partials.
-    if(f.tonal_gain!=0.0f || tonal_out){
+    // Tonal-object strength per ERB (only reported to the caller): a coherent ridge is a sparse auditory object, so
+    // arithmetic ERB averaging is the wrong reduction; the L4 generalized mean of the ridge utility is used instead.
+    if(tonal_out){
         float q4sum[48]={0};
         for(int g=0;g<n;++g){
             const float support=std::sqrt((1.0f+s.harm[g])*(1.0f+s.periodic[g]));
@@ -563,25 +535,9 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
             const float q2=q*q;
             q4sum[st.erb[g]] += q2*q2;
         }
-        float p[48],psum=0.0f,pdim=0.0f;
         for(int b=0;b<48;++b){
-            const float invb=st.inv_count[b];
-            const float obj=std::sqrt(std::sqrt(q4sum[b]*invb + EPS));
-            // Squared object strength makes high-confidence tonal ridges win
-            // rate decisively; weak/noisy evidence falls quadratically.
-            // gamma=0 is the frozen production law: x^0 == 1 exactly.
-            // Avoid a libm pow() call per ERB while retaining configurable gamma.
-            const float fw = (f.tonal_gamma==0.0f) ? 1.0f
-                           : (f.tonal_gamma==1.0f) ? (st.norm_freq[b] + EPS)
-                           : std::pow(st.norm_freq[b] + EPS, f.tonal_gamma);
-            const float objw=obj*obj*fw;
-            if(tonal_out) (*tonal_out)[b]=objw;
-            p[b]=f.tonal_gain*objw;
-            const float d=invb>0.0f?1.0f/invb:0.0f;
-            psum+=d*p[b];pdim+=d;
-        }
-        if(f.tonal_gain!=0.0f){
-            const float pc=psum/(pdim+EPS); for(int b=0;b<48;++b) out[b]+=p[b]-pc;
+            const float obj=std::sqrt(std::sqrt(q4sum[b]*st.inv_count[b] + EPS));
+            (*tonal_out)[b]=obj*obj;
         }
     }
     // c.loga is a per-coordinate utility.  Preserve the frame budget in the

@@ -1,24 +1,21 @@
 #pragma once
-// LX-VOXEL Barnes-Wall coset-constrained coordinate coder (BWCC, bitstream 0.41).
+// LX-VOXEL coefficient coding: 4-state dependent scalar quantisation (TCQ) and the direct-coordinate tiling.
 //
-// Lattice family (Construction D over Reed-Muller codes, N = 2^m):
-//   L_m = RM(1,m) + 2 RM(3,m) + 4 RM(5,m) + ... + 2^J Z^N,   levels r_j = 2j+1 < m.
-//   m=6: BW64 = RM(1,6)+2RM(3,6)+4RM(5,6)+8Z^64   (4RM(5,6)+8Z = 4 D64)
-//   m=5: RM(1,5)+2RM(3,5)+4Z^32,  m=4: BW16,  m=3: E8,  m=2: D4,  m<=1: Z^N.
-// D family (header flag): D_N = RM(m-1,m) + 2Z^N, one level, determined only at i = N-1.
+// Tiling: the directly coded coordinates of a frame, which the decoder knows before the coefficient stream:
+//   band b, channel ch is direct  <=>
+//       !(b >= HF0 && SFC(b))                      (SFC bands are reconstructed, not coded)
+//    && !(ch == 1 && IS enabled && b >= istart)    (intensity bands: one channel)
+//    && !(ch == 1 && mono core)                     (v0.57, header flag 0x0800: S is never coded)
+//    && (edge[b] < cut(k) || escape(b))            (bands above 16.59 kHz: AC unless escaped)
+// Direct bins are gathered per channel in two segments, [0,HF0) and [HF0,48), so SFC decisions never re-tile the low
+// segment. Each segment of n coordinates is cut into tiles of 64 and the binary decomposition of n mod 64. Non-direct
+// bins carry q = 0.
 //
-// Coding in natural coordinate order.  With RM(r,m) evaluated through its
-// algebraic normal form, a word belongs to RM(r,m) iff every ANF coefficient
-// of degree > r vanishes.  The ANF coefficient at mask i is XOR_{j subset i}
-// c_j, and every proper submask j of i precedes i.  Hence, for |i| > r, bit i
-// is *determined* by the already decoded prefix:
-//        c_i = parity( c & SUB[i] ),   SUB[i] = proper submasks of i.
-// Bits with |i| <= r are free.  The decoder therefore knows v_i mod 2^l for
-// the first l levels that are determined at position i; the entropy coder
-// codes only the index of v_i inside that residue class.  Exactly
-// sum_j (N - dim RM(r_j,m)) bits per vector are saved: 80 for BW64 (det 2^80).
+// Coefficients (TCQ, VVC-style dependent quantisation): Q0 (states 0,1) v = 2k, Q1 (states 2,3) v = 2k - sgn(k),
+// next state = T[state][k & 1], restarting at every segment. Per tile one adaptive zero flag; per coordinate |k| unary
+// with NBIN contexted bins and an Exp-Golomb-0 tail in bypass bits, sign in bypass.
 //
-// Binary adaptive rANS, 12-bit probabilities, byte renormalisation.
+// Binary adaptive rANS, 12-bit probabilities, byte renormalisation, two interleaved states on one byte stream.
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -35,30 +32,8 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
-#include "quant/lattice_cfg.hpp"
 
-namespace lx_bwcc {
-
-// ---------------------------------------------------------------- tables
-struct Tables {
-    std::array<uint64_t,64> sub{};   // proper submasks of i (within 6 bits)
-    std::array<uint8_t,64> pop{};
-    Tables(){
-        for(int i=0;i<64;++i){
-            uint64_t m=0;
-            for(int j=0;j<64;++j) if(j!=i && (j&i)==j) m|=uint64_t(1)<<j;
-            sub[i]=m; pop[i]=uint8_t(__builtin_popcount(unsigned(i)));
-        }
-    }
-};
-inline const Tables& tables(){ static const Tables t; return t; }
-
-// number of RM-determined levels at position i for dimension 2^m:
-// level j (r_j = 2j+1, j < J(m)) is determined iff pop(i) > r_j.
-// J(m) = number of r_j < m  = floor(m/2) for m>=2 (m=6:3, m=5:2, m=4:2, m=3:1, m=2:1), 0 for m<=1.
-inline int levels_of(int m,int fam){ return (fam==lx_lattice::Z||fam==lx_lattice::PL) ? 0 : (fam==lx_lattice::D ? (m>=1?1:0) : (m<=1?0:(m/2))); }
-// level threshold r_j: bit j is determined at position i iff pop(i) > r_j
-inline int level_r(int j,int m,int fam){ return fam==lx_lattice::D ? m-1 : 2*j+1; }
+namespace lx_tcq {
 
 // ---------------------------------------------------------------- rANS
 namespace detail {
@@ -97,7 +72,6 @@ public:
     // put/bypass are plain stores.  Capacity grows geometrically and persists.
     void reserve(size_t k){ if(buf.size()<n+k) buf.resize(std::max(2*buf.size(),n+k)); }
     void put(uint16_t p0,unsigned bit){ buf[n++]={uint16_t(bit*p0),uint16_t(bit?detail::TOT-p0:p0)}; }
-    void put_sym(uint16_t start,uint16_t freq){ buf[n++]={start,freq}; }
     void bypass(unsigned bit){ buf[n++]={uint16_t(bit*(detail::TOT/2)),uint16_t(detail::TOT/2)}; }
     void bypass_bits(uint32_t v,unsigned k){ for(unsigned i=k;i>0;--i) bypass((v>>(i-1))&1u); }
     // Renormalisation emits at most two bytes per event (x < 2^31, xmax = 2^19 f >= 2^19).
@@ -122,13 +96,13 @@ public:
 
 class Decoder {
     const uint8_t* p=nullptr; size_t n=0, pos=0; uint32_t x[2]={0,0}; unsigned lane=0;
-    void renorm(uint32_t& s){ while(s<detail::RL){ if(pos>=n) throw std::runtime_error("BWCC underflow"); s=(s<<8)|p[pos++]; } }
+    void renorm(uint32_t& s){ while(s<detail::RL){ if(pos>=n) throw std::runtime_error("TCQ coder underflow"); s=(s<<8)|p[pos++]; } }
 public:
     Decoder()=default;
     Decoder(const uint8_t* d,size_t sz){ init(d,sz); }
     void init(const uint8_t* d,size_t sz){
         p=d;n=sz;pos=0;lane=0;
-        if(n<8) throw std::runtime_error("short BWCC stream");
+        if(n<8) throw std::runtime_error("short TCQ coder stream");
         for(int l=0;l<2;++l){ uint32_t s=0; for(int j=0;j<4;++j) s=(s<<8)|p[pos++]; x[l]=s; }
     }
     unsigned get(uint16_t p0){
@@ -139,15 +113,6 @@ public:
         const uint32_t f=bit?(TOT-p0):p0, c=bit?p0:0u;
         s=f*(s>>PREC)+r-c; renorm(s);
         return bit;
-    }
-    // Multi-symbol decode against cum[0]=0 < ... < cum[NS]=TOT (NS = 16).
-    unsigned get_sym16(const uint16_t* cum){
-        using namespace detail;
-        uint32_t& s=x[lane]; lane^=1u;
-        const uint32_t r=s&(TOT-1);
-        unsigned sym=0; for(int k=1;k<16;++k) sym+=unsigned(cum[k]<=r);
-        s=uint32_t(cum[sym+1]-cum[sym])*(s>>PREC)+r-cum[sym]; renorm(s);
-        return sym;
     }
     unsigned bypass(){ return get(uint16_t(detail::TOT/2)); }
     uint32_t bypass_bits(unsigned k){ uint32_t v=0; for(unsigned i=0;i<k;++i) v=(v<<1)|bypass(); return v; }
@@ -170,13 +135,9 @@ struct Bit {
 };
 
 // ---------------------------------------------------------------- context model
-// Coordinate classes by (M, centred residue): M = 2^(#determined levels at i)
-//   M=1: class 0 (free coordinate)
-//   residue 0 (v in M Z):              type T0 : zero flag, sign, |v|/M-1
-//   residue M/2 (v in M/2 + M Z):      type T1 : sign, (|v|-M/2)/M
-//   0<|residue|<M/2:                   type T2 : rank by |v| (sign implied)
+// Coefficient classes: 0 = quantiser Q0 (states 0,1), 1 = quantiser Q1 (states 2,3).
 struct Model {
-    static constexpr int NCLS=15;   // 1 + 2 + 4 + 8
+    static constexpr int NCLS=2;
     static constexpr int NNB=6;     // neighbourhood magnitude bucket
     static constexpr int NT=4;      // temporal state: n/a, 0, small, large
     static constexpr int NG=6;      // band group
@@ -184,10 +145,8 @@ struct Model {
     std::array<Bit,NCLS*NNB*NT*NG*NBIN> bins{};
     std::array<Bit,7*NT*NG*2> zero_block{};   // per (m, temporal, band group, ch)
     std::array<Bit,64> esc{};                  // escape flags (cut-band direct escapes)
-    std::array<Bit,7*NG> tfam{};               // per-tile codebook flag (BW stream): L_m or 2 D_N
 };
 
-static inline int cls_index(int M,int r){ return M==1?0:(M==2?1+r:(M==4?3+r:7+r)); }
 static inline int nb_bucket(int s){ if(s<=0) return 0; const int b=1+(31-__builtin_clz(unsigned(s))); return b<Model::NNB-1?b:Model::NNB-1; }
 
 // Exp-Golomb order 0 in bypass bits for unary overflow.
@@ -197,7 +156,7 @@ static inline void put_eg0(Encoder& e,uint32_t u){
     e.bypass_bits(v&((1u<<k)-1u),k);
 }
 static inline uint32_t get_eg0(Decoder& d){
-    unsigned k=0; while(!d.bypass()){ if(++k>30) throw std::runtime_error("BWCC EG overflow"); }
+    unsigned k=0; while(!d.bypass()){ if(++k>30) throw std::runtime_error("TCQ coder EG overflow"); }
     const uint32_t low=d.bypass_bits(k); return ((1u<<k)|low)-1u;
 }
 
@@ -218,52 +177,11 @@ static inline uint32_t get_unary(Decoder& d,Bit* ctx){
     return uint32_t(Model::NBIN)+get_eg0(d);
 }
 
-// Band group and temporal state per coordinate are supplied by the caller
-// (decoder-known), so the coder stays independent of the codec layout.
-
-// Determined residue of coordinate i given level bits of the prefix.
-// Returns M (=2^#determined levels) and r in [0,M).
-static inline void residue_at(int i,int m,int fam,int J,const uint64_t* lv,int& M,int& r){
-    const auto& T=tables(); M=1; r=0;
-    for(int j=0;j<J;++j){
-        if(T.pop[i]<=level_r(j,m,fam)) break;          // levels r_j increase: first free level ends the chain
-        r|=int(__builtin_popcountll(lv[j]&T.sub[i])&1)<<j; M<<=1;
-    }
-}
-static inline Bit* coord_ctx(Model& md,int M,int r,int s,int t,int g){
-    return &md.bins[size_t((((cls_index(M,r)*Model::NNB+nb_bucket(s))*Model::NT+t)*Model::NG+g)*Model::NBIN)];
+static inline Bit* coord_ctx(Model& md,int cls,int s,int t,int g){
+    return &md.bins[size_t((((cls*Model::NNB+nb_bucket(s))*Model::NT+t)*Model::NG+g)*Model::NBIN)];
 }
 static inline Bit& zero_ctx(Model& md,int m,int t,int g,int ch){
     return md.zero_block[size_t(((m*Model::NT+t)*Model::NG+g)*2+ch)];
-}
-
-// Encode one lattice vector of dimension N=2^m (m<=6).  q must be a lattice
-// point of L_m; returns false otherwise (caller bug).
-inline bool encode_vector(Encoder& e,Model& md,int m,int fam,const int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch){
-    const int N=1<<m, J=levels_of(m,fam);
-    int any=0; for(int i=0;i<N;++i) any|=q[i];
-    if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=any!=0; e.put(zb.p0(),nz); zb.update(nz); if(!nz) return true; }
-    uint64_t lv[3]={0,0,0};
-    for(int i=0;i<N;++i){
-        const int32_t v=q[i];
-        int M,r; residue_at(i,m,fam,J,lv,M,r);
-        if(int(uint32_t(v)&uint32_t(M-1))!=r) return false;
-        for(int j=0;j<J;++j) lv[j]|=uint64_t((uint32_t(v)>>j)&1u)<<i;
-        const int rc=(2*r>M)?r-M:r;                       // centred residue in (-M/2, M/2]
-        const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        Bit* ctx=coord_ctx(md,M,r,s,tmp[i],grp[i]);
-        const uint32_t av=uint32_t(v<0?-v:v);
-        if(rc==0){                                        // T0: v in M Z
-            const uint32_t a=av/uint32_t(M);
-            put_unary(e,ctx,a); if(a) e.bypass(v<0);
-        }else if(2*rc==M){                                // T1: v in M/2 + M Z
-            e.bypass(v<0); put_unary(e,ctx,(av-uint32_t(M/2))/uint32_t(M));
-        }else{                                            // T2: sign implied by rank
-            const int sg=rc>0?1:-1; const int kap=((v-rc)/M)*sg;   // v = rc + M k
-            put_unary(e,ctx,kap>0?uint32_t(2*kap):(kap<0?uint32_t(-2*kap-1):0u));
-        }
-    }
-    return true;
 }
 
 // ---------------------------------------------------------------- dependent quantisation tables
@@ -313,19 +231,16 @@ constexpr int TCQ_ROWS=2*Model::NNB*Model::NT*Model::NG, TCQ_W=Model::NBIN+1, TC
 inline void tcq_rate_table(const Model& md,float* tab){
     constexpr int NB=Model::NBIN;
     for(int q=0;q<2;++q) for(int nb=0;nb<Model::NNB;++nb) for(int t=0;t<Model::NT;++t) for(int g=0;g<Model::NG;++g){
-        const Bit* ctx=&md.bins[size_t((((cls_index(q+1,0)*Model::NNB+nb)*Model::NT+t)*Model::NG+g)*NB)];
+        const Bit* ctx=&md.bins[size_t((((q*Model::NNB+nb)*Model::NT+t)*Model::NG+g)*NB)];
         float* r=tab+(((q*Model::NNB+nb)*Model::NT+t)*Model::NG+g)*TCQ_W; float cum=0.f;
         for(int j=0;j<NB;++j){ r[j]=cum+bitcost(ctx[j],0)+float(j!=0); cum+=bitcost(ctx[j],1); }
         r[NB]=cum+1.f;
     }
 }
 
-// research (energy-aware TCQ): optional per-coefficient energy reward eta_i.
-// J = (u-v)^2 + lambda*price*R - eta_i*v^2 ; eta>0 biases decisions towards larger |v|
-// and counters the deadzone energy loss (spectral holes). nullptr = release behaviour.
+// Optional per-coefficient term eta_i: J = (u-v)^2 + lambda*price*R - eta_i*v^2 (nullptr = none). The encoder sets
+// it only for bands that must decode to zero (v0.48 fix, eta = -1e9: every non-zero candidate is prohibitive).
 inline thread_local const float* g_tcq_eta=nullptr;
-// research: zero-penalty zeta_i: J(0) += zeta_i*u^2 (cost of a spectral hole; only the zero candidate).
-inline thread_local const float* g_tcq_zpen=nullptr;
 
 // Forward-pass trace of one Viterbi run: survivor values/back-pointers and the
 // trellis state *before* each coefficient.  A later run whose inputs agree on the
@@ -478,7 +393,7 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
 //   ns0 <- (0,even)|(1,odd)  ns1 <- (2,even)|(3,odd)  ns2 <- (0,odd)|(1,even)  ns3 <- (2,odd)|(3,even)
 // realised as two shuffles + one compare/blend.
 inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start,const float* price){
-    const float* const g_tcq_eta=lx_bwcc::g_tcq_eta; const float* const g_tcq_zpen=lx_bwcc::g_tcq_zpen;   // v0.55: read the thread_locals once (emutls call per access)
+    const float* const g_tcq_eta=lx_tcq::g_tcq_eta;   // v0.55: read the thread_local once (emutls call per access)
     constexpr int NB=Model::NBIN, NTG=Model::NT*Model::NG;
     auto& val=tr.val; auto& from=tr.from;
     const __m128 INF=_mm_set1_ps(std::numeric_limits<float>::infinity());
@@ -538,8 +453,6 @@ inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* ta
 #endif
         if(g_tcq_eta){ const __m128 et=_mm_set1_ps(g_tcq_eta[i]); const __m128 fe=_mm_cvtepi32_ps(ve), fo=_mm_cvtepi32_ps(vo);
             je=_mm_sub_ps(je,_mm_mul_ps(et,_mm_mul_ps(fe,fe))); jo=_mm_sub_ps(jo,_mm_mul_ps(et,_mm_mul_ps(fo,fo))); }
-        if(g_tcq_zpen){ const __m128 zp=_mm_set1_ps(g_tcq_zpen[i]*u*u);
-            je=_mm_add_ps(je,_mm_and_ps(zp,_mm_castsi128_ps(_mm_cmpeq_epi32(ve,_mm_setzero_si128())))); jz=_mm_add_ps(jz,zp); }
         const __m128 z=_mm_cmplt_ps(jz,je);
         const __m128 JE=_mm_add_ps(cost,_mm_blendv_ps(je,jz,z));
         const __m128i VE=_mm_andnot_si128(_mm_castps_si128(z),ve);
@@ -562,7 +475,7 @@ inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* ta
 }
 #else
 inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start,const float* price){
-    const float* const g_tcq_eta=lx_bwcc::g_tcq_eta; const float* const g_tcq_zpen=lx_bwcc::g_tcq_zpen;   // v0.55: read the thread_locals once (emutls call per access)
+    const float* const g_tcq_eta=lx_tcq::g_tcq_eta;   // v0.55: read the thread_local once (emutls call per access)
     constexpr float INF=std::numeric_limits<float>::infinity();
     constexpr int NB=Model::NBIN;
     const auto rate=[&](const float* r,uint32_t a)->float{
@@ -592,7 +505,6 @@ inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* ta
             const float lp=lam*price[i];
             float je=ce[q][0]+lp*rate(r,ca[q][0]), jz=ce[q][1]+lp*r[0], jo=ce[q][2]+lp*rate(r,ca[q][2]);
             if(g_tcq_eta){ const float et=g_tcq_eta[i]; je-=et*float(cv[q][0])*float(cv[q][0]); jo-=et*float(cv[q][2])*float(cv[q][2]); }
-            if(g_tcq_zpen){ const float zp=g_tcq_zpen[i]*u*u; if(cv[q][0]==0) je+=zp; jz+=zp; }
             const bool z=jz<je;
             bj[st][0]=cost[st]+(z?jz:je); bv[st][0]=z?0:cv[q][0];
             bj[st][1]=cost[st]+jo;        bv[st][1]=cv[q][2];
@@ -752,32 +664,10 @@ inline void tcq_quantize_fear(const float* y,int n,int32_t* out,const float* tab
 }
 #endif
 
-inline float cost_vector(const Model& md,int m,int fam,const int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch){
-    const int N=1<<m, J=levels_of(m,fam);
-    int any=0; for(int i=0;i<N;++i) any|=q[i];
-    float c=0.f;
-    if(m>0){ const Bit& zb=const_cast<Model&>(md).zero_block[size_t(((m*Model::NT+tmp[0])*Model::NG+grp[0])*2+ch)]; c+=bitcost(zb,any!=0); if(!any) return c; }
-    uint64_t lv[3]={0,0,0};
-    for(int i=0;i<N;++i){
-        const int32_t v=q[i];
-        int M,r; residue_at(i,m,fam,J,lv,M,r);
-        for(int j=0;j<J;++j) lv[j]|=uint64_t((uint32_t(v)>>j)&1u)<<i;
-        const int rc=(2*r>M)?r-M:r;
-        const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        const Bit* ctx=coord_ctx(const_cast<Model&>(md),M,r,s,tmp[i],grp[i]);
-        const uint32_t av=uint32_t(v<0?-v:v);
-        if(rc==0){ const uint32_t a=av/uint32_t(M); c+=unary_cost(ctx,a)+(a?1.f:0.f); }
-        else if(2*rc==M){ c+=1.f+unary_cost(ctx,(av-uint32_t(M/2))/uint32_t(M)); }
-        else{ const int sg=rc>0?1:-1; const int kap=((v-rc)/M)*sg; c+=unary_cost(ctx,kap>0?uint32_t(2*kap):(kap<0?uint32_t(-2*kap-1):0u)); }
-    }
-    return c;
-}
-
 // ---------------------------------------------------------------- dependent quantisation (4-state TCQ)
 // Q0 (states 0,1): v = 2k;  Q1 (states 2,3): v = 2k - sgn(k);  next = T[state][k & 1].
-// The tile's zero flag is shared with the lattice coder; inside a non-zero tile each
-// coordinate codes |k| (unary, contexted by quantiser, neighbourhood, temporal, group) + sign.
-// |k| unary with contexted bins (quantiser Q0|Q1, neighbourhood, temporal, group), sign in bypass.
+// Per tile one zero flag; inside a non-zero tile each coordinate codes |k| unary with contexted bins (quantiser
+// Q0|Q1, neighbourhood, temporal, group), sign in bypass.
 inline bool encode_tcq(Encoder& e,Model& md,int m,const int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch,int& st){
     const int N=1<<m; int any=0; for(int i=0;i<N;++i) any|=q[i];
     if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=any!=0; e.put(zb.p0(),nz); zb.update(nz);
@@ -786,7 +676,7 @@ inline bool encode_tcq(Encoder& e,Model& md,int m,const int32_t* q,const uint8_t
         const int32_t k=tcq_index(q[i],st); if(tcq_value(k,st)!=q[i]) return false;
         const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
         const uint32_t a=uint32_t(k<0?-k:k);
-        put_unary(e,coord_ctx(md,st<2?1:2,0,s,tmp[i],grp[i]),a); if(a) e.bypass(k<0);
+        put_unary(e,coord_ctx(md,st<2?0:1,s,tmp[i],grp[i]),a); if(a) e.bypass(k<0);
         st=TCQ_NEXT[st][a&1u];
     }
     return true;
@@ -797,36 +687,144 @@ inline void decode_tcq(Decoder& d,Model& md,int m,int32_t* q,const uint8_t* grp,
         if(!nz){ std::memset(q,0,sizeof(int32_t)*size_t(N)); for(int i=0;i<N;++i) st=TCQ_NEXT[st][0]; return; } }
     for(int i=0;i<N;++i){
         const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        const uint32_t a=get_unary(d,coord_ctx(md,st<2?1:2,0,s,tmp[i],grp[i]));
+        const uint32_t a=get_unary(d,coord_ctx(md,st<2?0:1,s,tmp[i],grp[i]));
         int32_t k=int32_t(a); if(a && d.bypass()) k=-k;
         q[i]=tcq_value(k,st); st=TCQ_NEXT[st][a&1u];
     }
 }
 
-inline void decode_vector(Decoder& d,Model& md,int m,int fam,int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch){
-    const int N=1<<m, J=levels_of(m,fam);
-    if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=d.get(zb.p0()); zb.update(nz); if(!nz){ std::memset(q,0,sizeof(int32_t)*size_t(N)); return; } }
-    uint64_t lv[3]={0,0,0};
-    for(int i=0;i<N;++i){
-        int M,r; residue_at(i,m,fam,J,lv,M,r);
-        const int rc=(2*r>M)?r-M:r;
-        const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        Bit* ctx=coord_ctx(md,M,r,s,tmp[i],grp[i]);
-        int32_t v;
-        if(rc==0){
-            const uint32_t a=get_unary(d,ctx);
-            v=int32_t(a*uint32_t(M)); if(a && d.bypass()) v=-v;
-        }else if(2*rc==M){
-            const unsigned neg=d.bypass(); const uint32_t a=get_unary(d,ctx);
-            v=int32_t(uint32_t(M/2)+a*uint32_t(M)); if(neg) v=-v;
-        }else{
-            const uint32_t t=get_unary(d,ctx); const int sg=rc>0?1:-1;
-            const int kap=(t&1u)?-int((t+1u)>>1):int(t>>1);
-            v=rc+M*kap*sg;
-        }
-        q[i]=v;
-        for(int j=0;j<J;++j) lv[j]|=uint64_t((uint32_t(v)>>j)&1u)<<i;
+} // namespace lx_tcq
+
+namespace lx_tile {
+
+constexpr int BANDS=48, HF0=40, KMAX=1024;
+constexpr double CUT_HZ=16590.0;
+
+inline int cut_bins(int k){ return std::clamp(int(std::llround(CUT_HZ*(2.0*double(k))/48000.0)),0,k); }
+
+struct Geom {
+    const int* edge;      // ERB edges, BANDS+1 entries
+    int k;                // transform size
+    int istart;           // first intensity band (BANDS if IS off)
+    uint8_t sfc_mask;     // bit j: band HF0+j is SFC
+    uint8_t esc_mask;     // bit j: band HF0+j above cut is directly coded
+    int cut;              // cut_bins(k)
+    bool mono=false;      // v0.57, header flag 0x0800: mono core, channel 1 (S) carries no coordinates at all
+};
+
+// Segments: [0,HF0) and [HF0,48). [0,HF0) does not depend on SFC decisions.
+inline int segments(int (*seg)[2]){ seg[0][0]=0; seg[0][1]=HF0; seg[1][0]=HF0; seg[1][1]=BANDS; return 2; }
+
+inline bool is_cut(const Geom& g,int b){ return b>=HF0 && g.edge[b]>=g.cut; }
+inline bool is_direct(const Geom& g,int b,int ch){
+    if(b>=HF0 && ((g.sfc_mask>>(b-HF0))&1u)) return false;
+    if(ch==1 && (g.mono || b>=g.istart)) return false;
+    if(is_cut(g,b) && !((g.esc_mask>>(b-HF0))&1u)) return false;
+    return true;
+}
+// Gather direct bins of bands [b0,b1) for channel ch.  Returns count.
+inline int gather(const Geom& g,int ch,int b0,int b1,int16_t* bins,uint8_t* band){
+    int n=0;
+    for(int b=b0;b<b1;++b){
+        if(!is_direct(g,b,ch)) continue;
+        for(int i=g.edge[b];i<g.edge[b+1];++i){ bins[n]=int16_t(i); band[n]=uint8_t(b); ++n; }
+    }
+    return n;
+}
+// Tile order of the next tile for `rem` remaining coordinates.
+inline int next_m(int rem){ return rem>=64?6:(31-__builtin_clz(unsigned(rem))); }
+
+// Decoder-synchronous temporal history (previous frame's q per channel).
+struct History {
+    std::array<std::array<int32_t,KMAX>,2> q{};
+    std::array<int,2> k{{0,0}};
+};
+
+// Per-coordinate temporal state from the previous frame of the same channel and
+// transform size: 0 = unavailable, 1 = zero, 2 = |q| sum <= 2, 3 = larger.
+inline void tile_ctx(const History& h,int ch,int k,const int16_t* bins,const uint8_t* band,int n,uint8_t* grp,uint8_t* tmp){
+    const bool same=(h.k[size_t(ch)]==k);
+    const auto& pq=h.q[size_t(ch)];
+    for(int t=0;t<n;++t){
+        const int i=bins[t];
+        grp[t]=uint8_t(std::min<int>(lx_tcq::Model::NG-1,band[t]>>3));
+        if(!same){ tmp[t]=0; continue; }
+        const int j=std::min(i^1,k-1);
+        const int a=std::abs(pq[size_t(i)])+std::abs(pq[size_t(j)]);
+        tmp[t]=uint8_t(a==0?1:(a<=2?2:3));
     }
 }
 
-} // namespace lx_bwcc
+// ------------------------------------------------------------------ encoder
+// qa/qb: final integer coordinates of the frame (non-direct bins are 0). Returns false if a coordinate is not on
+// the grid of its trellis state.
+template<class QArr>
+inline bool encode_frame(lx_tcq::Encoder& e,lx_tcq::Model& md,History& h,const Geom& g,const QArr& qa,const QArr& qb){
+    e.reserve(size_t(BANDS)+size_t(2*5)*lx_tcq::Encoder::EVENTS_PER_COEF);   // escape flags
+    for(int b=HF0;b<BANDS;++b){
+        if(!is_cut(g,b) || ((g.sfc_mask>>(b-HF0))&1u)) continue;
+        lx_tcq::Bit& f=md.esc[size_t(b-HF0)]; const unsigned bit=(g.esc_mask>>(b-HF0))&1u;
+        e.put(f.p0(),bit); f.update(bit);
+    }
+    alignas(64) int16_t bins[KMAX]; alignas(64) uint8_t band[KMAX],grp[KMAX],tmp[KMAX];
+    alignas(64) int32_t v[64];
+    for(int ch=0;ch<2;++ch){
+        const auto& q=ch?qb:qa;
+        int sg[BANDS][2]; const int ns=segments(sg);
+        for(int si=0;si<ns;++si){
+            const int n=gather(g,ch,sg[si][0],sg[si][1],bins,band);
+            tile_ctx(h,ch,g.k,bins,band,n,grp,tmp);
+            int tst=0;   // TCQ state restarts at every segment
+            for(int p=0;p<n;){
+                const int m=next_m(n-p), N=1<<m;
+                e.reserve(size_t(N)*lx_tcq::Encoder::EVENTS_PER_COEF+2);
+                for(int t=0;t<N;++t) v[t]=q[size_t(bins[p+t])];
+                if(!lx_tcq::encode_tcq(e,md,m,v,grp+p,tmp+p,ch,tst)) return false;
+                p+=N;
+            }
+        }
+    }
+    for(int ch=0;ch<2;++ch){
+        const auto& q=ch?qb:qa;
+        for(int i=0;i<g.k;++i) h.q[size_t(ch)][size_t(i)]=q[size_t(i)];
+        h.k[size_t(ch)]=g.k;
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ decoder
+// Reads the escape flags first (they complete Geom), then all tiles.
+template<class QArr>
+[[gnu::noinline]] inline void decode_frame(lx_tcq::Decoder& d,lx_tcq::Model& md,History& h,Geom& g,QArr& qa,QArr& qb){
+    g.esc_mask=0;
+    for(int b=HF0;b<BANDS;++b){
+        if(!is_cut(g,b) || ((g.sfc_mask>>(b-HF0))&1u)) continue;
+        lx_tcq::Bit& f=md.esc[size_t(b-HF0)]; const unsigned bit=d.get(f.p0()); f.update(bit);
+        g.esc_mask|=uint8_t(bit<<(b-HF0));
+    }
+    std::fill(qa.begin(),qa.begin()+g.k,0); std::fill(qb.begin(),qb.begin()+g.k,0);
+    alignas(64) int16_t bins[KMAX]; alignas(64) uint8_t band[KMAX],grp[KMAX],tmp[KMAX];
+    alignas(64) int32_t v[64];
+    for(int ch=0;ch<2;++ch){
+        auto& q=ch?qb:qa;
+        int sg[BANDS][2]; const int ns=segments(sg);
+        for(int si=0;si<ns;++si){
+            const int n=gather(g,ch,sg[si][0],sg[si][1],bins,band);
+            tile_ctx(h,ch,g.k,bins,band,n,grp,tmp);
+            int tst=0;
+            for(int p=0;p<n;){
+                const int m=next_m(n-p), N=1<<m;
+                lx_tcq::decode_tcq(d,md,m,v,grp+p,tmp+p,ch,tst);
+                for(int t=0;t<N;++t) q[size_t(bins[p+t])]=v[t];
+                p+=N;
+            }
+        }
+    }
+    for(int ch=0;ch<2;++ch){
+        const auto& q=ch?qb:qa;
+        for(int i=0;i<g.k;++i) h.q[size_t(ch)][size_t(i)]=q[size_t(i)];
+        h.k[size_t(ch)]=g.k;
+    }
+}
+
+} // namespace lx_tile

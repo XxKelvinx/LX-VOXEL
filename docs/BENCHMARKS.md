@@ -219,6 +219,23 @@ Stress cases at 24 kbit/s (LXP / MOS, mono + PS against the stereo core): two un
 38.7 / 2.05, panned sources 51.5 / 3.10 against 49.8 / 2.63, very wide stereo (S +9 dB) 42.5 / 2.81 against
 59.7 / 3.39. Very wide material is the weak case of parametric stereo, as expected.
 
+### v0.58: parametric stereo up to 31 kbit/s
+
+v0.58 moves the switch point to 32 kbit/s (a listening decision, not a metric one). No hold run yet; six whole-song
+excerpts (30 s) from the listening samples, averages:
+
+| kbit/s | Mode | LXP | Raum | Sauberheit | Zimtohrli MOS |
+|---:|---|---:|---:|---:|---:|
+| 25 | stereo core | 61.96 | | | 3.588 |
+| 25 | mono + PS | 57.95 | | | 3.603 |
+| 25 | Opus | 62.82 | | | 4.009 |
+| 28 | stereo core | 64.56 | 87.69 | 85.24 | 3.822 |
+| 28 | mono + PS | 58.46 | 76.76 | 89.93 | 3.674 |
+| 28 | Opus | 64.95 | | | 4.143 |
+
+More PS bits at 28 kbit/s (same six songs): time grid 21 ms 3.4 kbit/s Raum 77.9; 11 ms 4.8 kbit/s 78.6; 32 bands
+3.2 kbit/s 77.4; everything finer 7.2 kbit/s 79.8 (MOS 3.587). Without decorrelator 0.7 kbit/s: Raum 74.9, MOS 3.762.
+
 ## Known weak spots
 
 - **Dense low pulse trains at 48–64 kbit/s.** A low, harmonic-rich solo tone (sawtooth bass, cello-like tone) is a

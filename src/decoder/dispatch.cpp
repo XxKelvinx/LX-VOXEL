@@ -55,12 +55,6 @@ int decode_file(const std::filesystem::path& input_path, DecodedAudio& decoded){
 // v0.57: parametric stereo of a mono-core file (trailer entry 0x201), applied to the decoded core.
 void apply_ps(DecodedAudio& decoded){
     if(decoded.metadata.ext_ps.empty() || decoded.channels!=2 || decoded.pcm.size()!=size_t(decoded.samples_per_channel)*2u) return;
-#if defined(LXVOXEL_RESEARCH_ENV)
-    if(const char* q=std::getenv("LX_PS_APPLY")) if(std::atoi(q)==0) return;   // research: mono core only
-    if(const char* q=std::getenv("LX_PS_INPUT")){   // research: upmix this stereo f32 file instead of the decoded core
-        std::ifstream f(q,std::ios::binary); if(!f) throw std::runtime_error("LX_PS_INPUT: cannot open");
-        f.read(reinterpret_cast<char*>(decoded.pcm.data()),std::streamsize(decoded.pcm.size()*sizeof(float))); }
-#endif
     lx_ps::apply(decoded.metadata.ext_ps,decoded.pcm.data(),size_t(decoded.samples_per_channel));
 }
 

@@ -4,48 +4,47 @@
 // Rate profile (v0.41, encoder decisions only; decoder and syntax are rate independent).
 // Ported from the unified-v2 research line:
 //   all rates : FEAR KKT without the r>=0 clamp, per-band utility normalisation
-//               (EQ 19, alpha -0.35), no 256 blocks, transient scale 1.0, pitch off,
+//               (EQ 19, alpha -0.35), no 256 blocks, transient scale 1.0,
 //               no direct-coding escape above 16.59 kHz
-//   <=112     : KKT floor -2 oct, IS ratio 4, SFC off, tile codebook L_m u 2D_N
+//   <=112     : KKT floor -2 oct, IS ratio 4, SFC off
 //   <=144     : KKT floor 0,      IS ratio 1
 //   >144      : KKT floor 0,      IS ratio 0
 // The 112/144 switch points are the geometric midpoints of the measured rates
 // 96/128/160; they were not measured themselves.
 namespace lxvoxel_profile {
 inline float& kbps() noexcept { static float k=0.f; return k; }
-// v0.57 low-rate mode below 48 kbit/s: mono core (header flag 0x0800, M = (L+R)/2, no S channel) from 16 kbit/s, plus
+// Low-rate mode (v0.57, switch point 32 kbit/s since v0.58): mono core (header flag 0x0800, M = (L+R)/2, no S channel) from 16 kbit/s, plus
 // parametric stereo (trailer entry 0x201, src/ext/ps.hpp) from ps_min_kbps(). The encoder refuses rates below min_kbps().
-// At and above mono_max_kbps() nothing changes (bit-exact with v0.56). The task asked for mono up to 40..48; the
-// measurement put the switch at 26 (see README, v0.57).
+// At and above mono_max_kbps() the stereo core is used, unless --mono / --ps is given or the input is mono.
 inline float min_kbps() noexcept { return 16.f; }
 inline float mono_max_kbps() noexcept {
-#if defined(LXVOXEL_RESEARCH_ENV)
-    if(const char* e=std::getenv("LX_MONO_MAX")) return float(std::atof(e));
-#endif
-    return 26.f; }   // measured (dev, 24 songs): mono + PS ahead of the stereo core at 24 in Zimtohrli (+0.11 MOS, LXP -4.2),
-                     // behind at 28 in both (-0.15 / -6.9) and at 32 / 40 clearly; the Zimtohrli difference crosses zero at 25.7
+    return 32.f; }   // user decision 2026-12-05: below 32 the stage matters less than artefacts, PS has more reserve.
+                     // Earlier measurement put the switch at 26 (dev, 24 songs): mono + PS ahead of the stereo core at 24 in
+                     // Zimtohrli (+0.11 MOS, LXP -4.2), behind at 28 in both (-0.15 / -6.9) and at 32 / 40 clearly
 inline float ps_min_kbps() noexcept {
-#if defined(LXVOXEL_RESEARCH_ENV)
-    if(const char* e=std::getenv("LX_PS_MIN")) return float(std::atof(e));
-#endif
-    return 24.f; }
-inline bool mono() noexcept { return kbps()>0.f && kbps()<mono_max_kbps(); }
-inline bool ps() noexcept { return mono() && kbps()>=ps_min_kbps(); }
+    return 16.f; }   // user decision 2026-12-05: 16..31 kbit/s is always mono core + parametric stereo
+// Lowest rate at which --stereo may be chosen; below it the encoder codes mono + PS (default, --ps) or --mono.
+inline float stereo_min_kbps() noexcept { return 25.f; }
+// Stereo mode: 0 = automatic by rate, 1 = mono core without stereo parameters (--mono, or a mono input),
+// 2 = mono core + parametric stereo (--ps), 3 = stereo core (--stereo).
+inline int& stereo_mode() noexcept { static int m=0; return m; }
+inline bool mono() noexcept {
+    if(stereo_mode()==1 || stereo_mode()==2) return true;
+    if(stereo_mode()==3) return false;
+    return kbps()>0.f && kbps()<mono_max_kbps(); }
+inline bool ps() noexcept {
+    if(stereo_mode()==2) return true;
+    if(stereo_mode()==1 || stereo_mode()==3) return false;
+    return mono() && kbps()>=ps_min_kbps(); }
 // Low-rate profile (v0.44, measured at 32/48 kbps on the 10-item main set + 20-item holdout):
 // FEAR-TCQ RD mode 6, no utility EQ tilt, TCQ lambda 0, transient threshold x3, LF tilt 1,
 // plus the EFX energy-fill extension (src/ext/efx.hpp) whose side info is budgeted from the
 // nominal rate (core rate = nominal - efx_budget).
 inline float lowrate_max() noexcept {
-#if defined(LXVOXEL_RESEARCH_ENV)
-    if(const char* e=std::getenv("LX_LOWRATE_MAX")) return float(std::atof(e));
-#endif
     return 80.f; }   // measured: low profile beats the old profile at 64/72/80 (LXP, main+holdout)
 inline bool lowrate() noexcept { return kbps()>0.f && kbps()<=lowrate_max(); }
 // EFX is gated by its own rate limit (research: LX_EFX_MAXRATE), independent of the low-rate knob profile.
 inline float efx_max_kbps() noexcept {
-#if defined(LXVOXEL_RESEARCH_ENV)
-    if(const char* e=std::getenv("LX_EFX_MAXRATE")) return float(std::atof(e));
-#endif
     return 1.0e9f; }   // v0.45: at every rate (measured 48..256 against Opus with LXP and Zimtohrli, 24 songs)
 inline bool efx_rate() noexcept { return kbps()>0.f && kbps()<=efx_max_kbps(); }
 // EFX geometry (v0.45, measured at the exact file rate):
@@ -132,15 +131,6 @@ inline const char* value(const char* n) noexcept {
         if(!std::strcmp(n,"LX_HI_LO")) return "16600";
         if(!std::strcmp(n,"LX_HI_HI")) return "20100";
     }
-    // v0.52: no rate feedback per superframe (it quantised the start of every file more coarsely, see
-    // encode_core_part2.inl); the exact-rate loop alone sets the file rate.
-    if(!std::strcmp(n,"LX_FBR_SF_FEEDBACK")) return "0";
-    // v0.54: side information through the adaptive range coder (ext/sidecoder.hpp, header flag 0x0200) instead of
-    // raw fields and Rice codes; 0 writes the older syntax.
-    if(!std::strcmp(n,"LX_SIDE_AC")) return "1";
-    // v0.54: with LX_SIDE_AC, the step codes of the bands and the L/R step ratios go through the same coder too
-    // (header flag 0x0400) instead of the two rANS streams with one model per superframe: 18..21 bit/frame less.
-    if(!std::strcmp(n,"LX_SIDE_STEPS")) return "1";
     // v0.53: masking over time. (1) Forward masking (encode_core_part1.inl): what the excitation carried over from the
     // frames before (time constants of ITU-R BS.1387) exceeds the present one by is added to the threshold, at most
     // a factor of 4 - detail right after a hit is coded more coarsely, not dropped. (2) Temporal equalisation
@@ -164,16 +154,9 @@ inline const char* value(const char* n) noexcept {
     if(!std::strcmp(n,"LXR_TCQL")) return r>244.f?"0":"1"; // 80 kbps only: measured low-rate RD profile
     if(!std::strcmp(n,"LX_DISABLE_256")) return "1";
     if(!std::strcmp(n,"LX_TD_THRESHOLD_SCALE")) return "1.0";
-    if(!std::strcmp(n,"LX_PITCH")) return "0";
     if(!std::strcmp(n,"LX_HF_ESCAPE_MODE")) return "0";
-    if(!std::strcmp(n,"LXR_UNION")) return r<=112.f?"1":"0";   // tile codebook L_m u 2D_N only at low rate    // >16.59 kHz always AC (measured better for both lattices)
     return nullptr;
 }
 }
-// Release builds expose no environment overrides; research builds
-// (-DLXVOXEL_RESEARCH_ENV) let the environment override the profile.
-#if defined(LXVOXEL_RESEARCH_ENV)
-inline const char* lxvoxel_release_env(const char* n) noexcept { const char* e=std::getenv(n); return e?e:lxvoxel_profile::value(n); }
-#else
+// The encoder reads its rate profile only from this table; no environment variable overrides it.
 inline const char* lxvoxel_release_env(const char* n) noexcept { return lxvoxel_profile::value(n); }
-#endif

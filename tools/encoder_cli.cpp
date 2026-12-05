@@ -26,11 +26,6 @@ namespace {
 int dispatch(int argc,char** argv){
     const lx_cpu::Path path=lx_cpu::best_path();
     const char* path_name=lx_cpu::name(path);
-#if defined(_WIN32)
-    (void)_putenv_s("LXVOXEL_CPU_PATH",path_name);
-#else
-    (void)setenv("LXVOXEL_CPU_PATH",path_name,1);
-#endif
     if(argc==2 && std::strcmp(argv[1],"--cpu-info")==0){
         std::cout<<path_name<<"\n";
         return 0;

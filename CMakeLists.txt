@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.57.0 LANGUAGES CXX)
+project(LX_VOXEL VERSION 0.58.0 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -39,8 +39,17 @@ add_library(lxvoxel_metadata STATIC src/metadata/metadata.cpp)
 set_target_properties(lxvoxel_metadata PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(lxvoxel_metadata PUBLIC lxvoxel_internal)
 
+# LXSRC (src/io/lxsrc): spectral resampler in front of the encoder. Plain C, own library without the codec's
+# forced includes; deterministic build (no FMA contraction, no fast-math), as its "det" target.
+add_library(lxvoxel_lxsrc STATIC src/io/lxsrc/lxsrc.c src/io/lxsrc/lxfft.c)
+target_compile_definitions(lxvoxel_lxsrc PRIVATE LXSRC_F32)   # 32-bit is plenty for the codec (~135 dB)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(lxvoxel_lxsrc PRIVATE -O3 -ffp-contract=off -fcx-limited-range -std=gnu11)
+endif()
+
 add_library(lxvoxel_audio_input STATIC src/io/audio_input.cpp)
 target_link_libraries(lxvoxel_audio_input PUBLIC lxvoxel_internal)
+target_link_libraries(lxvoxel_audio_input PRIVATE lxvoxel_lxsrc)
 if(WIN32)
   target_link_libraries(lxvoxel_audio_input PRIVATE mfplat mfreadwrite mfuuid ole32)
 
@@ -124,6 +133,12 @@ if(LXVOXEL_X86)
   target_link_libraries(lxvoxel_decoder_avx2 PRIVATE lxvoxel_internal lxvoxel_metadata)
   target_compile_definitions(lxvoxel_decoder_avx2 PRIVATE LXVOXEL_DECODER_ENTRY=decode_stream_avx2)
   lxvoxel_apply_avx2_optimizations(lxvoxel_decoder_avx2)
+  # Bit exactness with LX-VOXEL v0.57: its AVX2 decoder was one much larger function, and GCC's inlining budget grows
+  # with the size of the caller.  The FMA-contracted results depend on which DSP helpers are inlined; with this budget
+  # the smaller decoder inlines the same ones (any value from 225 to beyond 1000 gives identical output).
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(lxvoxel_decoder_avx2 PRIVATE --param=large-function-growth=400)
+  endif()
 
   set(LXVOXEL_DECODER_OBJECTS
     $<TARGET_OBJECTS:lxvoxel_decoder_sse41>
@@ -145,21 +160,6 @@ else()
   set(LXVOXEL_DECODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_decoder_neon>)
 endif()
 
-# Normative BW64 lattice quantizer, linked into all encoder ISA dispatches.
-if(LXVOXEL_X86)
-  add_library(lxvoxel_bw64 OBJECT src/quant/bw64_r6_dispatch.cpp src/quant/bw64_r6_kernel.cpp src/quant/bw64_r6_scalar.cpp)
-  target_link_libraries(lxvoxel_bw64 PRIVATE lxvoxel_internal)
-  if(MSVC)
-    set_source_files_properties(src/quant/bw64_r6_kernel.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  else()
-    set_source_files_properties(src/quant/bw64_r6_kernel.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
-  endif()
-  list(APPEND LXVOXEL_ENCODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_bw64>)
-else()
-  add_library(lxvoxel_bw64_portable OBJECT src/quant/bw64_r6_fallback.cpp src/quant/bw64_r6_scalar.cpp)
-  target_link_libraries(lxvoxel_bw64_portable PRIVATE lxvoxel_internal)
-  list(APPEND LXVOXEL_ENCODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_bw64_portable>)
-endif()
 add_executable(lxvoxel-enc tools/encoder_cli.cpp src/dsp/huge_alloc.cpp ${LXVOXEL_ENCODER_OBJECTS})
 target_link_libraries(lxvoxel-enc PRIVATE lxvoxel_internal lxvoxel_metadata lxvoxel_audio_input lxvoxel_decoder_core)
 if(WIN32)

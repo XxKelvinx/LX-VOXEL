@@ -26,8 +26,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "synthesis/gain_predictor.hpp"
-
 namespace lx_side {
 
 constexpr int NG=20;      // SGC groups (pairs of the bands below the SFC range)
@@ -170,6 +168,26 @@ template<class C> inline int code_tracked(C& c,ResModel<25>& m,Track& tr,int& le
     tr.t[size_t(j)]=uint8_t(lv); left=lv; return q;
 }
 
+// Gain codes of the SFC and anti-collapse fields: 8 bits.
+constexpr unsigned GAIN_CODE_BITS=8;
+
+// Predictor of the SFC / anti-collapse fields of the top bands: JPEG-LS median edge predictor over the value of the
+// band in the frame before and of the band below in this frame; -1 = no prediction (the value is coded as it is).
+struct GainPred {
+    std::array<int,NB> last{}, prior{}, current{};
+    int frame=-1;
+    GainPred(){ last.fill(-1); prior.fill(-1); current.fill(-1); }
+    void begin_frame(int f){ if(frame==f) return; prior=last; current.fill(-1); frame=f; }
+    int predict(int j) const {
+        const int t=prior[size_t(j)], a=j?current[size_t(j-1)]:-1, c=j?prior[size_t(j-1)]:-1;
+        if(t>=0 && a>=0 && c>=0){ const int planar=t+a-c; return std::clamp(planar,std::min(t,a),std::max(t,a)); }
+        if(t>=0) return t;
+        if(a>=0) return a;
+        return -1;
+    }
+    void observe(int j,int q){ current[size_t(j)]=q; last[size_t(j)]=q; }
+};
+
 // The SGC angle predictor of the older syntax (median edge predictor over time and group), kept as it is.
 struct SgcPred {
     std::array<int,NG> last{}, prior{}, current{};
@@ -227,8 +245,8 @@ struct State {
     std::array<int,NB> p_ang;
     std::array<uint8_t,NB> p_mode;
     Track tk_gain, tk_ar1, tk_ar2, tk_tilt, tk_ac;
-    // predictors of the older syntax, now running over the whole file
-    lx_gainpred::State pg, pa1, pa2, pt, pac; SgcPred psgc;
+    // predictors, running over the whole file
+    GainPred pg, pa1, pa2, pt, pac; SgcPred psgc;
     std::array<uint8_t,NSTEP> step_top{}; int step_below=3;
     std::array<uint8_t,NLR> lr_top{};
     int frame=0, ac_frame=-1, ac_left=4;

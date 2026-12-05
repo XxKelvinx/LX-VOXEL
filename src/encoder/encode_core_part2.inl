@@ -309,7 +309,6 @@
     // the single real quantizer/entropy pass, measured bit debt is converted
     // directly to a common future quantizer offset through dH/dlog2(Delta).
     // No coefficient is ever quantized twice.
-    const int fbr_nc_mode=[](){const char* p=::lxvoxel_release_env("LX_FBR_NC_MODE");return p?std::atoi(p):2;}();
     // v0.53 (LX_TEQ_K > 0; profile: 1): temporal equalisation of the bit demand. The allocation gives every cell the
     // noise its importance allows, so a sparse, quiet passage (the intro of a song) gets few bits and shows holes. Here
     // a passage whose forecast entropy per sample (mean over +-LX_TEQ_SPAN frames) lies below LX_TEQ_THETA times the
@@ -352,21 +351,15 @@
                 ++moved; xsum+=x;
             }
             (void)moved; (void)xsum;
-#if defined(LXVOXEL_RESEARCH_ENV)
-            if(std::getenv("LX_TEQ_STAT")) std::fprintf(stderr,"TEQ frames %zu of %zu, mean shift %.3f oct\n",moved,nf,moved?xsum/double(moved):0.0);
-#endif
         }
     }
-    // v0.54: adaptive side information (ext/sidecoder.hpp). Models and predictors run over the whole file.
-    // LX_SIDE_AC: 0 = older syntax, 1 = adaptive, 2 (research, for testing) = adaptive with the side-bit estimates of
-    // the older syntax, so that the encoder decides exactly as with 0 and the decoded audio can be compared.
-    static const int side_ac_cfg=[](){const char* p=::lxvoxel_release_env("LX_SIDE_AC");return p?std::atoi(p):1;}();
-    if(vox && side_ac_cfg!=0) vox->set_side_ac();
-    static const bool side_steps_cfg=[](){const char* p=::lxvoxel_release_env("LX_SIDE_STEPS");return !p || std::atoi(p)!=0;}();
-    if(vox && side_ac_cfg!=0 && side_steps_cfg) vox->set_side_steps();
-    const bool side_ac=vox && vox->side_ac();
-    const bool side_steps=side_ac && vox->side_steps();
-    const bool side_est=side_ac && side_ac_cfg!=2;
+    // v0.54: adaptive side information (ext/sidecoder.hpp, header flags 0x0200 and 0x0400) in every .vox. Models and
+    // predictors run over the whole file. Without an output file (recon only) the rate model keeps the side-bit
+    // estimates of the older raw syntax, as before.
+    if(vox){ vox->set_side_ac(); vox->set_side_steps(); }
+    const bool side_ac=vox!=nullptr;
+    const bool side_steps=side_ac;
+    const bool side_est=side_ac;
     // Estimates of the side information for the rate model, measured on whole songs at 48..128 kbit/s: an intensity
     // angle of 6 bits costs about 3.6 bits in the adaptive coder, the control fields of a frame about 2 bits
     // instead of the 10 written (4 budgeted) before. The exact-rate loop of main.cpp corrects what is left.
@@ -375,22 +368,13 @@
     // What the adaptive coder saves beyond those two, per frame, against the older syntax on which the rate model
     // (rho) was calibrated: 13 bits in the gains, flags and headers, 21 more with the step codes in the side stream.
     const double side_saved_frame_bits=side_est?(side_steps?34.0:13.0):0.0;
-    std::vector<double> fbr_pred_sf_bits, fbr_pred_sf_slope, fbr_pred_prefix;
-    std::vector<double> fbr_cell_slope, fbr_cell_w_rd, fbr_cell_w_mask;
+    std::vector<double> fbr_cell_slope;
     double fbr_coded_target_bits=0.0;
-    double fbr_debug_pred_total=0.0, fbr_debug_slope_total=0.0, fbr_debug_fixed_bits=0.0;
     double fbr_pred_total_direct=0.0, fbr_slope_total_direct=0.0;
     if(fbr_physical_kbps>0.0){
-        const size_t psf=(plan.size()+MODEL_SUPERFRAME-1)/MODEL_SUPERFRAME;
-        if(fbr_nc_mode==0 || fbr_nc_mode==2){
-            fbr_pred_sf_bits.assign(psf,0.0); fbr_pred_sf_slope.assign(psf,0.0); fbr_pred_prefix.assign(psf+1,0.0);
-            fbr_cell_w_rd.assign(cells.size(),1.0);
-            fbr_cell_w_mask.assign(cells.size(),1.0);
-        }
-        // both streaming FBR and the global noncausal Fast-FBR solver
-        // need the local entropy Jacobian.  In Fast FBR it is the exact
-        // constraint vector for the whole-song minimum-modulation projection.
-        if(fbr_nc_mode==0 || fbr_nc_mode==2) fbr_cell_slope.assign(cells.size(),0.0);
+        // The global noncausal Fast-FBR solver needs the local entropy Jacobian: the exact constraint vector for the
+        // whole-song minimum-modulation projection.
+        fbr_cell_slope.assign(cells.size(),0.0);
         const double base_delta=std::sqrt(12.0/double(K_LONG))*std::exp2(-double(bpc));
         auto h_and_slope=[](double meanabs,double delta)->std::pair<double,double>{
             if(!(meanabs>0.0) || !(delta>0.0)) return {0.0,0.0};
@@ -401,7 +385,7 @@
             return {std::max(hs.H,0.0),std::max(-hs.dHdx,0.0)};
         };
         for(size_t fi=0;fi<plan.size();++fi){
-            const size_t sf=fi/MODEL_SUPERFRAME; const auto& ed=edges_for(plan[fi].block); const bool smode=modes[fi]!=0;
+            const auto& ed=edges_for(plan[fi].block); const bool smode=modes[fi]!=0;
             for(int b=0;b<ERB_BANDS;++b){
                 const int n=ed[b+1]-ed[b], sk=int(delta_scale[fi*ERB_BANDS+b]); const int oct=sk>>4, frac=sk&15;
                 const double delta=std::ldexp(base_delta*double(LX_DELTA_FRAC16[frac]),oct);
@@ -414,32 +398,14 @@
                 const double cellBits=dim*H;
                 fbr_pred_total_direct+=cellBits; fbr_slope_total_direct+=cellSlope;
                 if(!fbr_cell_slope.empty()) fbr_cell_slope[ci]=cellSlope;
-                if(fbr_nc_mode==0 || fbr_nc_mode==2){
-                    // BW64 native: superframe physical budgets and measured index entropy.  The global
-                    // noncausal file path never consumes these arrays, so skip
-                    // their extra exp/mask work entirely there.
-                    const double rr=double(allocation_bpc[ci]);
-                    const double Drd=std::exp(double(cells[ci].loga)-rd_beta[ci]*rr);
-                    fbr_cell_w_rd[ci]=std::max(dim*Drd,1e-30);
-                    const double mask=std::max(double(statMask[fi][b]),1e-30);
-                    fbr_cell_w_mask[ci]=std::max(dim*delta*delta/(12.0*mask),1e-30);
-                    fbr_pred_sf_bits[sf]+=cellBits; fbr_pred_sf_slope[sf]+=cellSlope;
-                }
             }
         }
-        if(fbr_nc_mode==0 || fbr_nc_mode==2)
-            for(size_t sf=0;sf<psf;++sf) fbr_pred_prefix[sf+1]=fbr_pred_prefix[sf]+fbr_pred_sf_bits[sf];
         // These two syntax terms are known before the quantizer pass and are
         // therefore reserved exactly.  SFC/rANS residual overhead is learned
         // causally from the already emitted superframes.
         uint64_t known_is_bits=0; for(size_t fi=0;fi<plan.size();++fi){const int ist=int(is_start[fi]);const bool on=ist<ERB_BANDS;const uint64_t ib=on?uint64_t((is_cfg==4?2:0)+(is_cfg==4?is_bits_cfg():is_code_count_cfg()*is_bits_cfg())):0u;known_is_bits+=(side_est?0u:1u)+is_frame_bits(ib);}
         const double fixed_tail_bits=double(ctrl_frame_bits*plan.size())+double(known_is_bits)-side_saved_frame_bits*double(plan.size());
         fbr_coded_target_bits=std::max(0.0,fbr_target_bits-fixed_tail_bits);
-        fbr_debug_pred_total=(fbr_nc_mode==0)?fbr_pred_prefix.back():fbr_pred_total_direct;
-        if(fbr_nc_mode==0){ for(double v:fbr_pred_sf_slope) fbr_debug_slope_total+=v; }
-        else fbr_debug_slope_total=fbr_slope_total_direct;
-        fbr_debug_fixed_bits=fixed_tail_bits;
-        if(const char* dbg=::lxvoxel_release_env("LX_DEBUG_RATE_MODEL")){if(std::atoi(dbg)!=0) std::cout<<"rm_pred_bits="<<fbr_debug_pred_total<<" rm_slope="<<fbr_debug_slope_total<<" rm_fixed_bits="<<fbr_debug_fixed_bits<<" rm_kkt_mu="<<fbr_debug_kkt_mu<<" ";}
     }
 
     // production Fast FBR: noncausal whole-song physical-rate calibration.
@@ -448,7 +414,7 @@
     // analytical entropy surface into a whole-song target, then two bounded
     // Newton updates solve the global quantizer offset.  No coefficient is
     // quantized here and no pilot/second encode is required.
-    if(fbr_nc_mode==2 && fbr_physical_kbps>0.0 && fbr_pred_total_direct>0.0){
+    if(fbr_physical_kbps>0.0 && fbr_pred_total_direct>0.0){
         auto nc_hs=[](double meanabs,double delta)->std::pair<double,double>{
             if(!(meanabs>0.0) || !(delta>0.0)) return {0.0,0.0};
             const double d=delta/meanabs, a=std::exp(-0.5*d);
@@ -531,7 +497,7 @@
     // R220 constrained low-rate rebalance.  Preserve the calibrated full-band
     // Fast-FBR entropy point, then remove >18-kHz source entropy and spend exactly
     // that analytical budget below the cutoff while respecting tonal ridge caps.
-    if(fbr_nc_mode==2 && ((hf_hybrid_profile && lowrate_cutoff) || (lowrate128 && lowrate_tone_floor))){
+    if(((hf_hybrid_profile && lowrate_cutoff) || (lowrate128 && lowrate_tone_floor))){
         auto lr_hs=[](double meanabs,double delta)->std::pair<double,double>{
             if(!(meanabs>0.0) || !(delta>0.0)) return {0.0,0.0};
             const double d=delta/meanabs,a=std::exp(-0.5*d);
@@ -638,21 +604,13 @@
 
     alignas(64) std::array<int32_t,K_LONG> qA{},qB{};
 
-    // v0.2.7 entropy grammar:
-    //   class: {zero,+,-}, conditioned by adjacent FEAR-ERB pair (24 contexts)
-    //   magnitude low byte: conditioned by same 24 contexts
-    //   magnitude high-present flag: one global binary model
-    //   scale residual: median-2D prediction, low byte + 2-bit high symbol
-    CtxQ44SoAModels<11,CLASS_TUPLE_CTX> class_model;
-    CtxQ44SoAModels<MAG_ALPHA,MAG_CTX> mag_model;
+    // Step codes: median-2D prediction, low byte. Without an output file they go through these rANS models (rate
+    // estimate); a .vox carries them in the adaptive side stream (v0.54, flag 0x0400).
     lx_rans4_fast::Model<256> scale_lo_model, lr_scale_model;
     {std::array<uint32_t,256> h{};h.fill(1);scale_lo_model.build_encoder_only(h);lr_scale_model.build_encoder_only(h);}
     std::array<uint64_t,256> scale_hist_mem{}, lr_scale_hist_mem{};
 
-    lx_rans4_fast::Scratch rsClass,rsMag,rsScaleLo,rsLrScale;
-    constexpr size_t MAX_COORD=size_t(2)*MODEL_SUPERFRAME*K_LONG;
-    auto keyClass=std::make_unique_for_overwrite<uint16_t[]>(MAX_COORD);
-    auto keyMag=std::make_unique_for_overwrite<uint16_t[]>(MAX_COORD);
+    lx_rans4_fast::Scratch rsScaleLo,rsLrScale;
     auto symScaleLo=std::make_unique_for_overwrite<uint8_t[]>(MODEL_SUPERFRAME*ERB_BANDS);
     auto symLrScale=std::make_unique_for_overwrite<uint8_t[]>(MODEL_SUPERFRAME*ERB_BANDS);
     auto symLrGroup=std::make_unique_for_overwrite<uint8_t[]>(MODEL_SUPERFRAME*ERB_BANDS);   // group index of each L/R symbol (context of the adaptive coder)
@@ -667,17 +625,6 @@
     // Product builds are deliberately frame-serial here because this state is a
     // decoder-synchronous temporal prior, not an encoder-only heuristic.
     std::array<double,lx_sfc::SFC_BANDS> sfc_diffuse_exposure{};
-    // R204: lossless temporal magnitude-model predictor.  This state never
-    // changes q; it only selects the rANS probability context.  State 0 means
-    // no previous non-zero magnitude, states 1..3 are octave buckets of the
-    // previous band's mean |q|: [1,2), [2,4), [4,inf).
-    std::array<std::array<uint64_t,ERB_BANDS>,2> magpred_prev_q1{};
-    std::array<std::array<uint32_t,ERB_BANDS>,2> magpred_prev_nz{};
-    std::array<std::array<uint8_t,ERB_BANDS>,2> magpred_prev_valid{};
-    // R206 research: decoder-synchronous long-term entropy memory across
-    // 32-frame superframes. Integer EWMA, denominator 8; zero side information.
-    std::array<std::array<uint64_t,11>,CLASS_TUPLE_CTX> class_hist_mem{};
-    std::array<std::array<uint64_t,MAG_ALPHA>,MAG_CTX> mag_hist_mem{};
     double entropy_ns=0.0;uint64_t entropy_symbols=0;
     // Quantizer scale code is discrete (0..480) and bpc is constant for the
     // entire encode.  Materialize the exact float/double delta surfaces once;
@@ -687,385 +634,43 @@
     std::array<double,481> delta_code_d{};
     for(int sc=0;sc<=480;++sc){
         const int octave=sc>>4, fraction=sc&15;
-        delta_code_f[sc]=std::ldexp(float(quant_base_delta)*lx_lattice::equal_volume_step(g_lattice_family)*LX_DELTA_FRAC16[fraction],octave);
-        delta_code_d[sc]=std::ldexp(quant_base_delta*double(lx_lattice::equal_volume_step(g_lattice_family))*double(LX_DELTA_FRAC16[fraction]),octave);
+        delta_code_f[sc]=std::ldexp(float(quant_base_delta)*0.5f*LX_DELTA_FRAC16[fraction],octave);
+        delta_code_d[sc]=std::ldexp(quant_base_delta*0.5*double(LX_DELTA_FRAC16[fraction]),octave);
     }
     const size_t nsf=(plan.size()+MODEL_SUPERFRAME-1)/MODEL_SUPERFRAME;
 
-    // C44 duration-invariant causal physical-rate reservoir.
-    // The old R81 controller divided the current cumulative bit debt by the
-    // slope of *all remaining superframes* but applied the resulting correction
-    // only to the current superframe. That made identical audio quantize
-    // differently solely as a function of remaining file duration.
-    //
-    // C44 amortizes debt over a fixed H=8-superframe horizon and uses only
-    // already-emitted packet bytes plus a causal multiplicative calibration rho
-    // of the analytical entropy slope. No track-end quantity appears.
-    //
-    //   x     = debt / (H * rho * S_current)
-    //   shift = A * tanh(x/A), H=8, A=1 octave
-    //
-    // The tanh map is linear at the origin and provides a continuous trust
-    // region for large model errors; there are no signal-value branches.
-    double res_pred_cum=0.0, res_actual_packet_bits_cum=0.0;
-    // cumulative *assigned perceptual* payload budget.  This is distinct
-    // from a uniform wall-clock schedule: bits intentionally granted to an
-    // early hard superframe are not debt.
-    double fbr_target_bits_cum=0.0;
-    const double res_prior_bits=(!fbr_pred_sf_bits.empty())?std::max(fbr_pred_sf_bits.front(),1.0):1.0;
-    constexpr double RES_H=8.0;
-    constexpr double RES_A=1.0;
-    // fast one-pass VBR controller.  Exact-rate mode intentionally keeps
-    // the frozen R122 C44 controller above.  The fast path uses the same
-    // analytical entropy forecast, but turns the already-observed model ratio
-    // into a per-superframe physical-bit target and repays only half of the
-    // accumulated debt in the next superframe.  This avoids the large,
-    // duration-dependent overshoot of the old one-pass path without re-encoding.
-    // Product default: Fast FBR.  The historical LX_R81_ONEPASS_RATE knob is
-    // retained for compatibility: unset/nonzero = Fast FBR, zero = Exact FBR.
-    const bool causal_vbr_fast=[](){
-        const char* q=::lxvoxel_release_env("LX_R81_ONEPASS_RATE");
-        return !q || std::atoi(q)!=0;
-    }();
-    // fast VBR: hybrid physical schedule. The perceptual FEAR/KKT
-    // allocation is unchanged; only the one-pass physical-rate controller
-    // blends the constant-time target with the normalized global entropy
-    // complexity forecast, so hard superframes may spend more bits.
-    constexpr double CAUSAL_VBR_BLEND=0.50;
-    constexpr double CAUSAL_DEBT_H=2.0;
-    constexpr double CAUSAL_TRUST_OCT=2.0;
-    // research: project the required physical-rate correction over the
-    // complete time-frequency cell set of the current superframe instead of
-    // forcing a common quality jump on every cell.
-    //   mode 0: R127 common shift
-    //   mode 1: minimum ||s||^2
-    //   mode 2: FEAR-RD curvature weighted
-    //   mode 3: mask/noise-curvature weighted
-    //   mode 4: FEAR-RD + temporal continuity (quadratic field)
-    //   mode 5: mask curvature + temporal continuity (quadratic field)
-    //   mode 6: geometric FEAR-RD x mask curvature
-    //   mode 7: geometric curvature + temporal continuity
-    //   mode 8/9/10: 25/50/75% minimum-modulation blended with common shift
-    //   mode 11: production default, 70% minimum-modulation + 30% common shift
-    // default: preserve 30% of the common-mode correction while projecting
-    // 70% onto the minimum-modulation rate-slope direction. LX_FBR_PROJ remains
-    // an explicit research override; unset means the production mode 11.
-    const int fbr_proj_mode=[](){const char* p=::lxvoxel_release_env("LX_FBR_PROJ");return p?std::atoi(p):11;}();
-    std::array<double,ERB_BANDS> fbr_prev_band_shift{};
-    // research: startup physical-rate mini-model.  Mode 0 is the R129
-    // reference (no SF0 correction). Modes 1..10 are deterministic analytical
-    // priors evaluated before the first packet is emitted.  They use only the
-    // frozen FEAR entropy forecast, known syntax budget and requested physical
-    // rate; no signal-value branch is introduced in the quantizer loops.
-    const int fbr_start_model=[](){const char* p=::lxvoxel_release_env("LX_FBR_START_MODEL");return p?std::atoi(p):0;}();
-    // Conditional-D_n gains are needed only to synthesize optional encoder-side
-    // recon PCM.  Normal .vox encoding lets the decoder derive them directly, so
-    // do not allocate or rescan every quantized band in the product hot path.
-    std::vector<std::array<float,ERB_BANDS>> recon_direct_gain_l,recon_direct_gain_r;
-    if(recon){
-        recon_direct_gain_l.resize(plan.size());recon_direct_gain_r.resize(plan.size());
-        for(auto& g:recon_direct_gain_l)g.fill(1.0f);for(auto& g:recon_direct_gain_r)g.fill(1.0f);
-    }
-    const bool psq_enabled_hot = psq_enable_cfg()!=0;
-    const int psq_detector_hot = psq_detector_cfg();
     const bool sgc_enabled_hot = sgc_enable_cfg()!=0;
-    // Product configuration is immutable for one encode call.  Resolve all
-    // environment-backed entropy-model knobs once, never in the superframe loop.
-    const int class_mem_num=[](){const char* p=::lxvoxel_release_env("LX_CLASS_MEMORY_NUM"); if(p)return std::clamp(std::atoi(p),0,7); const char*q=::lxvoxel_release_env("LX_MODEL_MEMORY_NUM"); return q?std::clamp(std::atoi(q),0,7):5;}();
-    const int mag_mem_num=[](){const char* p=::lxvoxel_release_env("LX_MAG_MEMORY_NUM"); if(p)return std::clamp(std::atoi(p),0,7); const char*q=::lxvoxel_release_env("LX_MODEL_MEMORY_NUM"); return q?std::clamp(std::atoi(q),0,7):5;}();
-    const int class_backoff=[](){const char* p=::lxvoxel_release_env("LX_CLASS_BACKOFF"); if(p)return std::max(0,std::atoi(p)); const char*q=::lxvoxel_release_env("LX_PRED_BACKOFF"); return q?std::max(0,std::atoi(q)):8;}();
-    const int mag_backoff=[](){const char* p=::lxvoxel_release_env("LX_MAG_BACKOFF"); if(p)return std::max(0,std::atoi(p)); const char*q=::lxvoxel_release_env("LX_PRED_BACKOFF"); return q?std::max(0,std::atoi(q)):16;}();
     const bool profile_entropy=[](){const char* p=::lxvoxel_release_env("LX_PROFILE_ENTROPY"); return p && std::atoi(p)!=0;}();
-    lx_bwtile::Models bw_model; lx_bwtile::History bw_hist;   // decoder-synchronous, persistent
-    lx_bwcc::Encoder bw_enc_store;                              // event buffer reused across superframes
+    lx_tcq::Model tile_model; lx_tile::History tile_hist;   // decoder-synchronous, persistent
+    lx_tcq::Encoder tile_enc_store;                       // event buffer reused across superframes
     // TCQ forward traces: [0] scratch for LF, [1+ch] HF segment of channel ch, plus the
     // HF inputs of the first (pre-SFC) pass so the post-SFC pass resumes on the common prefix.
     struct TcqHfCache { alignas(32) std::array<float,K_LONG> y; std::array<uint8_t,K_LONG> g,t,p; int n=0; size_t frame=~size_t(0); };
-    std::unique_ptr<lx_bwcc::TcqTrace[]> tcq_tr(new lx_bwcc::TcqTrace[4]);   // [0]/[3] LF ch0/ch1, [1]/[2] HF ch0/ch1
+    std::unique_ptr<lx_tcq::TcqTrace[]> tcq_tr(new lx_tcq::TcqTrace[4]);   // [0]/[3] LF ch0/ch1, [1]/[2] HF ch0/ch1
     std::unique_ptr<TcqHfCache[]> tcq_hf(new TcqHfCache[2]);
-    lx_side::State side_state; lx_side::Stats side_stats;
-    uint64_t old_is_bits=0, old_sgc_bits=0, old_ac_bits=0, old_sfc_bytes=0, old_side_syms=0, old_scale_bytes=0, old_lr_bytes=0;   // research statistics of the older syntax / of the rANS streams
-#if defined(LXVOXEL_RESEARCH_ENV)
-    static const bool side_stats_on=std::getenv("LX_SIDE_STATS")!=nullptr;   // research: cost per field class on stderr
-#else
-    constexpr bool side_stats_on=false;
-#endif
-    LXT_MARK(2);
-    if(vox && max_superframes>=nsf) vox->stream_begin(uint32_t(plan.size()));   // v0.55: in-process EFX decode runs alongside
-    for(size_t sf=0;sf<std::min(nsf,max_superframes);++sf){
+    lx_side::State side_state;
+    if(vox) vox->stream_begin(uint32_t(plan.size()));   // v0.55: in-process EFX decode runs alongside
+    for(size_t sf=0;sf<nsf;++sf){
         const size_t beg=sf*MODEL_SUPERFRAME,end=std::min(plan.size(),beg+MODEL_SUPERFRAME);
-        double fbr_target_cur_assigned=0.0;
-        double fbr_shift_applied=0.0;
-        double bw64_shift=0.0;
-        if(fbr_nc_mode==2 && fbr_physical_kbps>0.0 && !fbr_pred_sf_bits.empty()){
-
-            // BW64 index RD feedback: exact bytes of previously serialized
-            // algebraic symbols drive the remaining physical bit budget.
-            // Unlike the D_n rho calibration this observes the actual
-            // RM(1,6)/RM(3,6)/integer-residue stream rather than assuming
-            // scalar-coefficient entropy. One forward encode pass only.
-            const double duration_bits=fbr_physical_kbps*1000.0*double(ns)/double(SR);
-            const double available=std::max(0.0,duration_bits-8.0*double(sizeof(vox_beta::Header)));
-            const double predicted_total=std::max(fbr_pred_prefix.back(),1.0);
-            const double predicted_current=fbr_pred_sf_bits[sf];
-            const double elapsed_pred=fbr_pred_prefix[sf];
-            const double remaining_pred=std::max(predicted_total-elapsed_pred,1.0);
-            const double remaining_budget=std::max(0.0,available-res_actual_packet_bits_cum);
-            const double target_current=remaining_budget*predicted_current/remaining_pred;
-            const double slope=std::max(fbr_pred_sf_slope[sf],1.0);
-            // rho is estimated only from real serialized packets; no static
-            // coefficients fitted to the old quantizer or to song identities.
-            const double actual_rho=(sf>0)?std::max(res_actual_packet_bits_cum,1.0)
-                /std::max(res_pred_cum,1.0):1.0;
-            const double forecast=actual_rho*predicted_current;
-            const double correction=(forecast-target_current)/std::max(actual_rho*slope,1.0);
-            // v0.52: this feedback is off in the product (profile LX_FBR_SF_FEEDBACK=0). It measured the real cost of
-            // the coded superframes against the entropy forecast and moved the steps of the current superframe by the
-            // cumulative ratio. The adaptive entropy models are still learning in the first seconds of a file, so that
-            // ratio starts high and falls slowly: the first 10..30 s of every file were quantised up to 0.4 octave
-            // coarser than the same music in the middle of the file, the end finer. Without the feedback every
-            // superframe keeps the steps of the whole-track solution; the exact-rate loop of the caller moves the
-            // common scale until the file rate fits.
-            static const bool sf_feedback=[](){const char* p=::lxvoxel_release_env("LX_FBR_SF_FEEDBACK");return !p || std::atoi(p)!=0;}();
-            bw64_shift=sf_feedback?CAUSAL_TRUST_OCT*std::tanh(correction/CAUSAL_TRUST_OCT):0.0;
-#if defined(LXVOXEL_RESEARCH_ENV)
-            { static FILE* sd=[](){const char* p=std::getenv("LX_DUMP_SF");return p?std::fopen(p,"w"):nullptr;}();
-              if(sd){ if(sf==0) std::fprintf(sd,"# pass\n"); std::fprintf(sd,"%zu shift %.4f rho %.4f pred %.0f target %.0f\n",sf,bw64_shift,actual_rho,predicted_current,target_current); std::fflush(sd); } }
-#endif
-            fbr_shift_applied=bw64_shift;
-            const int step=int(std::nearbyint(16.0*bw64_shift));
-            for(size_t fi=beg;fi<end;++fi)for(int b=0;b<ERB_BANDS;++b){
-                const size_t ci=fi*ERB_BANDS+b;
-                delta_scale[ci]=uint16_t(std::clamp(int(delta_scale[ci])+step,0,30*16));
-            }
-            fbr_target_cur_assigned=target_current;
-        }else if(fbr_nc_mode==0 && fbr_physical_kbps>0.0 && (sf>0 || fbr_start_model>0 || startup_pilot_entropy_bits>0.0 || (startup_pilots && sf<startup_pilots->entropy_bits.size())) && !fbr_pred_sf_bits.empty()){
-            double rho=(res_actual_packet_bits_cum+res_prior_bits)/(res_pred_cum+res_prior_bits);
-            const double S=std::max(fbr_pred_sf_slope[sf],1.0);
-            if(sf==0){
-                const size_t cur0=plan[beg].sample_pos;
-                const size_t cur1=(end<plan.size())?plan[end].sample_pos:ns;
-                const double target_uniform=fbr_physical_kbps*1000.0*double(cur1-cur0)/double(SR);
-                const double pred_cur=std::max(fbr_pred_sf_bits[0],1.0);
-                const double pred_total=std::max(fbr_pred_prefix.back(),1.0);
-                const double total_phys=fbr_physical_kbps*1000.0*double(ns)/double(SR);
-                const double header_bits=8.0*double(sizeof(vox_beta::Header));
-                const double coded_phys=std::max(total_phys-header_bits,1.0);
-                const double rho_track=coded_phys/pred_total;
-                const double r_local=target_uniform/pred_cur;
-                const double r_geom=std::sqrt(std::max(rho_track*r_local,1e-30));
-                const double r_harm=2.0*rho_track*r_local/std::max(rho_track+r_local,1e-30);
-                const double complexity=pred_cur/(pred_total/std::max(double(nsf),1.0));
-                switch(fbr_start_model){
-                    case 1: rho=1.0; break;
-                    case 2: rho=rho_track; break;
-                    case 3: rho=r_local; break;
-                    case 4: rho=r_geom; break;
-                    case 5: rho=r_harm; break;
-                    case 6: rho=0.5*(rho_track+r_local); break;
-                    case 7: rho=rho_track*std::sqrt(std::max(complexity,1e-30)); break;
-                    case 8: rho=rho_track/std::sqrt(std::max(complexity,1e-30)); break;
-                    case 9: rho=std::exp(0.75*std::log(std::max(rho_track,1e-30))+0.25*std::log(std::max(r_local,1e-30))); break;
-                    case 10: rho=std::exp(0.25*std::log(std::max(rho_track,1e-30))+0.75*std::log(std::max(r_local,1e-30))); break;
-                    default: break;
-                }
-            }
-            double shift_log2=0.0;
-            if(false){} // explicit initialization
-            if((sf==0 && startup_pilot_entropy_bits>0.0) || (startup_pilots && sf<startup_pilots->entropy_bits.size())){
-                const size_t cur0=plan[beg].sample_pos;
-                const size_t cur1=(end<plan.size())?plan[end].sample_pos:ns;
-                const double target_uniform=fbr_physical_kbps*1000.0*double(cur1-cur0)/double(SR);
-                const double pred_cur=std::max(fbr_pred_sf_bits[sf],1.0);
-                const double pred_total=std::max(fbr_pred_prefix.back(),1.0);
-                const double total_phys=fbr_physical_kbps*1000.0*double(ns)/double(SR);
-                const double header_bits=8.0*double(sizeof(vox_beta::Header));
-                const double alloc_phys=std::max(total_phys-header_bits,1.0);
-                const double rho_plan=alloc_phys/pred_total;
-                const double plan_cur=alloc_phys*pred_cur/pred_total;
-                const double target_cur=(1.0-CAUSAL_VBR_BLEND)*target_uniform + CAUSAL_VBR_BLEND*plan_cur;
-                const double debt=res_actual_packet_bits_cum-fbr_target_bits_cum;
-                const double desired_cur=std::max(0.0,target_cur-debt/CAUSAL_DEBT_H);
-                double pe=startup_pilot_entropy_bits;
-                if(startup_pilots && sf<startup_pilots->entropy_bits.size()) pe=startup_pilots->entropy_bits[sf];
-                const double rho_pilot=std::max(pe/pred_cur,1e-12);
-                fbr_target_cur_assigned=target_cur;
-                const double x=(rho_plan*pred_cur-desired_cur)/std::max(rho_pilot*S,1.0);
-                shift_log2=CAUSAL_TRUST_OCT*std::tanh(x/CAUSAL_TRUST_OCT);
-            }else if(sf==0 && fbr_start_model>0){
-                // Pre-startup mini-model: estimate the first superframe's physical
-                // entropy cost from the whole-track analytical forecast, then give
-                // SF0 its perceptual-complexity share before any packet history exists.
-                const size_t cur0=plan[beg].sample_pos;
-                const size_t cur1=(end<plan.size())?plan[end].sample_pos:ns;
-                const double target_uniform=fbr_physical_kbps*1000.0*double(cur1-cur0)/double(SR);
-                const double pred_cur=std::max(fbr_pred_sf_bits[0],1.0);
-                const double pred_total=std::max(fbr_pred_prefix.back(),1.0);
-                const double total_phys=fbr_physical_kbps*1000.0*double(ns)/double(SR);
-                const double header_bits=8.0*double(sizeof(vox_beta::Header));
-                const double alloc_phys=std::max(total_phys-header_bits,1.0);
-                const double rho_track=alloc_phys/pred_total;
-                const double plan_linear=alloc_phys*pred_cur/pred_total;
-                auto power_plan=[&](double p)->double{
-                    double den=0.0; for(double v:fbr_pred_sf_bits) den+=std::pow(std::max(v,1.0),p);
-                    return alloc_phys*std::pow(pred_cur,p)/std::max(den,1e-30);
-                };
-                double target_cur=target_uniform;
-                double rho0=rho_track;
-                switch(fbr_start_model){
-                    case 1: target_cur=target_uniform; break;
-                    case 2: target_cur=plan_linear; break;
-                    case 3: target_cur=0.75*target_uniform+0.25*plan_linear; break;
-                    case 4: target_cur=0.50*target_uniform+0.50*plan_linear; break;
-                    case 5: target_cur=0.25*target_uniform+0.75*plan_linear; break;
-                    case 6: target_cur=power_plan(0.50); break;
-                    case 7: target_cur=power_plan(0.75); break;
-                    case 8: target_cur=0.50*target_uniform+0.50*power_plan(0.50); break;
-                    case 9: target_cur=0.50*target_uniform+0.50*power_plan(0.75); break;
-                    case 10: target_cur=0.25*target_uniform+0.75*power_plan(0.75); break;
-                    default: break;
-                }
-                fbr_target_cur_assigned=target_cur;
-                const double x=(rho0*pred_cur-target_cur)/std::max(rho0*S,1.0);
-                shift_log2=CAUSAL_TRUST_OCT*std::tanh(x/CAUSAL_TRUST_OCT);
-            }else if(causal_vbr_fast){
-                const size_t cur0=plan[beg].sample_pos;
-                const size_t cur1=(end<plan.size())?plan[end].sample_pos:ns;
-                const double target_uniform=fbr_physical_kbps*1000.0*double(cur1-cur0)/double(SR);
-                const double pred_cur=(sf<fbr_pred_sf_bits.size())?fbr_pred_sf_bits[sf]:target_uniform;
-
-                // Complexity-aware physical schedule.  The already-computed
-                // global FEAR/KKT entropy forecast is used only as a normalized
-                // VBR *shape*: hard superframes are explicitly allowed more
-                // physical bits, easy ones fewer.  This does not re-waterfill
-                // or re-encode coefficients.
-                const double pred_total=std::max(fbr_pred_prefix.empty()?0.0:fbr_pred_prefix.back(),1.0);
-                const double total_phys=fbr_physical_kbps*1000.0*double(ns)/double(SR);
-                const double header_bits=8.0*double(sizeof(vox_beta::Header));
-                const double alloc_phys=std::max(total_phys-header_bits,0.0);
-                const double plan_cur=alloc_phys*pred_cur/pred_total;
-
-                const double target_cur=(1.0-CAUSAL_VBR_BLEND)*target_uniform
-                                      + CAUSAL_VBR_BLEND*plan_cur;
-                // Only deviation from budgets that were actually assigned in
-                // earlier superframes is feedback error.  In particular, an
-                // intentional SF0 startup allocation is never reclassified as
-                // debt against a different retrospective schedule.
-                const double debt=res_actual_packet_bits_cum-fbr_target_bits_cum;
-                const double desired_cur=std::max(0.0,target_cur-debt/CAUSAL_DEBT_H);
-                fbr_target_cur_assigned=target_cur;
-                const double x=(rho*pred_cur-desired_cur)/std::max(rho*S,1.0);
-                shift_log2=CAUSAL_TRUST_OCT*std::tanh(x/CAUSAL_TRUST_OCT);
-            }else{
-                const double debt=res_actual_packet_bits_cum-fbr_target_bits_cum;
-                fbr_target_cur_assigned=fbr_physical_kbps*1000.0*
-                    double(((end<plan.size())?plan[end].sample_pos:ns)-plan[beg].sample_pos)/double(SR);
-                // Frozen R122/C44 controller used by the exact outer-rate path.
-                const double x=debt/std::max(RES_H*rho*S,1.0);
-                shift_log2=RES_A*std::tanh(x/RES_A);
-            }
-            fbr_shift_applied=shift_log2;
-            if(fbr_proj_mode==0){
-                const int shift_sk=int(std::nearbyint(16.0*shift_log2));
-                for(size_t fi=beg;fi<end;++fi) for(int b=0;b<ERB_BANDS;++b){
-                    const size_t ci=fi*ERB_BANDS+b;
-                    delta_scale[ci]=uint16_t(std::clamp(int(delta_scale[ci])+shift_sk,0,30*16));
-                }
-                for(int b=0;b<ERB_BANDS;++b) fbr_prev_band_shift[b]=shift_log2;
-            }else{
-                // Required first-order entropy reduction in bits.
-                const double C=shift_log2*S;
-                const size_t nfcur=end-beg;
-                std::vector<double> avec(nfcur*ERB_BANDS), wvec(nfcur*ERB_BANDS), zvec(nfcur*ERB_BANDS);
-                for(size_t lf=0;lf<nfcur;++lf){
-                    const size_t fi=beg+lf;
-                    for(int b=0;b<ERB_BANDS;++b){
-                        const size_t ci=fi*ERB_BANDS+b, k=lf*ERB_BANDS+b;
-                        avec[k]=fbr_cell_slope[ci];
-                        if(fbr_proj_mode==2 || fbr_proj_mode==4) wvec[k]=fbr_cell_w_rd[ci];
-                        else if(fbr_proj_mode==3 || fbr_proj_mode==5) wvec[k]=fbr_cell_w_mask[ci];
-                        else if(fbr_proj_mode==6 || fbr_proj_mode==7) wvec[k]=std::sqrt(fbr_cell_w_rd[ci]*fbr_cell_w_mask[ci]);
-                        else wvec[k]=1.0;
-                    }
-                }
-                if(fbr_proj_mode<=3 || fbr_proj_mode==6 || (fbr_proj_mode>=8 && fbr_proj_mode<=11)){
-                    // min sum_i w_i s_i^2  s.t. sum_i a_i s_i = C
-                    double den=0.0;
-                    for(size_t k=0;k<avec.size();++k) den += avec[k]*avec[k]/std::max(wvec[k],1e-30);
-                    const double lam=C/std::max(den,1e-30);
-                    for(size_t k=0;k<avec.size();++k) zvec[k]=lam*avec[k]/std::max(wvec[k],1e-30);
-                    if(fbr_proj_mode>=8 && fbr_proj_mode<=11){
-                        const double th=(fbr_proj_mode==11) ? 0.70 : 0.25*double(fbr_proj_mode-7);
-                        for(size_t k=0;k<zvec.size();++k) zvec[k]=(1.0-th)*shift_log2 + th*zvec[k];
-                    }
-                }else{
-                    // Whole-superframe quadratic time-frequency field. For each
-                    // ERB solve the exact tridiagonal system generated by
-                    //   sum w s^2 + sum sqrt(w_t w_{t-1})(s_t-s_{t-1})^2
-                    // with the previous superframe band state as the boundary.
-                    // One global Lagrange multiplier then enforces the bit target.
-                    std::vector<double> y(avec.size(),0.0);
-                    double aden=0.0, abase=0.0;
-                    for(int b=0;b<ERB_BANDS;++b){
-                        const size_t n=nfcur;
-                        std::vector<double> lo(n),di(n),hi(n),rhsA(n),rhsP(n);
-                        for(size_t t=0;t<n;++t){
-                            const size_t k=t*ERB_BANDS+b;
-                            const double w=std::max(wvec[k],1e-30);
-                            di[t]=w; rhsA[t]=avec[k]; rhsP[t]=0.0;
-                            if(t>0){const double v=std::sqrt(w*std::max(wvec[(t-1)*ERB_BANDS+b],1e-30)); lo[t]=-v; di[t]+=v;}
-                            if(t+1<n){const double v=std::sqrt(w*std::max(wvec[(t+1)*ERB_BANDS+b],1e-30)); hi[t]=-v; di[t]+=v;}
-                        }
-                        // Previous-SF boundary is another temporal edge.
-                        if(n){ const double v=std::max(wvec[b],1e-30); di[0]+=v; rhsP[0]=v*fbr_prev_band_shift[b]; }
-                        auto solveTri=[&](std::vector<double> rhs){
-                            std::vector<double> c=hi,d=di;
-                            for(size_t i=1;i<n;++i){const double m=lo[i]/std::max(d[i-1],1e-30);d[i]-=m*c[i-1];rhs[i]-=m*rhs[i-1];}
-                            if(n){rhs[n-1]/=std::max(d[n-1],1e-30);for(size_t ii=n-1;ii-->0;)rhs[ii]=(rhs[ii]-c[ii]*rhs[ii+1])/std::max(d[ii],1e-30);}
-                            return rhs;
-                        };
-                        const auto ya=solveTri(rhsA);
-                        const auto yp=solveTri(rhsP);
-                        for(size_t t=0;t<n;++t){const size_t k=t*ERB_BANDS+b;y[k]=ya[t];zvec[k]=yp[t];abase+=avec[k]*yp[t];aden+=avec[k]*ya[t];}
-                    }
-                    const double lam=(C-abase)/std::max(aden,1e-30);
-                    for(size_t k=0;k<zvec.size();++k) zvec[k]+=lam*y[k];
-                }
-                // Same continuous trust region as R127, now cell-local.
-                std::array<double,ERB_BANDS> bsum{}; std::array<double,ERB_BANDS> bdim{};
-                for(size_t lf=0;lf<nfcur;++lf){
-                    const size_t fi=beg+lf;
-                    for(int b=0;b<ERB_BANDS;++b){
-                        const size_t k=lf*ERB_BANDS+b,ci=fi*ERB_BANDS+b;
-                        const double sh=CAUSAL_TRUST_OCT*std::tanh(zvec[k]/CAUSAL_TRUST_OCT);
-                        const int sk=int(std::nearbyint(16.0*sh));
-                        delta_scale[ci]=uint16_t(std::clamp(int(delta_scale[ci])+sk,0,30*16));
-                        const double d=double(cells[ci].dim);bsum[b]+=d*sh;bdim[b]+=d;
-                    }
-                }
-                for(int b=0;b<ERB_BANDS;++b) fbr_prev_band_shift[b]=bsum[b]/std::max(bdim[b],1.0);
-            }
-        }
         // Normative step grid: round the FEAR/FBR step code to the nearest
-        // SCALE_GRID multiple (log-domain rounding) before it is transmitted.
+        // SCALE_GRID multiple (log-domain rounding) before it is transmitted. (The causal superframe rate feedback that
+        // moved the codes here is off in the product since v0.52; the exact-rate loop of main.cpp sets the file rate.)
         for(size_t fi=beg;fi<end;++fi)for(int b=0;b<ERB_BANDS;++b){
             constexpr int G=vox_beta::SCALE_GRID; const size_t ci=fi*ERB_BANDS+size_t(b);
             delta_scale[ci]=uint16_t(std::clamp(((int(delta_scale[ci])+G/2)/G)*G,0,(480/G)*G));
         }
         vox_beta::SuperframePacket vp;
-        if(vox){ vp.h.frame_count=uint16_t(end-beg); vp.side.reserve(end-beg); vp.block_hi.assign((((end-beg)+7u)>>3)*(vox->var_overlap()?2u:1u),0u); }
+        if(vox){ vp.h.frame_count=uint16_t(end-beg); }
         // Fixed superframe geometry: keep decision scratch on the stack and avoid
         // six heap allocations per superframe. Only indices [0,end-beg) are used.
         std::array<SfcFrameDecision,MODEL_SUPERFRAME> sf_sfc{};
         std::array<std::array<uint8_t,lx_sfc::SFC_BANDS>,MODEL_SUPERFRAME> sf_ac_on{}, sf_ac_gain{};
         std::array<std::array<uint8_t,ERB_BANDS>,MODEL_SUPERFRAME> sf_sgc_on{}, sf_sgc_q{};
-        std::array<std::array<uint32_t,11>,CLASS_TUPLE_CTX> hClass{};
-        std::array<std::array<uint32_t,MAG_ALPHA>,MAG_CTX> hMag{};
         std::array<uint32_t,256> hScaleLo{},hLrScale{};
-        size_t nClass=0,nMag=0,nScale=0,nLrScale=0,raw_hi_bytes=0,raw_scale_bytes=0,raw_lr_scale_bytes=0;
-        std::vector<uint8_t> bw64_index_payload;
-        lx_bwcc::Encoder& bw_enc=bw_enc_store; bw_enc.clear();   // buffer capacity persists across superframes
-        uint32_t bw64_index_count=0;
+        size_t nScale=0,nLrScale=0,raw_scale_bytes=0,raw_lr_scale_bytes=0;
+        std::vector<uint8_t> tile_payload;
+        lx_tcq::Encoder& tile_enc=tile_enc_store; tile_enc.clear();   // buffer capacity persists across superframes
+        uint32_t tile_frames=0;
 
         // Decoder-known scale surface first: exact integer predictor, no reference.
         for(size_t fi=beg;fi<end;++fi){
@@ -1150,7 +755,6 @@
             // transform coefficients in-place; do not materialize the obsolete
             // legacy TNS scratch spectra here.
             const float*qLsrc=l; const float*qRsrc=r;
-            const bool indep_lr_hot=indep_lr_cfg()!=0;
             const auto sfc_guard_exposure=sfc_diffuse_exposure;
             const double base_delta=quant_base_delta;
             alignas(64) std::array<float,ERB_BANDS> band_delta{};
@@ -1162,38 +766,33 @@
             }
 
             double frame_error_energy=0.0,frame_source_energy=0.0;
-            // v0.41 normative direct-coordinate lattice tiling (quant/bw_tile.hpp).
-            // Only decoder-known direct coordinates enter the Barnes-Wall family
-            // L_6..L_0; SFC/CPM/AC bands never carry lattice coordinates, so
-            // every transmitted vector is a lattice point by construction and
-            // no post-hoc re-projection exists.
-            const auto& bw_edges=edges_for(fr.block);
-            lx_bwtile::Geom bw_geom{bw_edges.data(),fr.k,int(is_start[fi]),uint8_t(0),uint8_t(0),lx_bwtile::cut_bins(fr.k),g_lattice_family,nullptr};
-            bw_geom.mono=lxvoxel_profile::mono();   // v0.57: mono core, S is never coded
-            for(int b=lx_bwtile::HF0;b<ERB_BANDS;++b){
+            // Direct coordinates (quant/tile.hpp): only decoder-known direct coordinates are quantised by the 4-state
+            // TCQ; SFC/AC bands never carry coordinates.
+            const auto& tile_edges=edges_for(fr.block);
+            lx_tile::Geom tile_geom{tile_edges.data(),fr.k,int(is_start[fi]),uint8_t(0),uint8_t(0),lx_tile::cut_bins(fr.k)};
+            tile_geom.mono=lxvoxel_profile::mono();   // v0.57: mono core, S is never coded
+            for(int b=lx_tile::HF0;b<ERB_BANDS;++b){
                 const size_t ci=fi*ERB_BANDS+size_t(b);
                 const bool esc=!(hf_hybrid_profile && lowrate_cutoff) || (hf_escape_mode>0 && lowrate_hf_direct[ci]);
-                if(lx_bwtile::is_cut(bw_geom,b) && esc) bw_geom.esc_mask|=uint8_t(1u<<(b-lx_bwtile::HF0));
+                if(lx_tile::is_cut(tile_geom,b) && esc) tile_geom.esc_mask|=uint8_t(1u<<(b-lx_tile::HF0));
             }
-            alignas(64) std::array<uint8_t,2*K_LONG> bw_tfam{};
-            bw_geom.tfam=bw_tfam.data();
-            alignas(64) std::array<float,K_LONG> bw_inv_a{},bw_inv_b{};
+            alignas(64) std::array<float,K_LONG> tile_inv_a{},tile_inv_b{};
             {
                 const int istart=int(is_start[fi]);
                 for(int b=0;b<ERB_BANDS;++b){
-                    const int lo=bw_edges[b],hi=bw_edges[b+1];
+                    const int lo=tile_edges[b],hi=tile_edges[b+1];
                     const float d=band_delta[b];
-                    const float g=(!smode && indep_lr_hot && b<istart)?lr_gain[fi][b]:1.f;
+                    const float g=(!smode && b<istart)?lr_gain[fi][b]:1.f;
                     const float da=d*g,db=d/g;
-                    for(int i=lo;i<hi;++i){ const float ww=lx_warp_weight(b,i-lo,hi-lo); bw_inv_a[i]=ww/da; bw_inv_b[i]=ww/db; }
+                    for(int i=lo;i<hi;++i){ tile_inv_a[i]=1.f/da; tile_inv_b[i]=1.f/db; }
                 }
             }
             // Normalised source coordinate of bin i (band b) in the quantizer basis.
-            const auto bw_input=[&](int ch,int b,int i)->float{
+            const auto tile_input=[&](int ch,int b,int i)->float{
                 const float L=qLsrc[i],R=qRsrc[i];
-                if(b>=int(is_start[fi])) return ch?0.f:intensity_shape_sample(L,R,is_angle[fi][b],is_src_l[fi][b],is_src_r[fi][b],band_delta[b])*bw_inv_a[i];
-                if(smode) return (ch?(L-R):(L+R))*INV_SQRT2*bw_inv_a[i];
-                return ch?R*bw_inv_b[i]:L*bw_inv_a[i];
+                if(b>=int(is_start[fi])) return ch?0.f:intensity_shape_sample(L,R,is_angle[fi][b],is_src_l[fi][b],is_src_r[fi][b],band_delta[b])*tile_inv_a[i];
+                if(smode) return (ch?(L-R):(L+R))*INV_SQRT2*tile_inv_a[i];
+                return ch?R*tile_inv_b[i]:L*tile_inv_a[i];
             };
             // FEAR-TCQ research: encoder-only distortion weighting.
             static const int fear_tcq_mode=[](){const char* p=::lxvoxel_release_env("LX_FEAR_TCQ");return p?std::atoi(p):0;}();
@@ -1203,7 +802,7 @@
                 double norm=0.,tnorm=0.,dims=0.;
                 std::array<double,ERB_BANDS> lw{};
                 for(int b=0;b<ERB_BANDS;++b){
-                    const double d=bw_edges[b+1]-bw_edges[b];
+                    const double d=tile_edges[b+1]-tile_edges[b];
                     lw[b]=cells[fi*ERB_BANDS+b].loga;
                     if(fear_tcq_mode==2 || fear_tcq_mode==4 || fear_tcq_mode==7) lw[b]+=2.*std::log(double(band_delta[b]));
                     norm+=d*lw[b]; tnorm+=d*std::max(0.f,statFearTonal[fi][b]); dims+=d;
@@ -1215,181 +814,82 @@
                 }
             }
             // Rate table of the current entropy model (constant within the frame).
-            alignas(16) std::array<float,lx_bwcc::TCQ_TAB> tcq_tab;
-            if(g_lattice_family==lx_lattice::TCQ) lx_bwcc::tcq_rate_table(bw_model.bw,tcq_tab.data());
+            alignas(16) std::array<float,lx_tcq::TCQ_TAB> tcq_tab;
+            lx_tcq::tcq_rate_table(tile_model,tcq_tab.data());
             // Quantize segment [b0,b1) of both channels on the current geometry.
-            const auto bw_quantize_segment=[&](int b0,int b1){
-                alignas(64) int16_t bins[K_LONG]; alignas(64) uint8_t bandof[K_LONG];
-                alignas(32) float y[64]; alignas(32) int32_t v[64];
-                if(g_lattice_family==lx_lattice::TCQ){
-                    // Gather both channels, then run the 4-state trellis per channel (the post-SFC
-                    // pass resumes on the common input prefix).  An 8-lane two-channel trellis was
-                    // measured: no gain (the per-coefficient table gathers dominate, not lane count).
-                    static const float lmul=[](){const char*p=::lxvoxel_release_env("LXR_TCQL");return p?float(std::atof(p)):1.f;}();
-                    // v0.46: separate rate price for L/R frames (LXR_TCQL_LR, default = LXR_TCQL). Uncorrelated or hard-panned
-                    // material, which is what L/R frames carry, was measured clearly worse with a rate price at low rates.
-                    static const float lmul_lr=[](){const char*p=::lxvoxel_release_env("LXR_TCQL_LR");return p?float(std::atof(p)):-1.f;}();
-                    const float lam=(fear_tcq_mode==5?1.f:((smode || lmul_lr<0.f)?lmul:lmul_lr))*lx_bwcc::TCQ_LAMBDA;
-                    struct Ch { alignas(64) int16_t bins[K_LONG]; alignas(64) uint8_t band[K_LONG],g[K_LONG],t[K_LONG],p[K_LONG]; alignas(32) float y[K_LONG],w[K_LONG],m[K_LONG],price[K_LONG],pen[K_LONG]; alignas(32) int32_t v[K_LONG]; int n=0,start=0; bool dead=false; };
-                    static thread_local Ch cs[2];
-                    const bool hf=b0>=lx_bwtile::HF0;
-                    for(int ch=0;ch<2;++ch){
-                        Ch& c=cs[ch];
-                        int32_t* q=ch?qB.data():qA.data();
-                        for(int i=bw_edges[b0];i<bw_edges[b1];++i) q[i]=0;
-                        const int n=lx_bwtile::gather(bw_geom,ch,b0,b1,c.bins,c.band); c.n=n; c.start=0;
-                        lx_bwtile::tile_ctx(bw_hist,ch,fr.k,c.bins,c.band,n,c.g,c.t,qA);
-                        for(int p=0;p<n;){ const int N=1<<lx_bwtile::next_m(n-p); for(int t=0;t<N;++t) c.p[p+t]=uint8_t(t<255?t:255); p+=N; }
-                        for(int t=0;t<n;++t) c.y[t]=bw_input(ch,c.band[t],c.bins[t]);
-                        // v0.48 fix, narrowed in v0.49: a band at (or within two octaves of) the coarsest step code in which no
-                        // coefficient reaches half a step carries nothing. A non-zero index there is decoded with an absurd
-                        // amplitude, and the trellis with a rate price sometimes took one to change its state (digital silence at
-                        // 41..88 kbps since v0.45: output up to 400 times full scale). Such bands are forced to zero: input 0
-                        // and a prohibitive penalty on every non-zero candidate. A band at that code that does hold coefficients
-                        // above half a step (a loud noise attack right after silence, mainly at high rates) is coded normally;
-                        // v0.48 silenced those too.
-                        c.dead=false;
-                        { std::array<float,ERB_BANDS> ymax{};
-                          for(int t=0;t<n;++t) ymax[c.band[t]]=std::max(ymax[c.band[t]],std::fabs(c.y[t]));
-                          for(int t=0;t<n;++t){ const bool d=int(delta_scale[fi*ERB_BANDS+size_t(c.band[t])])>=448 && ymax[c.band[t]]<0.5f; c.pen[t]=d?-1.0e9f:0.f; if(d){ c.y[t]=0.f; c.dead=true; } } }
-                        if(fear_tcq_mode && fear_tcq_mode!=6){for(int t=0;t<n;++t){ c.w[t]=ftw[c.band[t]]; c.m[t]=ftm[c.band[t]]; c.price[t]=1.f; }}
-                        if(fear_tcq_mode>=5){
-                            std::array<double,ERB_BANDS> sum{}; std::array<int,ERB_BANDS> count{};
-                            std::array<float,ERB_BANDS> slope{};
-                            for(int t=0;t<n;++t){sum[c.band[t]]+=std::abs(c.y[t]); ++count[c.band[t]];}
-                            double mean=0.;
-                            for(int b=b0;b<b1;++b){slope[b]=lx_bwcc::tcq_laplace_slope(float(sum[b]/std::max(1,count[b])))/lx_bwcc::TCQ_LAMBDA; mean+=count[b]*slope[b];}
-                            // 5 = absolute scalar RD slope; 6/7 = preserve the existing average local price.
-                            const float norm=fear_tcq_mode==5?1.f:float(n/std::max(mean,1e-30));
-                            for(int t=0;t<n;++t) c.price[t]=slope[c.band[t]]*norm;
-                            // research (LXP qtot diagnosis): band-group rate-price multipliers.
-                            // Higher price in a group = more zeros / coarser trellis choices there.
-                            // LX_TCQ_PMID applies to band centres in [LX_TCQ_MID_LO, LX_TCQ_MID_HI),
-                            // LX_TCQ_PHI to [LX_TCQ_MID_HI, LX_TCQ_HI_HI). Encoder-only.
-                            static const float pmid=[](){const char*p=::lxvoxel_release_env("LX_TCQ_PMID");return p?float(std::atof(p)):1.f;}();
-                            static const float phi=[](){const char*p=::lxvoxel_release_env("LX_TCQ_PHI");return p?float(std::atof(p)):1.f;}();
-                            if(pmid!=1.f || phi!=1.f){
-                                static const float flo=[](){const char*p=::lxvoxel_release_env("LX_TCQ_MID_LO");return p?float(std::atof(p)):300.f;}();
-                                static const float fmh=[](){const char*p=::lxvoxel_release_env("LX_TCQ_MID_HI");return p?float(std::atof(p)):4000.f;}();
-                                static const float fhh=[](){const char*p=::lxvoxel_release_env("LX_TCQ_HI_HI");return p?float(std::atof(p)):11000.f;}();
-                                std::array<float,ERB_BANDS> gm{}; double lo=0.;
-                                for(int b=0;b<ERB_BANDS;++b){ const double w=double(LX_ERB_WIDTH_2048[b]); const double fcb=(lo+0.5*w)*(24000.0/2048.0); lo+=w;
-                                    gm[b]=(fcb>=flo && fcb<fmh)?pmid:((fcb>=fmh && fcb<fhh)?phi:1.f); }
-                                for(int t=0;t<n;++t) c.price[t]*=gm[c.band[t]];
-                            }
-                            // research (LXP stereo diagnosis): rate price of the side channel in M/S frames.
-                            // <1 keeps small side coefficients alive instead of zeroing them (L/R level
-                            // balance of panned sources); IS bands are untouched (ch B is zero there).
-                            static const float pside=[](){const char*p=::lxvoxel_release_env("LX_TCQ_PSIDE");return p?float(std::atof(p)):1.f;}();
-                            if(pside!=1.f && ch==1 && smode){ for(int t=0;t<n;++t) c.price[t]*=pside; }
-                        }
-                        if(hf){
-                            TcqHfCache& hc=tcq_hf[size_t(ch)];
-                            if(hc.frame==fi && !fear_tcq_mode){   // second pass of this frame: longest identical input prefix
-                                const int m=std::min(n,hc.n); int st=0;
-                                while(st<m && c.y[st]==hc.y[size_t(st)] && c.g[st]==hc.g[size_t(st)] && c.t[st]==hc.t[size_t(st)] && c.p[st]==hc.p[size_t(st)]) ++st;
-                                c.start=st;
-                            }
-                            std::copy(c.y,c.y+n,hc.y.begin()); std::copy(c.g,c.g+n,hc.g.begin()); std::copy(c.t,c.t+n,hc.t.begin()); std::copy(c.p,c.p+n,hc.p.begin());
-                            hc.n=n; hc.frame=fi;
-                        }
-                    }
-                    lx_bwcc::TcqTrace& t0=tcq_tr[hf?1:0]; lx_bwcc::TcqTrace& t1=tcq_tr[hf?2:3];
-                    {
-                        const auto solve=[&](Ch& c,lx_bwcc::TcqTrace& trace){
-                            if(c.n<=0) return;
-                            if(c.dead && (fear_tcq_mode==0 || fear_tcq_mode==6)){   // dead bands present: trellis with the penalty
-                                if(!fear_tcq_mode) for(int t=0;t<c.n;++t) c.price[t]=1.f;
-                                lx_bwcc::g_tcq_eta=c.pen;
-                                lx_bwcc::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
-                                lx_bwcc::g_tcq_eta=nullptr;
-                                return;
-                            }
-                            if(!fear_tcq_mode) lx_bwcc::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start);
-                            else if(fear_tcq_mode==6){
-                                // research: energy-aware trellis (low-rate hole suppression).
-                                //  LX_TCQ_ETA      base reward eta (J -= eta*v^2), 0 = off (release)
-                                //  LX_TCQ_ETA_MODE 0 constant | 1 background-weighted: eta_b = eta*min(1,(thr/mean|y|_b)^pw)
-                                //  LX_TCQ_ETA_THR  mean |y| (half-step units) below which a band counts as hole-prone
-                                //  LX_TCQ_ETA_FLO/FHI  band-centre frequency window
-                                static const float eta0=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA");return p?float(std::atof(p)):0.f;}();
-                                static const float zp0=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ZPEN");return p?float(std::atof(p)):0.f;}();
-                                if(eta0!=0.f || zp0!=0.f){
-                                    static const int emode=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA_MODE");return p?std::atoi(p):0;}();
-                                    static const float ethr=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA_THR");return p?float(std::atof(p)):2.f;}();
-                                    static const float epw=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA_PW");return p?float(std::atof(p)):1.f;}();
-                                    static const float eflo=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA_FLO");return p?float(std::atof(p)):0.f;}();
-                                    static const float efhi=[](){const char*p=::lxvoxel_release_env("LX_TCQ_ETA_FHI");return p?float(std::atof(p)):24000.f;}();
-                                    static const std::array<float,ERB_BANDS> fcen=[](){ std::array<float,ERB_BANDS> f{}; double lo=0.;
-                                        for(int b=0;b<ERB_BANDS;++b){ const double w=double(LX_ERB_WIDTH_2048[b]); f[b]=float((lo+0.5*w)*(24000.0/2048.0)); lo+=w; } return f; }();
-                                    thread_local std::vector<float> eta; eta.assign(size_t(c.n),0.f);
-                                    std::array<double,ERB_BANDS> sa{}; std::array<int,ERB_BANDS> cn{};
-                                    for(int t=0;t<c.n;++t){ sa[c.band[t]]+=std::abs(c.y[t]); ++cn[c.band[t]]; }
-                                    std::array<float,ERB_BANDS> eb{};
-                                    for(int b=0;b<ERB_BANDS;++b){
-                                        if(!cn[b] || fcen[b]<eflo || fcen[b]>=efhi){ eb[b]=0.f; continue; }
-                                        const double m=sa[b]/cn[b];
-                                        eb[b]=emode==1? float(eta0*std::min(1.0,std::pow(double(ethr)/std::max(m,1e-6),double(epw)))) : eta0;
-                                    }
-                                    for(int t=0;t<c.n;++t) eta[size_t(t)]=std::min(eb[c.band[t]],0.95f);
-                                    // zero penalty uses the same band weighting, scaled by zp0/eta0 (or eta0:=1 shape if eta off)
-                                    thread_local std::vector<float> zpv; zpv.assign(size_t(c.n),0.f);
-                                    if(zp0!=0.f){ for(int b=0;b<ERB_BANDS;++b){ if(!cn[b] || fcen[b]<eflo || fcen[b]>=efhi){ eb[b]=0.f; continue; }
-                                            const double m=sa[b]/cn[b]; eb[b]=emode==1? float(zp0*std::min(1.0,std::pow(double(ethr)/std::max(m,1e-6),double(epw)))) : zp0; }
-                                        for(int t=0;t<c.n;++t) zpv[size_t(t)]=eb[c.band[t]]; lx_bwcc::g_tcq_zpen=zpv.data(); }
-                                    if(eta0!=0.f){ for(int t=0;t<c.n;++t) (void)0; }
-                                    lx_bwcc::g_tcq_eta=eta0!=0.f?eta.data():nullptr;
-                                    lx_bwcc::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
-                                    lx_bwcc::g_tcq_eta=nullptr; lx_bwcc::g_tcq_zpen=nullptr;
-                                } else lx_bwcc::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.price);
-                            }
-                            else lx_bwcc::tcq_quantize_fear(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.w,c.m,c.price);
-                        };
-                        solve(cs[0],t0); solve(cs[1],t1);
-                    }
-                    for(int ch=0;ch<2;++ch){ int32_t* q=ch?qB.data():qA.data(); const Ch& c=cs[ch]; for(int t=0;t<c.n;++t) q[c.bins[t]]=c.v[t]; }
-                    return;
-                }
+            const auto tile_quantize_segment=[&](int b0,int b1){
+                // Gather both channels, then run the 4-state trellis per channel (the post-SFC
+                // pass resumes on the common input prefix).  An 8-lane two-channel trellis was
+                // measured: no gain (the per-coefficient table gathers dominate, not lane count).
+                static const float lmul=[](){const char*p=::lxvoxel_release_env("LXR_TCQL");return p?float(std::atof(p)):1.f;}();
+                // v0.46: separate rate price for L/R frames (LXR_TCQL_LR, default = LXR_TCQL). Uncorrelated or hard-panned
+                // material, which is what L/R frames carry, was measured clearly worse with a rate price at low rates.
+                static const float lmul_lr=[](){const char*p=::lxvoxel_release_env("LXR_TCQL_LR");return p?float(std::atof(p)):-1.f;}();
+                const float lam=(fear_tcq_mode==5?1.f:((smode || lmul_lr<0.f)?lmul:lmul_lr))*lx_tcq::TCQ_LAMBDA;
+                struct Ch { alignas(64) int16_t bins[K_LONG]; alignas(64) uint8_t band[K_LONG],g[K_LONG],t[K_LONG],p[K_LONG]; alignas(32) float y[K_LONG],w[K_LONG],m[K_LONG],price[K_LONG],pen[K_LONG]; alignas(32) int32_t v[K_LONG]; int n=0,start=0; bool dead=false; };
+                static thread_local Ch cs[2];
+                const bool hf=b0>=lx_tile::HF0;
                 for(int ch=0;ch<2;++ch){
+                    Ch& c=cs[ch];
                     int32_t* q=ch?qB.data():qA.data();
-                    for(int i=bw_edges[b0];i<bw_edges[b1];++i) q[i]=0;
-                    const int n=lx_bwtile::gather(bw_geom,ch,b0,b1,bins,bandof);
-                    for(int p=0;p<n;){
-                        const int m=lx_bwtile::next_m(n-p),N=1<<m;
-                        for(int t=0;t<N;++t) y[t]=bw_input(ch,bandof[p+t],bins[p+t]);
-                        // Encoder-only soft threshold |y| -> max(|y|-delta,0) before the lattice
-                        // search; delta in units of the equal-density scalar step det(L)^(1/N).
-                        // delta = 0.05 is fitted to Zimtohrli on full songs (BW: -5.4 %,
-                        // D: -1 % on the 5-song subset); not part of the bitstream.
-                        static const bool union_on=[](){const char*p=::lxvoxel_release_env("LXR_UNION");return !p || std::atoi(p)!=0;}();
-                        static const float dz_rel=[](){const char*p=::lxvoxel_release_env("LXR_DZREL");return p?float(std::atof(p)):0.05f;}();
-                        alignas(32) float y0[64]; std::memcpy(y0,y,sizeof(float)*size_t(N));
-                        { const float dz=dz_rel*float(std::exp2(-lx_lattice::equal_volume_log2(g_lattice_family)));
-                          for(int t=0;t<N;++t){ const float a=std::fabs(y[t])-dz; y[t]=a>0.f?std::copysign(a,y[t]):0.f; } }
-                        if(g_lattice_family==lx_lattice::PL){
-                            // AAC/MP3 power-law quantiser on the unthresholded input
-                            for(int t=0;t<N;++t){ static const float plo=[](){const char*p=::lxvoxel_release_env("LXR_PLOFS");return p?float(std::atof(p)):0.4054f;}(); const int32_t qi=int32_t(std::pow(std::fabs(y0[t]),0.75f)+plo); v[t]=lx_lattice::pl_rec(y0[t]<0.f?-qi:qi); }
-                        }else if(!lx_bwq::quant_family(y,m,g_lattice_family,v)) throw std::runtime_error("BW lattice search failed");
-                        bw_tfam[size_t(ch*K_LONG+bins[p])]=0;
-                        if(lx_bwtile::has_union(bw_geom,m) && union_on){
-                            // Union codebook L_m u 2D_N: nearest point of the union (the tile flag
-                            // tells the decoder which lattice).  Dense, high-resolution tiles land
-                            // on L_m (granular gain); sparse tiles land on 2D_N, which has no
-                            // min-norm-2^(m/2) pattern errors on near-zero coordinates.
-                            alignas(32) float h[64]; alignas(32) int32_t c2[64];
-                            for(int t=0;t<N;++t) h[t]=y[t]*0.5f;
-                            if(lx_bwtile::alt_family()==lx_lattice::Z){ for(int t=0;t<N;++t) c2[t]=2*int32_t(std::nearbyint(h[t])); }
-                            else { lx_bwq::dn_nearest(h,N,c2); for(int t=0;t<N;++t) c2[t]*=2; }
-                            float d1=0.f,d2=0.f; for(int t=0;t<N;++t){ const float e1=y0[t]-float(v[t]),e2=y0[t]-float(c2[t]); d1+=e1*e1; d2+=e2*e2; }
-                            if(d2<d1){ std::memcpy(v,c2,sizeof(int32_t)*size_t(N)); for(int t=0;t<N;++t) bw_tfam[size_t(ch*K_LONG+bins[p+t])]=1; }
+                    for(int i=tile_edges[b0];i<tile_edges[b1];++i) q[i]=0;
+                    const int n=lx_tile::gather(tile_geom,ch,b0,b1,c.bins,c.band); c.n=n; c.start=0;
+                    lx_tile::tile_ctx(tile_hist,ch,fr.k,c.bins,c.band,n,c.g,c.t);
+                    for(int p=0;p<n;){ const int N=1<<lx_tile::next_m(n-p); for(int t=0;t<N;++t) c.p[p+t]=uint8_t(t<255?t:255); p+=N; }
+                    for(int t=0;t<n;++t) c.y[t]=tile_input(ch,c.band[t],c.bins[t]);
+                    // v0.48 fix, narrowed in v0.49: a band at (or within two octaves of) the coarsest step code in which no
+                    // coefficient reaches half a step carries nothing. A non-zero index there is decoded with an absurd
+                    // amplitude, and the trellis with a rate price sometimes took one to change its state (digital silence at
+                    // 41..88 kbps since v0.45: output up to 400 times full scale). Such bands are forced to zero: input 0
+                    // and a prohibitive penalty on every non-zero candidate. A band at that code that does hold coefficients
+                    // above half a step (a loud noise attack right after silence, mainly at high rates) is coded normally;
+                    // v0.48 silenced those too.
+                    c.dead=false;
+                    { std::array<float,ERB_BANDS> ymax{};
+                      for(int t=0;t<n;++t) ymax[c.band[t]]=std::max(ymax[c.band[t]],std::fabs(c.y[t]));
+                      for(int t=0;t<n;++t){ const bool d=int(delta_scale[fi*ERB_BANDS+size_t(c.band[t])])>=448 && ymax[c.band[t]]<0.5f; c.pen[t]=d?-1.0e9f:0.f; if(d){ c.y[t]=0.f; c.dead=true; } } }
+                    if(fear_tcq_mode && fear_tcq_mode!=6){for(int t=0;t<n;++t){ c.w[t]=ftw[c.band[t]]; c.m[t]=ftm[c.band[t]]; c.price[t]=1.f; }}
+                    if(fear_tcq_mode>=5){
+                        std::array<double,ERB_BANDS> sum{}; std::array<int,ERB_BANDS> count{};
+                        std::array<float,ERB_BANDS> slope{};
+                        for(int t=0;t<n;++t){sum[c.band[t]]+=std::abs(c.y[t]); ++count[c.band[t]];}
+                        double mean=0.;
+                        for(int b=b0;b<b1;++b){slope[b]=lx_tcq::tcq_laplace_slope(float(sum[b]/std::max(1,count[b])))/lx_tcq::TCQ_LAMBDA; mean+=count[b]*slope[b];}
+                        // 5 = absolute scalar RD slope; 6/7 = preserve the existing average local price.
+                        const float norm=fear_tcq_mode==5?1.f:float(n/std::max(mean,1e-30));
+                        for(int t=0;t<n;++t) c.price[t]=slope[c.band[t]]*norm;
+                    }
+                    if(hf){
+                        TcqHfCache& hc=tcq_hf[size_t(ch)];
+                        if(hc.frame==fi && !fear_tcq_mode){   // second pass of this frame: longest identical input prefix
+                            const int m=std::min(n,hc.n); int st=0;
+                            while(st<m && c.y[st]==hc.y[size_t(st)] && c.g[st]==hc.g[size_t(st)] && c.t[st]==hc.t[size_t(st)] && c.p[st]==hc.p[size_t(st)]) ++st;
+                            c.start=st;
                         }
-                        for(int t=0;t<N;++t) q[bins[p+t]]=v[t];
-                        p+=N;
+                        std::copy(c.y,c.y+n,hc.y.begin()); std::copy(c.g,c.g+n,hc.g.begin()); std::copy(c.t,c.t+n,hc.t.begin()); std::copy(c.p,c.p+n,hc.p.begin());
+                        hc.n=n; hc.frame=fi;
                     }
                 }
-                for(int i=bw_edges[ERB_BANDS];i<fr.k;++i){qA[i]=0;qB[i]=0;}
+                lx_tcq::TcqTrace& t0=tcq_tr[hf?1:0]; lx_tcq::TcqTrace& t1=tcq_tr[hf?2:3];
+                {
+                    const auto solve=[&](Ch& c,lx_tcq::TcqTrace& trace){
+                        if(c.n<=0) return;
+                        if(c.dead && (fear_tcq_mode==0 || fear_tcq_mode==6)){   // dead bands present: trellis with the penalty
+                            if(!fear_tcq_mode) for(int t=0;t<c.n;++t) c.price[t]=1.f;
+                            lx_tcq::g_tcq_eta=c.pen;
+                            lx_tcq::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
+                            lx_tcq::g_tcq_eta=nullptr;
+                            return;
+                        }
+                        if(!fear_tcq_mode) lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start);
+                        else if(fear_tcq_mode==6) lx_tcq::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.price);
+                        else lx_tcq::tcq_quantize_fear(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.w,c.m,c.price);
+                    };
+                    solve(cs[0],t0); solve(cs[1],t1);
+                }
+                for(int ch=0;ch<2;++ch){ int32_t* q=ch?qB.data():qA.data(); const Ch& c=cs[ch]; for(int t=0;t<c.n;++t) q[c.bins[t]]=c.v[t]; }
             };
-            { int sg[ERB_BANDS][2]; const int ns=lx_bwtile::segments(bw_geom,sg); for(int si=0;si<ns;++si) bw_quantize_segment(sg[si][0],sg[si][1]); }
+            { int sg[ERB_BANDS][2]; const int ns=lx_tile::segments(sg); for(int si=0;si<ns;++si) tile_quantize_segment(sg[si][0],sg[si][1]); }
 
             // SFC/FEAR decision.  First materialize the decoder-faithful
             // baseline spectrum once.  SFC is then evaluated only in the top
@@ -1405,14 +905,13 @@
                     if(b>=int(is_start[fi])){
                         const auto axis=intensity_axis_f(is_angle[fi][b]);
                         const float ct=axis.cosine,st=axis.sine;
-                        for(int i=lo;i<hi;++i){const float ww=lx_warp_weight(b,i-lo,hi-lo);const float z=float(qA[i])*(delta*lx_lattice::rec_scale(g_lattice_family)/ww);decL[i]=ct*z;decR[i]=st*z;}
+                        for(int i=lo;i<hi;++i){const float z=float(qA[i])*delta;decL[i]=ct*z;decR[i]=st*z;}
                     }else{
-                        const bool refine=!indep_lr_hot && psq_enabled_hot && psq_detector_hot>=10 && bool(psq_mode[fi][b]);
-                        const bool bms=indep_lr_hot?smode:(psq_enabled_hot?((psq_detector_hot>=10)?(refine?true:smode):bool(psq_mode[fi][b])):smode);
-                        const float pg=indep_lr_hot?(bms?1.0f:lr_gain[fi][b]):(psq_enabled_hot?((psq_detector_hot>=10)?(refine?psq_side_gain(b):1.0f):(bms?psq_side_gain(b):1.0f)):1.0f);
-                        const float dA=delta*pg*lx_lattice::rec_scale(g_lattice_family),dB=delta/pg*lx_lattice::rec_scale(g_lattice_family);
+                        const bool bms=smode;
+                        const float pg=bms?1.0f:lr_gain[fi][b];
+                        const float dA=delta*pg,dB=delta/pg;
                         for(int i=lo;i<hi;++i){
-                            const float ww=lx_warp_weight(b,i-lo,hi-lo); const float a=float(qA[i])*(dA/ww), bb=float(qB[i])*(dB/ww);
+                            const float a=float(qA[i])*dA, bb=float(qB[i])*dB;
                             if(!bms){decL[i]=a;decR[i]=bb;}
                             else{decL[i]=(a+bb)*INV_SQRT2;decR[i]=(a-bb)*INV_SQRT2;}
                         }
@@ -1830,9 +1329,9 @@
             // geometry and refresh its decoder-faithful baseline.  The low
             // segment [0,HF0) and its SGC rotation are untouched.
             if(best_mask){
-                bw_geom.sfc_mask=best_mask;
-                { int sg[ERB_BANDS][2]; const int ns=lx_bwtile::segments(bw_geom,sg); for(int si=0;si<ns;++si) if(sg[si][0]>=lx_bwtile::HF0) bw_quantize_segment(sg[si][0],sg[si][1]); }
-                switch(fr.block){case BlockSize::Long2048:decode_q_baseline(eL,lx_bwtile::HF0);break;case BlockSize::Medium1024:decode_q_baseline(e1024,lx_bwtile::HF0);break;case BlockSize::Short512:decode_q_baseline(eS,lx_bwtile::HF0);break;case BlockSize::Micro256:decode_q_baseline(e256,lx_bwtile::HF0);break;}
+                tile_geom.sfc_mask=best_mask;
+                { int sg[ERB_BANDS][2]; const int ns=lx_tile::segments(sg); for(int si=0;si<ns;++si) if(sg[si][0]>=lx_tile::HF0) tile_quantize_segment(sg[si][0],sg[si][1]); }
+                switch(fr.block){case BlockSize::Long2048:decode_q_baseline(eL,lx_tile::HF0);break;case BlockSize::Medium1024:decode_q_baseline(e1024,lx_tile::HF0);break;case BlockSize::Short512:decode_q_baseline(eS,lx_tile::HF0);break;case BlockSize::Micro256:decode_q_baseline(e256,lx_tile::HF0);break;}
             }
             tmpL=decL; tmpR=decR;
             auto apply_sfc=[&](const auto& erb_dec){
@@ -2161,33 +1660,6 @@
                 switch(fr.block){case BlockSize::Long2048:apply_ac(eL);break;case BlockSize::Medium1024:apply_ac(e1024);break;case BlockSize::Short512:apply_ac(eS);break;case BlockSize::Micro256:apply_ac(e256);break;}
             }
 
-            // Encoder-side gain bookkeeping exists solely for optional recon PCM.
-            // The bitstream decoder derives the same gain from q, so normal encoding
-            // skips this complete per-band q-vector scan.
-            if(recon){
-                auto& dgL=recon_direct_gain_l[fi]; auto& dgR=recon_direct_gain_r[fi];
-                const auto& ed=edges_for(fr.block);
-                for(int b=0;b<ERB_BANDS;++b){
-                    if(b>=lx_sfc::SFC_FIRST_BAND){
-                        const int j=b-lx_sfc::SFC_FIRST_BAND;
-                        if((fd.mask&(1u<<j)) || sf_ac_on[fi-beg][j]) continue;
-                    }
-                    if(g_lattice_family==lx_lattice::TCQ){ dgL[b]=1.f; dgR[b]=1.f; continue; }
-                    const int lo=ed[b],hi=ed[b+1];
-                    const int nch=(b>=int(is_start[fi]))?1:2;
-                    const int sk=int(delta_scale[fi*ERB_BANDS+b]);
-                    const float delta=delta_code_f[std::clamp(sk,0,480)];
-                    if(!smode && nch==2){
-                        const float g=lr_gain[fi][b];
-                        dgL[b]=lx_conditional_gain::conditional_dn_gain(qA.data()+lo,nullptr,hi-lo,1,b,delta*g);
-                        dgR[b]=lx_conditional_gain::conditional_dn_gain(qB.data()+lo,nullptr,hi-lo,1,b,delta/g);
-                    }else{
-                        const float gg=lx_conditional_gain::conditional_dn_gain(qA.data()+lo,qB.data()+lo,hi-lo,nch,b,delta);
-                        dgL[b]=gg;dgR[b]=gg;
-                    }
-                }
-            }
-
             // Replace quantizer bookkeeping by the actual final reconstruction
             // error, including formed bands, so reported MSE/SNR are real.
             frame_error_energy=0.0; frame_source_energy=0.0;
@@ -2211,104 +1683,14 @@
             {
             // v0.41: coset-constrained coordinate coding of the direct tiles.
             {
-                const lx_bwtile::Cpm cpm{};   // off: the encoder codes no CPM line (v0.51)
                 // v0.48 fix: clear the coordinates above the coded range. They kept the values of an earlier, longer block,
                 // while the decoder has zeros there; the temporal context of the last coded bin reads one of them when the
                 // top band is coded directly in a 768 / 512 / 384 block, and the streams ran apart (present since v0.44).
                 std::fill(qA.begin()+int(fr.coded_bins),qA.begin()+int(fr.k),0); std::fill(qB.begin()+int(fr.coded_bins),qB.begin()+int(fr.k),0);
-                { static FILE* qd=[](){const char*p=std::getenv("LX_DUMP_QE");return p?std::fopen(p,"wb"):nullptr;}();   // research: same layout as the decoder's LX_DUMP_Q
-                  if(qd){ int32_t h[6]={int32_t(fr.k),bw_geom.cut,bw_geom.istart,int32_t(bw_geom.sfc_mask),int32_t(bw_geom.esc_mask),int32_t(cpm.on)}; std::fwrite(h,4,6,qd);
-                    std::fwrite(bw_geom.edge,4,size_t(lx_bwtile::BANDS+1),qd); std::fwrite(qA.data(),4,size_t(fr.k),qd); std::fwrite(qB.data(),4,size_t(fr.k),qd); std::fflush(qd);} }
-#ifdef LXVOXEL_RESEARCH_ENV
-                { static FILE* fd=[](){const char*p=std::getenv("LX_DUMP_FR");return p?std::fopen(p,"w"):nullptr;}();   // research: step code and non-zero count per band
-                  if(fd){ const auto& ed=edges_for(fr.block); std::fprintf(fd,"F %zu pos %zu k %d mode %d cut %d is %d |",fi,size_t(fr.sample_pos),int(fr.k),int(modes[fi]),int(bw_geom.cut),int(bw_geom.istart));
-                    for(int b=0;b<ERB_BANDS;++b){ int nz=0; for(int i=ed[b];i<ed[b+1];++i){ nz+=(qA[size_t(i)]!=0)+(qB[size_t(i)]!=0); } std::fprintf(fd," %d:%d/%d",int(delta_scale[fi*ERB_BANDS+size_t(b)]),nz,2*(ed[b+1]-ed[b])); }
-                    std::fprintf(fd,"\n"); } }
-#endif
-                if(!lx_bwtile::encode_frame(bw_enc,bw_model,bw_hist,bw_geom,qA,qB,cpm))
-                    throw std::runtime_error("BW tile is not a lattice point");
-                ++bw64_index_count;
+                if(!lx_tile::encode_frame(tile_enc,tile_model,tile_hist,tile_geom,qA,qB))
+                    throw std::runtime_error("TCQ coordinate is off its trellis grid");
+                ++tile_frames;
             }
-            /* obsolete coordinate tokenization replaced by BW64 indices */
-            auto tokenize_bands=[&](const auto& erb_dec){
-                for(int b=0;b<ERB_BANDS;++b){
-                    const uint8_t fctx=uint8_t(b>>1);
-                    const int lo=erb_dec.edge[b],hi=erb_dec.edge[b+1];
-                    const int nch=(b>=int(is_start[fi]))?1:2;
-                    for(int ch=0;ch<nch;++ch){
-                        const int32_t* x=ch?qB.data():qA.data();
-                        uint8_t ps=0;
-                        if(magpred_prev_valid[ch][b] && magpred_prev_nz[ch][b]){
-                            const uint64_t q1=magpred_prev_q1[ch][b];
-                            const uint64_t nz=magpred_prev_nz[ch][b];
-                            ps = uint8_t(1u + uint32_t(q1 >= 2u*nz) + uint32_t(q1 >= 4u*nz));
-                        }
-                        const uint8_t mbase=uint8_t(unsigned(MAG_CTX_MAP[b])*MAG_PRED_STATES + ps);
-                        uint64_t cur_q1=0; uint32_t cur_nz=0;
-                        uint8_t prev_count=0;
-                        uint8_t prev_mag_state=0;
-                        for(int i=lo;i<hi;){
-                            // Native BW64 grammar: symbols 10 and 9 encode 64 or 8
-                            // consecutive zero coordinates (band-local and vector-aligned).
-                            // Source remains one 64-bin BW64 point per quantized channel.
-                            const int zero_run=(hi-i>=64 && (i&63)==0)?64:((hi-i>=8 && (i&7)==0)?8:0);
-                            if(zero_run){
-                                bool all_zero=true;
-                                for(int j=0;j<zero_run;++j)all_zero &= (x[i+j]==0);
-                                if(all_zero){
-                                    uint8_t ts=0;
-                                    if(magpred_prev_valid[ch][b]){
-                                        const uint32_t den=uint32_t(std::max(1,hi-lo));
-                                        ts=uint8_t(1u+std::min(2u,(3u*magpred_prev_nz[ch][b])/den));
-                                    }
-                                    const uint16_t cctx=uint16_t((unsigned(fctx)*3u+prev_count)*CLASS_TEMP_STATES+ts);
-                                    const uint8_t tup=uint8_t(zero_run==64?10:9);
-                                    keyClass[nClass++]=uint16_t(unsigned(cctx)*11u+tup);
-                                    ++hClass[cctx][tup];prev_count=0;i+=zero_run;continue;
-                                }
-                            }
-                            const int32_t v0=x[i];
-                            const uint32_t m0=uint32_t(v0<0?-int64_t(v0):int64_t(v0));
-                            const uint8_t c0=uint8_t(v0==0?0:(v0>0?1:2));
-                            uint32_t m1=0; uint8_t c1=0;
-                            if(i+1<hi){
-                                const int32_t v1=x[i+1];
-                                m1=uint32_t(v1<0?-int64_t(v1):int64_t(v1));
-                                c1=uint8_t(v1==0?0:(v1>0?1:2));
-                            }
-                            const uint8_t tup=uint8_t(c0+3u*c1);
-                            uint8_t ts=0;
-                            if(magpred_prev_valid[ch][b]){
-                                const uint32_t den=uint32_t(std::max(1,hi-lo));
-                                ts=uint8_t(1u+std::min(2u,(3u*magpred_prev_nz[ch][b])/den));
-                            }
-                            const uint16_t cctx=uint16_t((unsigned(fctx)*3u+prev_count)*CLASS_TEMP_STATES+ts);
-                            keyClass[nClass++]=uint16_t(unsigned(cctx)*11u+tup);
-                            ++hClass[cctx][tup];
-                            auto emit_mag=[&](uint32_t mag){
-                                if(!mag)return;
-                                cur_q1 += mag; ++cur_nz;
-                                const uint32_t u=mag-1u;
-                                const uint8_t msym=uint8_t(std::min(u,uint32_t(MAG_ESC)));
-                                const uint16_t mctx=uint16_t(unsigned(mbase)*MAG_LOCAL_STATES + prev_mag_state);
-                                keyMag[nMag++]=uint16_t(unsigned(mctx)*MAG_ALPHA+msym);++hMag[mctx][msym];
-                                prev_mag_state=uint8_t(1u + uint32_t(mag>1u));
-                                const uint32_t esc=uint32_t(u>=uint32_t(MAG_ESC));
-                                if(vox && esc) vox_beta::put_uleb128(vp.mag_raw,u);
-                                raw_hi_bytes+=esc*(1u+uint32_t(u>=128u)+uint32_t(u>=16384u)+uint32_t(u>=2097152u)+uint32_t(u>=268435456u));
-                            };
-                            emit_mag(m0); if(i+1<hi)emit_mag(m1);
-                            prev_count=uint8_t((c0!=0u)+(c1!=0u));
-                            i+=2;
-                        }
-                        magpred_prev_q1[ch][b]=cur_q1;
-                        magpred_prev_nz[ch][b]=cur_nz;
-                        magpred_prev_valid[ch][b]=1u;
-                    }
-                    for(int ch=nch;ch<2;++ch){magpred_prev_q1[ch][b]=0;magpred_prev_nz[ch][b]=0;magpred_prev_valid[ch][b]=0;}
-                }
-            };
-            // No per-ERB class/magnitude symbolization in v0.38.
             const size_t nib=size_t(ERB_BANDS-int(is_start[fi]));
             is_bands+=nib;is_frames+=size_t(nib!=0);
             // Syntax overhead relative to the existing LR/MS + block header:
@@ -2324,141 +1706,21 @@
             } // ordered tokenization / deterministic stream assembly
         }
 
-        bw64_index_payload=bw_enc.finish();
-        std::vector<uint8_t> sfc_side_syms; unsigned sfc_side_k=0; size_t side_bytes_sf=0;
-        if(vox && !side_ac){
-            // R338 hybrid: Gain + AR1 use bounded adaptive Rice residual coding.
-            // AR2 + Tilt share a geometric rANS prefix with the existing scale stream.
-            std::array<std::vector<std::pair<int,int>>,3> rice_residuals; // SFC gain, AC gain, AR1
-            sfc_side_syms.clear(); sfc_side_syms.reserve(512);
-            lx_gainpred::State sgp, a1p, a2p, tp, acp;
-            auto emit_side=[&](int q,int pr){if(pr>=0)sfc_side_syms.push_back(lx_sideinfo_rans::symbol(q,pr));};
-            for(size_t fi=beg;fi<end;++fi){
-                const int lf=int(fi-beg);sgp.begin_frame(lf);a1p.begin_frame(lf);a2p.begin_frame(lf);tp.begin_frame(lf);
-                const auto& gd=sf_sfc[fi-beg];
-                for(int j=0;j<lx_sfc::SFC_BANDS;++j) if(gd.mask&(1u<<j)){
-                    int q=int(gd.gain[j]),pr=sgp.predict(j);rice_residuals[0].emplace_back(q,pr);sgp.observe(j,q);
-                    if(!gd.mode[j]){
-                        q=int(gd.ar_k1[j]);pr=a1p.predict(j);rice_residuals[2].emplace_back(q,pr);a1p.observe(j,q);
-                        q=int(gd.ar_k2[j]);pr=a2p.predict(j);emit_side(q,pr);a2p.observe(j,q);
-                        q=int(gd.tilt[j]);pr=tp.predict(j);emit_side(q,pr);tp.observe(j,q);
-                    }
-                }
-            }
-            for(size_t fi=beg;fi<end;++fi){
-                const int lf=int(fi-beg);acp.begin_frame(lf);
-                for(int j=0;j<lx_sfc::SFC_BANDS;++j) if(sf_ac_on[fi-beg][j]){
-                    const int q=int(sf_ac_gain[fi-beg][j]),pr=acp.predict(j);rice_residuals[1].emplace_back(q,pr);acp.observe(j,q);
-                }
-            }
-            auto best_rice_parameter=[](const auto& pairs)->unsigned{
-                unsigned best=0;uint64_t best_bits=~uint64_t(0);
-                for(unsigned k=0;k<=lx_gainpred::MAX_RICE_K;++k){
-                    uint64_t bits=0;for(const auto& qp:pairs)bits+=lx_gainpred::bit_cost(qp.first,qp.second,k);
-                    if(bits<best_bits){best_bits=bits;best=k;}
-                }
-                return best;
-            };
-            const unsigned gain_k=best_rice_parameter(rice_residuals[0]);
-            const unsigned ac_gain_k=best_rice_parameter(rice_residuals[1]);
-            const unsigned ar1_k=best_rice_parameter(rice_residuals[2]);
-
-            // R348: SGC uses 3-bit angle indices but entropy-codes the exact
-            // index residual against a deterministic temporal/spatial predictor.
-            // A two-bit Rice parameter is selected once per superframe.
-            constexpr int SGC_NG=lx_sfc::SFC_FIRST_BAND/2;
-            struct SgcPredState {
-                std::array<int,SGC_NG> last{}, prior{}, current{};
-                SgcPredState(){last.fill(-1);prior.fill(-1);current.fill(-1);}
-                void begin_frame(){prior=last;current.fill(-1);}
-                int predict(int g) const {
-                    const int t=prior[g];
-                    const int a=g?current[g-1]:-1;
-                    const int c=g?prior[g-1]:-1;
-                    if(t>=0 && a>=0 && c>=0){const int z=t+a-c;return std::clamp(z,std::min(t,a),std::max(t,a));}
-                    if(t>=0)return t;if(a>=0)return a;return -1;
-                }
-                void observe(int g,int q){current[g]=q;last[g]=q;}
-            };
-            auto sgc_zz=[](int v)->unsigned{return v>=0?unsigned(2*v):unsigned(-2*v-1);};
-            auto sgc_cost=[&](int q,int pr,unsigned k)->unsigned{
-                if(pr<0)return 3u;
-                const unsigned quot=sgc_zz(q-pr)>>k;
-                return quot<3u ? quot+1u+k : 6u;
-            };
-            unsigned sgc_k=0; uint64_t sgc_best_bits=~uint64_t(0);
-            for(unsigned k=0;k<=2;++k){
-                uint64_t bits=0;SgcPredState st;
-                for(size_t fi=beg;fi<end;++fi){st.begin_frame();for(int g=0;g<SGC_NG;++g)if(sf_sgc_on[fi-beg][g]){const int q=int(sf_sgc_q[fi-beg][g]);const int pr=st.predict(g);bits+=sgc_cost(q,pr,k);st.observe(g,q);}}
-                if(bits<sgc_best_bits){sgc_best_bits=bits;sgc_k=k;}
-            }
-            if(!sfc_side_syms.empty()){
-                size_t best_bytes=~size_t(0);lx_rans4_fast::Scratch tmp;
-                for(unsigned k=0;k<=7;++k){auto m=lx_sideinfo_rans::model(k);const auto e=lx_rans4_fast::encode4(sfc_side_syms.data(),sfc_side_syms.size(),m,tmp);if(e.bytes<best_bytes){best_bytes=e.bytes;sfc_side_k=k;}}
-            }
-
-            lx_gainpred::State sfc_writer_state,ar1_writer_state,ar2_writer_state,tilt_writer_state,ac_writer_state;
-            SgcPredState sgc_writer_state;
-            std::vector<uint8_t> sfc_main,ac_tail;vox_beta::SfcBitWriter sfcw(sfc_main);vox_beta::SfcBitWriter acw(ac_tail);
-            sfcw.put(gain_k,3);sfcw.put(ar1_k,3);sfcw.put(sgc_k,2);sgc_side_bits+=2;if(!rice_residuals[1].empty())acw.put(ac_gain_k,3);
-            auto put_sgc_rice=[&](int q,int pr)->unsigned{
-                if(pr<0){sfcw.put(unsigned(q),3);return 3u;}
-                const unsigned z=sgc_zz(q-pr),quot=z>>sgc_k;
-                if(quot>=3u){sfcw.put(7u,3);sfcw.put(unsigned(q),3);return 6u;}
-                if(quot)sfcw.put((1u<<quot)-1u,quot);sfcw.put(0u,1);if(sgc_k)sfcw.put(z&((1u<<sgc_k)-1u),sgc_k);return 1u+quot+sgc_k;
-            };
-            const uint64_t sgc_bits_before=sgc_side_bits-2u;
-            for(size_t fi=beg;fi<end;++fi){
-                sfc_writer_state.begin_frame(int(fi-beg));ar1_writer_state.begin_frame(int(fi-beg));ar2_writer_state.begin_frame(int(fi-beg));tilt_writer_state.begin_frame(int(fi-beg));ac_writer_state.begin_frame(int(fi-beg));sgc_writer_state.begin_frame();
-                if(modes[fi]){
-                    constexpr int NG=lx_sfc::SFC_FIRST_BAND/2;uint64_t mask=0;int ksgc=0;
-                    for(int g=0;g<NG;++g)if(sf_sgc_on[fi-beg][g]){mask|=uint64_t(1)<<g;++ksgc;}
-                    sfcw.put(ksgc?1u:0u,1);sgc_side_bits+=1;
-                    if(ksgc){for(int j=0;j<ksgc;++j)sfcw.put(1u,1);sfcw.put(0u,1);sgc_side_bits+=uint64_t(ksgc+1);const unsigned rb=sgc_rank_bits(NG,ksgc);if(rb){sfcw.put(sgc_rank_mask_n(mask,NG,ksgc),rb);sgc_side_bits+=rb;}for(int g=0;g<NG;++g)if(mask&(uint64_t(1)<<g)){const int q=int(sf_sgc_q[fi-beg][g]),pr=sgc_writer_state.predict(g);sgc_side_bits+=put_sgc_rice(q,pr);sgc_writer_state.observe(g,q);}}
-                }
-                const auto& fd=sf_sfc[fi-beg];const int istart=int(is_start[fi]);const bool is_enabled=istart<ERB_BANDS;
-                if(is_cfg!=4&&istart!=ERB_BANDS&&istart!=IS_FIRST_BAND)throw std::runtime_error("non-suffix IS syntax mismatch");
-                const bool frame_ifc_any=std::any_of(fd.ifc_on.begin(),fd.ifc_on.end(),[](uint8_t v){return v!=0;});const BlockSize bs=plan[fi].block;
-                const uint8_t ctrl=uint8_t(block_low_bit(bs)|(modes[fi]?2u:0u)|(is_enabled?4u:0u)|(uint8_t(std::popcount(unsigned(fd.mask))&7u)<<3)|(frame_ifc_any?0x40u:0u));   // bit 0x80 (CPM line follows) is never set since v0.51
-                const size_t lf=fi-beg;vp.block_hi[lf>>3]|=uint8_t(block_high_bit(bs)<<(lf&7u));
-                if(vox->var_overlap() && plan[fi].ohr>OVL/2) vp.block_hi[(((end-beg)+7u)>>3)+(lf>>3)]|=uint8_t(1u<<(lf&7u));const uint32_t ang=pack_is_angle_byte(is_angle[fi]);vp.side.push_back(ctrl);
-                if(is_enabled){if(is_cfg==4){const unsigned nib=unsigned(ERB_BANDS-istart);sfcw.put(nib-1u,2);sfcw.put(is_angle[fi][istart],unsigned(is_bits_cfg()));old_is_bits+=2u+unsigned(is_bits_cfg());}else{const unsigned ib=unsigned(is_code_count_cfg()*is_bits_cfg());sfcw.put(ang,ib);old_is_bits+=ib;}}
-                const int k=std::popcount(unsigned(fd.mask));unsigned sfc_gain_bits_frame=0;
-                if(k){sfcw.put(sfc_rank_mask(fd.mask),unsigned(lx_sfc::sfc_subset_bits(k)));for(int j=0;j<lx_sfc::SFC_BANDS;++j)if(fd.mask&(1u<<j)){
-                    sfc_gain_bits_frame+=lx_gainpred::put(sfcw,fd.gain[j],sfc_writer_state.predict(j),gain_k);sfc_writer_state.observe(j,fd.gain[j]);sfcw.put(fd.mode[j],1);
-                    if(!fd.mode[j]){
-                        sfc_gain_bits_frame+=lx_gainpred::put(sfcw,fd.ar_k1[j],ar1_writer_state.predict(j),ar1_k);ar1_writer_state.observe(j,fd.ar_k1[j]);
-                        int pr=ar2_writer_state.predict(j);sfc_gain_bits_frame+=lx_sideinfo_rans::put_raw_if_needed(sfcw,fd.ar_k2[j],pr,lx_sfc::SFC_AR_BITS);ar2_writer_state.observe(j,fd.ar_k2[j]);
-                        pr=tilt_writer_state.predict(j);sfc_gain_bits_frame+=lx_sideinfo_rans::put_raw_if_needed(sfcw,fd.tilt[j],pr,lx_sfc::SFC_TILT_BITS);tilt_writer_state.observe(j,fd.tilt[j]);
-                    }
-                    if(frame_ifc_any)sfcw.put(fd.ifc_on[j],1);if(frame_ifc_any&&fd.ifc_on[j]){sfcw.put(fd.ifc_mode[j],lx_sfc::SFC_IFC_FILTER_BITS);sfcw.put(fd.ifc_pos[j],lx_sfc::SFC_IFC_POS_BITS);sfcw.put(fd.ifc_amp[j],lx_sfc::SFC_IFC_AMP_BITS);}
-                }}
-                unsigned ac_bits_frame=0;for(int j=0;j<lx_sfc::SFC_BANDS;++j)if(sf_ac_on[fi-beg][j]){ac_bits_frame+=lx_gainpred::put(acw,sf_ac_gain[fi-beg][j],ac_writer_state.predict(j),ac_gain_k);ac_writer_state.observe(j,sf_ac_gain[fi-beg][j]);}
-                sfc_bits+=fd.nbits-unsigned(k)*lx_sfc::SFC_GAIN_BITS+sfc_gain_bits_frame+(frame_ifc_any?uint16_t(k):uint16_t(0))+ac_bits_frame;sfc_frames+=size_t(fd.nbits!=0);
-            }
-            sfc_bits+=6u+(rice_residuals[1].empty()?0u:3u);
-            old_sgc_bits+=sgc_side_bits-sgc_bits_before; old_ac_bits+=(rice_residuals[1].empty()?0u:3u); old_side_syms+=sfc_side_syms.size(); side_stats.frames+=end-beg;
-            for(const auto& qp:rice_residuals[1]) old_ac_bits+=lx_gainpred::bit_cost(qp.first,qp.second,ac_gain_k);
-            sfcw.finish();acw.finish();if(sfc_main.size()>65535u||ac_tail.size()>65535u||sfc_side_syms.size()>65535u)throw std::runtime_error("SFC hybrid payload too large");
-            vp.sfc.clear();vp.sfc.reserve(7+sfc_main.size()+ac_tail.size());auto p16=[&](uint16_t v){vp.sfc.push_back(uint8_t(v));vp.sfc.push_back(uint8_t(v>>8));};
-            p16(uint16_t(sfc_main.size()));p16(uint16_t(ac_tail.size()));vp.sfc.push_back(uint8_t(sfc_side_k));p16(uint16_t(sfc_side_syms.size()));vp.sfc.insert(vp.sfc.end(),sfc_main.begin(),sfc_main.end());vp.sfc.insert(vp.sfc.end(),ac_tail.begin(),ac_tail.end());
-            sfc_bits+=7u*8u;if(vp.sfc.size()>65535u)throw std::runtime_error("SFC payload too large");vp.h.reserved=uint16_t(vp.sfc.size());old_sfc_bytes+=vp.sfc.size();
-        }
+        tile_payload=tile_enc.finish();
+        size_t side_bytes_sf=0;
 
         const auto e0=profile_entropy?Clock::now():Clock::time_point{};
-        const auto side_model=lx_sideinfo_rans::model(sfc_side_k);
-        const auto esl=lx_sideinfo_rans::encode_prefix_then_main<256>(sfc_side_syms.data(),sfc_side_syms.size(),side_model,symScaleLo.get(),nScale,scale_lo_model,rsScaleLo);
+        const auto esl=lx_rans4_fast::encode4(symScaleLo.get(),nScale,scale_lo_model,rsScaleLo);
         const auto elr=lx_rans4_fast::encode4(symLrScale.get(),nLrScale,lr_scale_model,rsLrScale);
         const size_t esl_bytes=side_steps?0u:esl.bytes, elr_bytes=side_steps?0u:elr.bytes;   // v0.54, flag 0x0400: both streams are empty
-        old_scale_bytes+=esl_bytes; old_lr_bytes+=elr_bytes;
         if(side_ac){
             // v0.54: one range-coded side stream per superframe. It starts with the sizes of the other streams, then
             // the frames, then the anti-collapse gains in the order in which the decoder meets them.
-            lx_side::Enc sc(side_stats_on?&side_stats:nullptr);
+            lx_side::Enc sc;
             uint32_t sizes[5]={uint32_t(esl_bytes),uint32_t(elr_bytes),uint32_t(vp.scale_raw.size()),uint32_t(vp.lr_raw.size()),uint32_t(vp.mag_raw.size())};
             lx_side::code_sizes(sc,side_state,sizes,!side_steps);
             lx_side::Cfg scfg; scfg.var_ovl=vox->var_overlap(); scfg.is_suffix=(is_cfg==4); scfg.ang_codes=is_code_count_cfg(); scfg.ang_bits=is_bits_cfg();
-            scfg.gain_bits=int(lx_gainpred::GAIN_CODE_BITS); scfg.ar_bits=lx_sfc::SFC_AR_BITS; scfg.tilt_bits=lx_sfc::SFC_TILT_BITS;
+            scfg.gain_bits=int(lx_side::GAIN_CODE_BITS); scfg.ar_bits=lx_sfc::SFC_AR_BITS; scfg.tilt_bits=lx_sfc::SFC_TILT_BITS;
             scfg.ifc_mode_bits=lx_sfc::SFC_IFC_FILTER_BITS; scfg.ifc_pos_bits=lx_sfc::SFC_IFC_POS_BITS; scfg.ifc_amp_bits=lx_sfc::SFC_IFC_AMP_BITS;
             for(size_t fi=beg;fi<end;++fi){
                 const size_t lf=fi-beg; const auto& fd=sf_sfc[lf]; const int istart=int(is_start[fi]); const bool is_enabled=istart<ERB_BANDS;
@@ -2488,7 +1750,7 @@
             }
             for(size_t fi=beg;fi<end;++fi) for(int j=0;j<lx_sfc::SFC_BANDS;++j) if(sf_ac_on[fi-beg][j]) (void)lx_side::code_ac(sc,side_state,int(fi),j,int(sf_ac_gain[fi-beg][j]));
             vp.side=sc.finish(); vp.block_hi.clear(); vp.sfc.clear(); vp.h.reserved=0; side_bytes_sf=vp.side.size();
-            sfc_bits+=8u*uint64_t(vp.side.size()); side_stats.frames+=end-beg;
+            sfc_bits+=8u*uint64_t(vp.side.size());
         }
         size_t class_bytes=0,mag_bytes=0;
         uint64_t coded_symbols=side_steps?0u:esl.symbols+elr.symbols;
@@ -2497,37 +1759,15 @@
             // The previous path first produced an ISA-local 16-state stream and
             // then encoded the same symbols a second time for VOX serialization.
             // Four-state SIMD preserves the canonical lane assignment exactly.
-            class_bytes=0; mag_bytes=bw64_index_payload.size(); coded_symbols+=bw64_index_count;
-            vp.h.scale_symbols=uint32_t(nScale); vp.h.lr_symbols=uint32_t(nLrScale); vp.h.class_symbols=0; vp.h.mag_symbols=bw64_index_count;
+            class_bytes=0; mag_bytes=tile_payload.size(); coded_symbols+=tile_frames;
+            vp.h.scale_symbols=uint32_t(nScale); vp.h.lr_symbols=uint32_t(nLrScale); vp.h.class_symbols=0; vp.h.mag_symbols=tile_frames;
             vp.scale_rans.assign(esl.data,esl.data+esl_bytes); vp.lr_rans.assign(elr.data,elr.data+elr_bytes);
-            vp.class_rans.clear(); vp.mag_rans=std::move(bw64_index_payload);
+            vp.class_rans.clear(); vp.mag_rans=std::move(tile_payload);
             vp.h.scale_rans_bytes=uint32_t(vp.scale_rans.size()); vp.h.lr_rans_bytes=uint32_t(vp.lr_rans.size()); vp.h.class_rans_bytes=uint32_t(vp.class_rans.size()); vp.h.mag_rans_bytes=uint32_t(vp.mag_rans.size());
             vp.h.scale_raw_bytes=uint32_t(vp.scale_raw.size()); vp.h.lr_raw_bytes=uint32_t(vp.lr_raw.size()); vp.h.mag_raw_bytes=uint32_t(vp.mag_raw.size());
-            const uint64_t res_packet_bytes_current=uint64_t(sizeof(vox_beta::SuperframeHeader))
-                +uint64_t(vp.side.size())+uint64_t(vp.block_hi.size())+uint64_t(vp.sfc.size())
-                +uint64_t(vp.scale_rans.size())+uint64_t(vp.lr_rans.size())+uint64_t(vp.class_rans.size())+uint64_t(vp.mag_rans.size())
-                +uint64_t(vp.scale_raw.size())+uint64_t(vp.lr_raw.size())+uint64_t(vp.mag_raw.size());
-            if(pilot_stats){
-                const uint64_t entropy_bytes=uint64_t(vp.scale_rans.size())+uint64_t(vp.lr_rans.size())+uint64_t(vp.class_rans.size())+uint64_t(vp.mag_rans.size())
-                    +uint64_t(vp.scale_raw.size())+uint64_t(vp.lr_raw.size())+uint64_t(vp.mag_raw.size());
-                pilot_stats->packet_bits.push_back(8.0*double(res_packet_bytes_current));
-                pilot_stats->entropy_bits.push_back(8.0*double(entropy_bytes));
-                pilot_stats->overhead_bits.push_back(8.0*double(res_packet_bytes_current-entropy_bytes));
-            }
-            res_actual_packet_bits_cum+=8.0*double(res_packet_bytes_current);
-            if(sf<fbr_pred_sf_bits.size()){
-                // Calibrate rho against the entropy forecast *after* the
-                // controller's own first-order quantizer displacement.  Using
-                // the unshifted forecast here makes a good startup correction
-                // look like a model error in the next superframe.
-                const double Heff=std::max(1.0, fbr_pred_sf_bits[sf]
-                    - fbr_pred_sf_slope[sf]*fbr_shift_applied);
-                res_pred_cum+=Heff;
-            }
-            fbr_target_bits_cum+=fbr_target_cur_assigned;
             vox->add(std::move(vp));
         }else{
-            class_bytes=0;mag_bytes=bw64_index_payload.size();coded_symbols+=bw64_index_count;
+            class_bytes=0;mag_bytes=tile_payload.size();coded_symbols+=tile_frames;
         }
         if(profile_entropy){
             const auto e1=Clock::now();
@@ -2535,66 +1775,10 @@
         }
         entropy_symbols+=coded_symbols;
 
-        if(side_ac) bytes+=class_bytes+mag_bytes+esl_bytes+elr_bytes+raw_hi_bytes+raw_scale_bytes+raw_lr_scale_bytes+4+side_bytes_sf;   // header + side stream
-        else
-        bytes+=class_bytes+mag_bytes+esl.bytes+elr.bytes+raw_hi_bytes+raw_scale_bytes+raw_lr_scale_bytes+12+vp.sfc.size();
+        if(side_ac) bytes+=class_bytes+mag_bytes+esl_bytes+elr_bytes+raw_scale_bytes+raw_lr_scale_bytes+4+side_bytes_sf;   // header + side stream
+        else bytes+=class_bytes+mag_bytes+esl.bytes+elr.bytes+raw_scale_bytes+raw_lr_scale_bytes+12+vp.sfc.size();   // estimate (no output file)
 
-        // Causal model adaptation. R206 adds a decoder-synchronous slow
-        // probability memory across superframes. This attacks model reset /
-        // sparse-child variance without adding contexts or side information.
-        auto hClassEff=hClass;
-        auto hMagEff=hMag;
-        if(class_mem_num>0){
-            for(int c=0;c<CLASS_TUPLE_CTX;++c)for(int a=0;a<11;++a){
-                class_hist_mem[c][a]=(class_hist_mem[c][a]*uint64_t(class_mem_num)+4u)>>3;
-                class_hist_mem[c][a]+=hClass[c][a];
-                hClassEff[c][a]=uint32_t(std::min<uint64_t>(class_hist_mem[c][a],0xffffffffu));
-            }
-        }
-        if(mag_mem_num>0){
-            for(int c=0;c<MAG_CTX;++c)for(int a=0;a<MAG_ALPHA;++a){
-                mag_hist_mem[c][a]=(mag_hist_mem[c][a]*uint64_t(mag_mem_num)+4u)>>3;
-                mag_hist_mem[c][a]+=hMag[c][a];
-                hMagEff[c][a]=uint32_t(std::min<uint64_t>(mag_hist_mem[c][a],0xffffffffu));
-            }
-        }
-        // Sign-symmetric class regularization: significance is strongly
-        // structured; coefficient sign is near-bypass. Pool sign-equivalent
-        // tuple counts without changing the 9-symbol bitstream grammar.
-        for(int c=0;c<CLASS_TUPLE_CTX;++c){
-            auto &h=hClassEff[c];
-            const uint32_t s10=h[1]+h[2]; const uint32_t a10=(s10+1u)>>1; h[1]=a10; h[2]=s10-a10;
-            const uint32_t s01=h[3]+h[6]; const uint32_t a01=(s01+1u)>>1; h[3]=a01; h[6]=s01-a01;
-            const uint32_t s11=h[4]+h[5]+h[7]+h[8]; const uint32_t q=s11>>2, r=s11&3u;
-            h[4]=q+uint32_t(r>0); h[5]=q+uint32_t(r>1); h[7]=q+uint32_t(r>2); h[8]=q;
-        }
-        // Empirical-Bayes backoff for temporal child contexts.
-        if(class_backoff>0 || mag_backoff>0){
-            auto hc=hClassEff;
-            for(int parent=0; parent<CLASS_FREQ_CTX*3; ++parent){
-                std::array<uint32_t,11> pooled{};
-                for(int t=0;t<CLASS_TEMP_STATES;++t)for(int a=0;a<11;++a)pooled[a]+=hClassEff[parent*CLASS_TEMP_STATES+t][a];
-                for(int t=0;t<CLASS_TEMP_STATES;++t){
-                    const int c=parent*CLASS_TEMP_STATES+t;
-                    for(int a=0;a<11;++a)hc[c][a]=uint32_t(uint64_t(class_backoff)*hClassEff[c][a]+pooled[a]);
-                }
-            }
-            auto hm=hMagEff;
-            for(int parent=0; parent<MAG_BASE_CTX; ++parent){
-                std::array<uint32_t,MAG_ALPHA> pooled{};
-                constexpr int NST=MAG_PRED_STATES*MAG_LOCAL_STATES;
-                for(int t=0;t<NST;++t)for(int a=0;a<MAG_ALPHA;++a)pooled[a]+=hMagEff[parent*NST+t][a];
-                for(int t=0;t<NST;++t){
-                    const int c=parent*NST+t;
-                    for(int a=0;a<MAG_ALPHA;++a)hm[c][a]=uint32_t(uint64_t(mag_backoff)*hMagEff[c][a]+pooled[a]);
-                }
-            }
-            class_model.rebuild_encoder_only(class_backoff>0?hc:hClassEff);
-            mag_model.rebuild_encoder_only(mag_backoff>0?hm:hMagEff);
-        }else{
-            class_model.rebuild_encoder_only(hClassEff);
-            mag_model.rebuild_encoder_only(hMagEff);
-        }
+        // Causal adaptation of the step-code models: integer EWMA over the superframes (denominator 8).
         {
             std::array<uint32_t,256> hs=hScaleLo;
             constexpr uint32_t SCALE_MEM_NUM=5;
@@ -2620,33 +1804,8 @@
     bytes+=(4*plan.size()+7)/8;
     bytes+=(is_side_bits+7)/8;
     }
-    if(vox && !side_ac && side_stats_on && side_stats.frames){
-        const double fr=double(side_stats.frames);
-        std::fprintf(stderr,"side_stats_old frames %llu | control 8.00 + block planes %.2f bit/frame (raw) | sgc %.2f | is %.2f | ac %.2f | rest of the sfc payload (sfc fields, envelope, padding) %.2f | sfc payload %.2f bit/frame | plus %.2f AR2/tilt symbols/frame in the scale stream | scale rANS %.2f bit/frame | lr rANS %.2f bit/frame\n",
-            (unsigned long long)side_stats.frames,vox->var_overlap()?2.0:1.0,double(old_sgc_bits)/fr,double(old_is_bits)/fr,double(old_ac_bits)/fr,
-            (8.0*double(old_sfc_bytes)-double(old_sgc_bits+old_is_bits+old_ac_bits))/fr,8.0*double(old_sfc_bytes)/fr,double(old_side_syms)/fr,8.0*double(old_scale_bytes)/fr,8.0*double(old_lr_bytes)/fr);
-    }
-    if(side_ac && side_stats_on && side_stats.frames){
-        static const char* const nm[lx_side::CAT_N]={"sizes","control","sgc","is","sfc","ac","steps","lr"};
-        const double fr=double(side_stats.frames); double tot=0.0;
-        std::fprintf(stderr,"side_stats frames %llu bytes %llu (%.2f bit/frame)",(unsigned long long)side_stats.frames,(unsigned long long)side_stats.bytes,8.0*double(side_stats.bytes)/fr);
-        for(int i=0;i<lx_side::CAT_N;++i){ std::fprintf(stderr," | %s %.2f bit/frame, %.2f symbols/frame",nm[i],side_stats.bits[size_t(i)]/fr,double(side_stats.syms[size_t(i)])/fr); tot+=side_stats.bits[size_t(i)]; }
-        std::fprintf(stderr," | sum %.2f bit/frame | scale rANS %.2f bit/frame | lr rANS %.2f bit/frame\n",tot/fr,8.0*double(old_scale_bytes)/fr,8.0*double(old_lr_bytes)/fr);
-    }
-    if(psq_enabled_hot) bytes+=(uint64_t(ERB_BANDS)*uint64_t(plan.size())+7u)/8u; // one PSQ basis bit/ERB
     // Scale indices are already carried by the predictive rANS scale streams.
     if(recon){
-        // v0.28: decoder-synchronous Conditional-D_n correction on all Direct-LVQ bands.
-        for(size_t fi=0;fi<plan.size();++fi){
-            const auto& fr=plan[fi];
-            const auto& edge=edges_for(fr.block);
-            const size_t off=fr.coeff_off;
-            for(int b=0;b<ERB_BANDS;++b){
-                const int lo=edge[b],hi=edge[b+1];
-                const float gL=recon_direct_gain_l[fi][b],gR=recon_direct_gain_r[fi][b];
-                for(int i=lo;i<hi;++i){cL[off+size_t(i)]*=gL;cR[off+size_t(i)]*=gR;}
-            }
-        }
         std::vector<lx_nsmdct::Frame> fs;fs.reserve(plan.size());
         for(const auto&fr:plan){lx_nsmdct::Frame f;f.pos=fr.sample_pos;f.n=fr.k;f.off=fr.coeff_off;f.ohl=fr.ohl;f.ohr=fr.ohr;fs.push_back(f);}
         VariableLowOverlapMDCT invL,invR;std::vector<float>L,R;
@@ -2661,6 +1820,5 @@
         recon->resize(2*ns);
         for(size_t i=0;i<ns;++i){(*recon)[2*i]=L[i];(*recon)[2*i+1]=R[i];}
     }
-    LXT_MARK(3);
     return {bytes,mse,en,plan.size(),n1024,n512,n256,msc,is_frames,is_bands,is_side_bits,sfc_bits,sfc_frames,prec_bins,prec_coords,entropy_ns,entropy_symbols,bpc,tns_side_bits,tns_frames,rate_saturated,fbr_physical_kbps,fbr_debug_kkt_mu,fbr_debug_kkt_C};
 }

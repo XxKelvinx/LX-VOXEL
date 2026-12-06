@@ -12,7 +12,7 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.64.3. The file format still changes between versions, and a
+It is still experimental. The current version is v0.64.4. The file format still changes between versions, and a
 decoder reads only the files of its own format version (older files are rejected).
 
 ## How it compares to Opus
@@ -30,6 +30,10 @@ At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and l
 with v0.48). The encoder runs at 130 to 210 times real time with AVX2 and at 117 to 163 times on CPUs that only
 have SSE4.1 (one pass, the default, v0.64.3; with `--exact-fbr` about a third to a half of that). The decoder runs at 370 to 1100
 times real time with AVX2 and at 360 to 940 times with SSE4.1 (v0.64.2, one thread, Core Ultra 7 270K Plus).
+
+Against Opus on the same machine (a separate run, so the numbers differ a little from the ranges above):
+
+![LX-VOXEL speed against Opus: encoder and decoder, times real time, 32 to 256 kbit/s](docs/img/lx_voxel_speed.png)
 
 A few things you should know about these numbers:
 
@@ -150,16 +154,25 @@ every decoder reads all of them.
 ## Using it
 
 ```
-lxvoxel-enc song.flac --kbps 96 -o song.voxel
-lxvoxel-dec song.voxel song.f32
+lxvoxel-enc song.flac --kbps 96
+lxvoxel-dec song.voxel
 ```
 
-- Input is FLAC (Windows only for now, through Media Foundation) or raw 48 kHz stereo float32 (`.f32`, interleaved).
-  FLAC can have any sample rate from 8 to 384 kHz, mono or stereo. It is converted to 48 kHz stereo with LXSRC, my
-  own resampler ([src/io/lxsrc](src/io/lxsrc)), which takes about 30 ms for a four-minute song.
-  FLAC tags and cover art are copied into the `.voxel` file.
-- The decoder writes raw 48 kHz stereo float32. To listen to it:
-  `ffmpeg -f f32le -ar 48000 -ac 2 -i song.f32 song.wav`
+The first line writes `song.voxel` next to the input, the second `song.wav`. `-o FILE` (encoder) or a second name
+(decoder) puts the output somewhere else; `--help` lists everything.
+
+- Input is FLAC, WAV (RF64 too) or AIFF: mono or stereo, 8 to 384 kHz, integer PCM of 8 to 32 bits or float. The
+  encoder reads all three with its own code, no library and nothing from the operating system, so the same files
+  work on Windows and Linux (since v0.64.4; before that FLAC needed Windows). It goes by the first bytes of the
+  file, not by the name. Raw 48 kHz stereo float32 (`.f32`, interleaved) still works, and `-` reads any of the four
+  from a pipe.
+- Whatever is not 48 kHz stereo is converted with LXSRC, my own resampler ([src/io/lxsrc](src/io/lxsrc)), which
+  takes about 30 ms for a four-minute song. Tags are copied into the `.voxel` file: from FLAC together with the
+  cover art, from WAV and AIFF the text fields.
+- The decoder writes WAV, 32-bit float by default. That is exactly what it computes, and it keeps peaks above full
+  scale, which a loud master can have after lossy coding (1.3 in one of my tests); integer PCM clips them.
+  `--bits 16`, `24` or `32` gives integer PCM (16 bit with dither). A name that does not end in `.wav` gets raw
+  float32 as before, `-` writes to a pipe, and `--info` prints length, bit rate and tags without writing audio.
 - `--kbps` is the rate of the whole file, everything included, as a whole number from 16 up.
 - Stereo mode: `--ps` (mono core + parametric stereo; `--mono --ps` is the same), `--stereo` (the stereo core, default from 32, allowed from
   25) or `--mono`. Without an option the encoder uses PS below 32 kbit/s. A mono song (left = right) gets the mono
@@ -173,7 +186,10 @@ lxvoxel-dec song.voxel song.f32
 
 ## Status and known issues
 
-- **No WAV in or out yet**, and FLAC input needs Windows. Raw `.f32` input has to be 48 kHz stereo.
+- **Input** is mono or stereo only; surround files are refused. FLAC inside Ogg, MP3 and other compressed formats
+  are not read: convert them to FLAC or WAV first. Raw `.f32` input has to be 48 kHz stereo.
+- **Linux:** the file readers and both command-line tools are checked on an ARM64 Linux build under emulation
+  (qemu). x86-64 Linux uses the same code but has not been run for this version.
 - **Rare encoder crash with 2 threads**, roughly 1 in 300 runs under heavy load. With `LX_THREADS=1` it doesn't happen
   and the output is bit-identical. I'm hunting it.
 - **Below 48 kbit/s** the comparison with other codecs is by ear only (see above).

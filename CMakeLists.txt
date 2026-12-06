@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.64.3 LANGUAGES C CXX)
+project(LX_VOXEL VERSION 0.64.4 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -47,12 +47,12 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(lxvoxel_lxsrc PRIVATE -O3 -ffp-contract=off -fcx-limited-range -std=gnu11)
 endif()
 
-add_library(lxvoxel_audio_input STATIC src/io/audio_input.cpp)
+# Input of the encoder: FLAC, WAV and AIFF are decoded by the code in src/io itself (no library, no operating-system
+# decoder), so every platform reads the same files.
+add_library(lxvoxel_audio_input STATIC src/io/audio_input.cpp src/io/flac_decoder.cpp src/io/wav_aiff.cpp)
 target_link_libraries(lxvoxel_audio_input PUBLIC lxvoxel_internal)
 target_link_libraries(lxvoxel_audio_input PRIVATE lxvoxel_lxsrc)
 if(WIN32)
-  target_link_libraries(lxvoxel_audio_input PRIVATE mfplat mfreadwrite mfuuid ole32)
-
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/windows/property-handler/lxvoxel_property_handler.cpp")
     add_library(lxvoxel-property-handler SHARED
       windows/property-handler/lxvoxel_property_handler.cpp)
@@ -202,7 +202,7 @@ endif()
 add_executable(lxvoxel-dec tools/decoder_cli.cpp src/dsp/huge_alloc.cpp)
 target_link_libraries(lxvoxel-dec PRIVATE lxvoxel_decoder_core)
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  target_link_options(lxvoxel-dec PRIVATE -static -static-libgcc -static-libstdc++)
+  target_link_options(lxvoxel-dec PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 lxvoxel_apply_optimizations(lxvoxel-dec)
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

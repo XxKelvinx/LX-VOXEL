@@ -1,10 +1,10 @@
-# LX-VOXEL architecture (v0.64.3)
+# LX-VOXEL architecture (v0.64.4)
 
-This document describes how LX-VOXEL v0.64.3 works. It is written from the source code, not from older design notes.
+This document describes how LX-VOXEL v0.64.4 works. It is written from the source code, not from older design notes.
 Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`. Section 13 lists the
 main design decisions with the reasons and measurements behind them.
 
-LX-VOXEL is an offline file codec. The bitstream carries 48 kHz stereo; FLAC input at other rates or in mono is
+LX-VOXEL is an offline file codec. The bitstream carries 48 kHz stereo; input at other rates or in mono is
 converted before encoding (section 10). The encoder sees the whole track before it spends a bit. It allocates bits
 across the complete file and codes it in one pass; with `--exact-fbr` the coding pass is repeated until the file
 hits the requested size.
@@ -17,7 +17,9 @@ hits the requested size.
 | `src/encoder/encode_core_part1.inl` | block planning, MDCT, FEAR analysis, variable overlap, stereo decisions, global allocation |
 | `src/encoder/encode_core_part2.inl` | intensity stereo, step codes, quantisation, entropy coding per superframe |
 | `src/release_defaults.hpp` | rate profile and stereo-mode thresholds (`lxvoxel_release_env()`); force-included into every translation unit |
-| `src/io/audio_input.cpp`, `src/io/fast_io.hpp` | FLAC through Media Foundation at its native rate, raw `.f32` reading, conversion to 48 kHz stereo |
+| `src/io/audio_input.cpp` | reads the input (file or stdin), recognises FLAC, WAV and AIFF by their first bytes, raw `.f32`, conversion to 48 kHz stereo |
+| `src/io/flac_decoder.cpp`, `src/io/wav_aiff.cpp` | the codec's own FLAC decoder and WAV/AIFF readers (`pcm_input.hpp`), no library, same on every platform |
+| `src/io/wav_writer.hpp`, `tools/decoder_cli.cpp` | WAV output of the decoder tool (float32 or 16/24/32-bit PCM, RF64 above 4 GiB) |
 | `src/io/lxsrc/` | LXSRC spectral resampler (`lxsrc.c/h`) and its FFT (`lxfft.c/h`) |
 | `src/MDCT/` | Fold-MDCT (`mdct.hpp`), block sizes, ERB layout, transient features (`block_switch.hpp`) |
 | `src/FEAR/fear.hpp` | FEAR-v4 feature analysis (perceptual utility) |
@@ -41,7 +43,7 @@ hits the requested size.
 Encoder:
 
 ```
- .flac (Windows: Media Foundation at the file's rate, LXSRC to 48 kHz stereo) or raw 48 kHz stereo .f32
+ FLAC, WAV or AIFF (own readers, at the file's rate; LXSRC to 48 kHz stereo) or raw 48 kHz stereo .f32
    -> 48 kHz stereo float, whole file in memory
    |
    v
@@ -458,21 +460,43 @@ finished file once more and compares it with the encoder's own decode.
 
 ## 10. Input, output and API
 
-- Input: raw interleaved 48 kHz stereo float32 (`.f32`, no header) on every platform; it is not resampled. FLAC on
-  Windows only: Media Foundation decodes it to float at the file's own rate and channel count (8-384 kHz, mono or
-  stereo; hardware transforms disabled). Mono is copied to both channels. Any rate other than 48 kHz is converted
+- Input: FLAC, WAV or AIFF, read by the codec's own code on every platform (`src/io/flac_decoder.cpp`,
+  `src/io/wav_aiff.cpp`; since v0.64.4, before that FLAC went through Media Foundation and needed Windows). The
+  whole input is read into memory, from a file or from stdin (`-`), and the format is taken from its first bytes:
+  `fLaC` (an ID3v2 tag in front of it is skipped), `RIFF`/`RF64`/`BW64` with `WAVE`, `FORM` with `AIFF`/`AIFC`.
+  - FLAC (RFC 9639): constant, verbatim, fixed and LPC subframes up to order 32, the three stereo decorrelations,
+    wasted bits, both Rice codings with escape partitions, 4 to 32 bits per sample, any block size. The CRC-8 of
+    every frame header and the CRC-16 of every frame are checked; a damaged or truncated file is refused. A stream
+    without a length in its header (written to a pipe) is decoded to its end.
+  - WAV: PCM of 8 (unsigned), 16, 24 and 32 bits and 32/64-bit float, also as `WAVE_FORMAT_EXTENSIBLE`; RF64/BW64
+    with a `ds64` chunk; open length fields (a WAV written to a pipe) mean "to the end of the data".
+  - AIFF and AIFF-C: big-endian PCM of 8 to 32 bits, `sowt` (little-endian), `fl32`/`fl64` float.
+  - Integer samples become float by a division by full scale (exact up to 24 bits). Mono or stereo at 8 to
+    384 kHz; more channels are refused.
+  - Tags: FLAC `VORBIS_COMMENT` and `PICTURE` blocks (`src/metadata/metadata.cpp`), WAV `LIST/INFO`, AIFF `NAME`,
+    `AUTH`, `(c) ` and `ANNO`; `--no-metadata` skips them.
+  - Anything else is raw interleaved 48 kHz stereo float32 (no header, not resampled) if its name ends in `.f32`,
+    `.raw`, `.pcm`, `.bin`, `.dat` or has no extension, or if it comes from stdin; other names are refused.
+  Mono is copied to both channels. Any rate other than 48 kHz is converted
   with LXSRC (`src/io/lxsrc/`), the author's spectral resampler: each block is reconstructed exactly through a DFT
   with a C-infinity Planck transition 250 Hz wide below the lower Nyquist frequency, using its own mixed-radix FFT
   (`lxfft`). The codec builds it in 32-bit precision (`LXSRC_F32`, about 135 dB). The blocks are independent and are
   spread over N-1 `std::thread`s (N = hardware threads, at least one thread) through `lxsrc_offline_range()`; the
   result does not depend on the thread count. Output length is `floor(N_in x 48000 / fs_in)` frames.
-- Output: `.voxel`; the decoder CLI writes raw interleaved 48 kHz stereo float32. The encoder can also write its own
-  reconstruction (`--recon FILE`).
+- Output: `.voxel`, by default next to a FLAC, WAV or AIFF input under the same name. The encoder can also write
+  its own reconstruction (`--recon FILE`, raw float32).
+- Decoder tool: WAV when the output name ends in `.wav` (or with `--wav`; without an output name it writes
+  `INPUT.wav` and never replaces an existing file that way), raw interleaved 48 kHz stereo float32 otherwise.
+  The WAV is 32-bit float by default, the decoder's own output; `--bits 16|24|32` rounds to integer PCM and clips
+  at full scale, 16 bit with triangular dither of one step (`--no-dither` turns it off). Above 4 GiB the file is
+  RF64. Title, artist, album, date, genre, track number, comment and copyright go into a `LIST/INFO` chunk.
+  `--info` prints length, bit rate and tags.
 
 ```
-lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.voxel | -o OUTPUT.voxel] [--mono|--ps|--stereo] [--no-metadata] [--verify]
-lxvoxel-enc INPUT.f32  --kbps RATE [--exact-fbr] [RECON.f32|-] [OUTPUT.voxel]
-lxvoxel-dec INPUT.voxel OUTPUT.f32
+lxvoxel-enc INPUT --kbps RATE [OUTPUT.voxel | -o OUTPUT.voxel] [--exact-fbr] [--mono|--ps|--stereo] [--no-metadata] [--verify]
+lxvoxel-enc INPUT.f32 --kbps RATE [RECON.f32|-] [OUTPUT.voxel]       (raw input and stdin: no file unless named)
+lxvoxel-dec INPUT.voxel [OUTPUT.wav | OUTPUT.f32 | -] [--bits 16|24|32] [--no-dither] [--wav|--raw]
+lxvoxel-dec --info INPUT.voxel
 lxvoxel-enc --cpu-info        lxvoxel-dec --cpu-info
 ```
 
@@ -497,9 +521,10 @@ buffer.
 
 ## 11. Known limitations
 
-- The bitstream is 48 kHz stereo only; the decoder always outputs 48 kHz stereo. Other FLAC rates and mono FLAC are
+- The bitstream is 48 kHz stereo only; the decoder always outputs 48 kHz stereo. Other rates and mono files are
   converted before encoding; raw `.f32` input must already be 48 kHz stereo.
-- FLAC input needs the Windows build (Media Foundation); other platforms accept raw `.f32` only.
+- Input is FLAC, WAV or AIFF with one or two channels. Surround files, FLAC inside Ogg and compressed WAV or
+  AIFF-C variants are refused.
 - The encoder holds the whole file in memory and runs the analysis, one coding pass and the INF pass over it (more
   coding passes with `--exact-fbr`). There is no streaming encoder.
 - The decoder has no random access (entropy models run over the whole file); the C API decodes everything at open.
@@ -652,6 +677,22 @@ below, and AC keeps the energy there. Above 144 kbit/s those bands are coded lik
 file, which is what a file codec can afford and a streaming codec cannot. Both entropy decoders (core and INF
 trailer) depend on integer state only, never on float values, so a file written on one CPU path decodes on any
 other without desynchronisation (section 9).
+
+**Its own file readers.** Up to v0.64.3 FLAC was decoded by Media Foundation, which tied the input to Windows and
+left WAV and AIFF out. A library would have been the usual answer; the codec has no dependency anywhere else, and
+one more would have to be found, built and kept the same on every platform. So the encoder decodes FLAC, WAV and
+AIFF itself (about 700 lines), with the same result everywhere. Checked against ffmpeg, bit for bit: 839 FLAC files
+(41 hours; 16 and 24 bit, 44.1 to 192 kHz) and 74 generated variants (8 to 64 bits, 8 to 352.8 kHz, every stereo
+mode, block sizes from 16 to 65535, wasted bits, RF64, AIFF-C). The files the encoder writes from FLAC are byte
+for byte those of the Media Foundation path (14 songs, 24 to 160 kbit/s), and the ARM64 Linux build reads all 74
+variants like the Windows build. 84,000 damaged files (cut off or with bytes overwritten, each placed directly in
+front of an unreadable memory page) were refused or decoded, none crashed or read outside its buffer. The FLAC
+decoder runs at about 1500 times real time (16 bit, 44.1 kHz, one thread), so reading a FLAC costs about a tenth
+of the encode time.
+
+**Float WAV out of the decoder.** The decoder computes float, and decoded peaks go above full scale on loud
+masters (1.3 on one test file at 96 kbit/s). Float keeps that for whatever plays or measures the file; integer PCM
+has to clip, so it is an option and not the default.
 
 **Where the design loses.** Very dense low impulse trains (solo sawtooth bass, a buzzy cello) at 48 to 64 kbit/s:
 there is no pitch pre-filter, and Opus is better there. And anything live: a whole-track look-ahead cannot be

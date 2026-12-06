@@ -389,9 +389,23 @@ Metadata read_vox(std::istream& input,
     }
 }
 
+void import_tag(Metadata& metadata, const std::string& key, const std::string& value) {
+    import_comment(metadata, key + "=" + value);
+}
+
 Metadata read_flac(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot open FLAC input");
+    {   // ID3v2 tag in front of the stream (written by some taggers): skip it
+        std::array<uint8_t, 10> id3{};
+        input.read(reinterpret_cast<char*>(id3.data()), id3.size());
+        std::streamoff start = 0;
+        if (input && id3[0] == 'I' && id3[1] == 'D' && id3[2] == '3' && ((id3[6] | id3[7] | id3[8] | id3[9]) & 0x80U) == 0)
+            start = 10 + ((std::streamoff(id3[6]) << 21) | (std::streamoff(id3[7]) << 14)
+                | (std::streamoff(id3[8]) << 7) | std::streamoff(id3[9])) + ((id3[5] & 0x10U) ? 10 : 0);
+        input.clear();
+        input.seekg(start, std::ios::beg);
+    }
     std::array<uint8_t, 4> signature{};
     input.read(reinterpret_cast<char*>(signature.data()), signature.size());
     if (!input || signature != std::array<uint8_t, 4>{'f', 'L', 'a', 'C'})

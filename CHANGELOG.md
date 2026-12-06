@@ -4,6 +4,36 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64.4 (2026-12-06)
+
+No change to the codec: the bitstream and the files are those of v0.64.3. This version is about getting audio in
+and out.
+
+- **FLAC, WAV and AIFF input on every platform.** The encoder now decodes all three with its own code
+  (`src/io/flac_decoder.cpp`, `src/io/wav_aiff.cpp`), no library and no operating-system decoder. Up to v0.64.3
+  FLAC went through Media Foundation and needed Windows, and WAV and AIFF were not read at all.
+  - FLAC: every subframe type, all stereo modes, 4 to 32 bits, any block size; frame checksums are verified and a
+    damaged file is refused. WAV: PCM of 8 to 32 bits and float, RF64. AIFF and AIFF-C: PCM of 8 to 32 bits,
+    `sowt`, float.
+  - Mono or stereo, 8 to 384 kHz; everything that is not 48 kHz stereo goes through LXSRC as before.
+  - The format is taken from the first bytes of the file, not from its name. `-` reads FLAC, WAV or AIFF from a
+    pipe as well (for example straight out of ffmpeg); raw float32 on stdin works as before.
+  - Tags of WAV (`LIST/INFO`) and AIFF (`NAME`, `AUTH`, ...) are copied like FLAC tags. An ID3v2 tag in front of a
+    FLAC stream no longer stops the import.
+  - Checked: 839 FLAC files (41 hours) and 74 generated format variants decode bit for bit like ffmpeg; FLAC
+    encodes are byte-identical to v0.64.3 (14 songs); the ARM64 Linux build reads all variants like the Windows
+    build; 84,000 damaged files, none crashed. The FLAC decoder runs at about 1500 times real time.
+- **The decoder writes WAV.** `lxvoxel-dec song.voxel` writes `song.wav`: 32-bit float by default (the decoder's
+  own output), `--bits 16|24|32` for integer PCM (16 bit with dither), RF64 above 4 GiB, with title, artist and
+  the other common tags. A name not ending in `.wav` still gets raw float32, so existing scripts keep working.
+  `--info` prints length, bit rate and tags. On Windows the decoder now takes Unicode file names like the encoder.
+- **Command line.** A FLAC, WAV or AIFF input without an output name is written next to itself as `.voxel`. The
+  help texts of both tools are rewritten (the encoder's still described the hybrid mode removed in v0.64.3).
+  A file that is neither FLAC, WAV, AIFF nor named like raw float32 (`.f32`, `.raw`, `.pcm`) is refused instead
+  of being read as raw samples.
+- Windows builds no longer link Media Foundation.
+- `tests/smoke.sh` also runs a WAV through encoder and decoder.
+
 ## v0.64.3 (2026-12-06)
 
 - **The hybrid stereo mode is removed.** From v0.59 to v0.64.2 wide songs at 22 to 31 kbit/s got a stereo core

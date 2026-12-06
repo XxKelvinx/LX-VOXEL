@@ -656,20 +656,23 @@ static int main_impl(int argc,char**argv){
         std::cout
             << "LX-VOXEL encoder\n"
             << "usage:\n"
-            << "  lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.voxel]\n"
-            << "  lxvoxel-enc INPUT.flac --kbps RATE -o OUTPUT.voxel [--no-metadata]\n"
-            << "  lxvoxel-enc INPUT.f32 --kbps RATE [--exact-fbr] [RECON.f32|-] [OUTPUT.voxel]\n\n"
-            << "FLAC input is decoded to 48-kHz stereo float PCM. By default, title, artist,\n"
-            << "album, album artist, genre, date, track/disc fields, composer, comments,\n"
-            << "copyright, encoder and embedded cover art are copied into the .voxel trailer.\n\n"
+            << "  lxvoxel-enc INPUT --kbps RATE [OUTPUT.voxel]\n"
+            << "  lxvoxel-enc INPUT --kbps RATE -o OUTPUT.voxel [options]\n"
+            << "  lxvoxel-enc INPUT.f32 --kbps RATE [RECON.f32|-] [OUTPUT.voxel]\n\n"
+            << "INPUT is a FLAC, WAV (also RF64/BW64) or AIFF/AIFF-C file: mono or stereo, 8 to 384 kHz, integer PCM\n"
+            << "of 8 to 32 bits or float. The format is taken from the first bytes of the file, not from its name,\n"
+            << "and the encoder decodes it itself on every platform. Whatever is not 48 kHz stereo is converted with\n"
+            << "LXSRC. A name ending in .f32, .raw or .pcm is raw interleaved float32 at 48 kHz stereo. INPUT \"-\"\n"
+            << "reads stdin: FLAC, WAV or AIFF if it starts like one, raw float32 otherwise.\n\n"
+            << "Without an output name a FLAC, WAV or AIFF input is written next to itself as INPUT.voxel; raw input\n"
+            << "writes a file only when it is named. Title, artist, album and the other common tags are copied into\n"
+            << "the .voxel trailer: from FLAC together with the cover art, from WAV (LIST/INFO) and AIFF the text.\n\n"
             << "RATE is the rate of the whole file in kbit/s, a whole number of at least 16. The default encode is one\n"
-            << "pass and lands near RATE; --exact-fbr hits it. Below 21 kbit/s the core\n"
-            << "is mono (M = (L+R)/2) with parametric stereo; from 22 to 31 wide songs get real stereo below 2.1 kHz.\n"
-            << "FLAC at any sample rate (8..384 kHz, mono or stereo) is converted to 48 kHz stereo with LXSRC.\n\n"
+            << "pass and lands near RATE; --exact-fbr hits it.\n\n"
             << "output options:\n"
-            << "  -o, --output FILE   output .voxel path (FLAC default: INPUT.voxel)\n"
-            << "  --recon FILE        optional reconstructed stereo float32 output\n"
-            << "  --no-metadata       do not import FLAC tags or cover art\n\n"
+            << "  -o, --output FILE   output .voxel path (\"-\" writes the file to stdout)\n"
+            << "  --recon FILE        also write what the decoder will produce, as raw stereo float32\n"
+            << "  --no-metadata       do not import tags or cover art\n\n"
             << "stereo mode:\n"
             << "  --mono       force the mono core (no stereo parameters)\n"
             << "  --ps         force the mono core with parametric stereo (--mono --ps is the same)\n"
@@ -681,8 +684,8 @@ static int main_impl(int argc,char**argv){
             << "  LXVOXEL_FORCE_BASELINE=1 forces the x86 SSE4.1 baseline for diagnostics\n"
             << "  LX_THREADS=1         encode in one thread (default 2)\n\n"
             << "rate-control modes:\n"
-            << "  (default)    FBR in one pass: global noncausal perceptual allocation over the whole file. The file\n"
-            << "               lands near RATE, not exactly on it (typically within a few per cent)\n"
+            << "  (default)    one pass: global noncausal perceptual allocation over the whole file. The file lands\n"
+            << "               near RATE, not exactly on it (typically within a few per cent)\n"
             << "  --exact-fbr  repeat the encode, moving only the common scale, until the file is at most 0.3 % below\n"
             << "               RATE (1 to 3 passes, 2.5 on average: about 2.5 times the encode time)\n"
             << "  --verify     decode the finished file once more and compare with the encoder's own decode (slower)\n";
@@ -691,7 +694,8 @@ static int main_impl(int argc,char**argv){
 
     if(argc<2) throw std::runtime_error("missing input file; use --help for syntax");
     const std::filesystem::path input_path=path_from_utf8(argv[1]);
-    const bool flac_input=lxio::is_flac_path(input_path);
+    // raw float32 by name, or stdin: the positional names are RECON and OUTPUT, and no file is written unless named
+    const bool named_raw=lxio::is_raw_path(input_path);
     if(!(argc>3 && std::strcmp(argv[2],"--kbps")==0)) throw std::runtime_error("missing --kbps RATE; use --help for syntax");
     const float bpc=14.0f;
     float target_kbps=std::stof(argv[3]);
@@ -740,7 +744,7 @@ static int main_impl(int argc,char**argv){
 
     std::optional<std::filesystem::path> recon_path=explicit_recon;
     std::optional<std::filesystem::path> vox_path=explicit_output;
-    if(flac_input){
+    if(!named_raw){
         if(positional.size()==1 && !vox_path) vox_path=path_from_utf8(positional[0]);
         else if(positional.size()>=2){
             if(!recon_path && std::strcmp(positional[0],"-")!=0)
@@ -773,13 +777,25 @@ static int main_impl(int argc,char**argv){
         lxvoxel_profile::tonality_db()=lx_ps::tonality_db(input.interleaved.data(),nf/2);
         if(input_mono && lxvoxel_profile::stereo_mode()==0) lxvoxel_profile::stereo_mode()=1;
     }
-    if(input.source_rate!=48000 || input.source_channels!=2 || input_mono || (target_kbps<lxvoxel_profile::mono_max_kbps()))
-        std::cerr<<"input: "<<input.source_rate<<" Hz, "<<(input.source_channels==1?"mono file":"stereo file")
+    if(input.format!=lxio::InputFormat::raw || input_mono || (target_kbps<lxvoxel_profile::mono_max_kbps())){
+        std::cerr<<"input: ";
+        if(input.format!=lxio::InputFormat::raw)
+            std::cerr<<lxio::format_name(input.format)<<", "<<input.source_bits<<(input.source_float?" bit float, ":" bit, ");
+        std::cerr<<input.source_rate<<" Hz, "<<(input.source_channels==1?"mono file":"stereo file")
                  <<(input.source_rate!=48000?", resampled to 48000 Hz (LXSRC)":"")
                  <<(input_mono?", mono content":"")<<", stereo width "<<std::lround(lxvoxel_profile::width_db())<<" dB -> "
                  <<(lxvoxel_profile::mono()?(lxvoxel_profile::ps()?"mono core + parametric stereo":"mono core"):"stereo core")<<"\n";
+    }
     lxvoxel::metadata::Metadata imported_metadata;
-    if(flac_input && import_metadata) imported_metadata=lxvoxel::metadata::read_flac(input_path);
+    if(import_metadata){
+        // Tags never stop an encode: a damaged tag block costs the tags, not the audio.
+        const bool from_stdin=input_path.native().size()==1 && input_path.native()[0]=='-';
+        if(input.format==lxio::InputFormat::flac && !from_stdin){
+            try{ imported_metadata=lxvoxel::metadata::read_flac(input_path); }
+            catch(const std::exception& e){ std::cerr<<"warning: tags not imported ("<<e.what()<<")\n"; }
+        }
+        for(const auto& tag:input.tags) lxvoxel::metadata::import_tag(imported_metadata,tag.first,tag.second);
+    }
     const size_t ns=nf/2;double dur=double(ns)/48000.0;
     // v0.57 low-rate mode: parametric stereo from the original, then the core gets M = (L+R)/2 in both channels.
     std::vector<uint8_t> ps_payload; lx_ps::Stats ps_stats;

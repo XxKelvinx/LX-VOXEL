@@ -77,7 +77,11 @@ Metadata read_vox(std::istream& input,
                   uint32_t sample_rate) noexcept;
 
 // Imports native FLAC VORBIS_COMMENT and PICTURE blocks without transcoding or
-// interpreting image bytes.
+// interpreting image bytes. An ID3v2 tag in front of the FLAC signature is skipped.
 Metadata read_flac(const std::filesystem::path& path);
+
+// One text tag under its Vorbis-comment key (TITLE, ARTIST, ALBUM, DATE, ...); unknown keys are ignored.
+// Used for the tags of WAV and AIFF input.
+void import_tag(Metadata& metadata, const std::string& key, const std::string& value);
 
 } // namespace lxvoxel::metadata

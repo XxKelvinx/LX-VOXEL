@@ -177,7 +177,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #if !defined(LXVOXEL_SINGLE_THREAD)
         void run(){
             for(;;){
-                int n; while((n=cmd.load(std::memory_order_acquire))==0) _mm_pause();
+                int n; while((n=cmd.load(std::memory_order_acquire))==0) lx_cpu_relax();
                 if(n<0) break;
                 execute(n);
                 cmd.store(0,std::memory_order_release);
@@ -196,7 +196,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #if defined(LXVOXEL_SINGLE_THREAD)
             if(pending){const int n=pending; pending=0; execute(n);}
 #else
-            while(cmd.load(std::memory_order_acquire)!=0) _mm_pause();
+            while(cmd.load(std::memory_order_acquire)!=0) lx_cpu_relax();
 #endif
         }
         void stop(){
@@ -235,7 +235,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #if !defined(LXVOXEL_SINGLE_THREAD)
         void run(){
             for(;;){
-                int c; while((c=cmd.load(std::memory_order_acquire))==0) _mm_pause();
+                int c; while((c=cmd.load(std::memory_order_acquire))==0) lx_cpu_relax();
                 if(c<0) break;
                 execute();
                 cmd.store(0,std::memory_order_release);
@@ -254,7 +254,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 #if defined(LXVOXEL_SINGLE_THREAD)
             if(pending){pending=false;execute();}
 #else
-            while(cmd.load(std::memory_order_acquire)!=0) _mm_pause();
+            while(cmd.load(std::memory_order_acquire)!=0) lx_cpu_relax();
 #endif
         }
         void stop(){

@@ -24,6 +24,19 @@
 #if defined(LXVOXEL_NEON) || defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+// Spin-wait hint of the worker threads (the x86 PAUSE; YIELD on AArch64).
+static inline void lx_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    _mm_pause();
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ __volatile__("yield");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN

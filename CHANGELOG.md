@@ -4,6 +4,30 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64.1 (2026-12-06)
+
+- **Trellis search for CPUs without AVX2 and for ARM.** v0.64 had a vector search for AVX2 only; on the SSE4.1 path
+  and on ARM the search was scalar and the encoder slower than v0.63. There is now a 128-bit search, written once
+  over a small set of vector operations that exists for SSE4.1 and for AArch64 NEON. The eight states sit in two
+  vectors ordered by union quantiser (states 0,1,4,5 use A0, states 2,3,6,7 use A1), so the butterfly is two
+  interleaves, and the cost rows are read at the neighbourhood slot of every state with byte shuffles
+  (PSHUFB, TBL). Same result as the scalar search bit for bit; no bitstream change.
+  - SSE4.1: 40 cycles per coefficient against 169 for the scalar search (Core Ultra 7 270K Plus, performance core;
+    54 against 230 on an efficiency core; the AVX2 search needs 21 to 23).
+  - Encoder on the SSE4.1 path, 6 hold songs, times real time, v0.63 -> v0.64 -> v0.64.1: 32 kbit/s 53 -> 42 -> 51,
+    64 44 -> 35 -> 43, 96 43 -> 32 -> 42, 160 44 -> 30 -> 44. The AVX2 path is unchanged.
+  - NEON: checked as AArch64 Linux code (GCC 14.2) under the emulator qemu-user 10.0, not on ARM hardware, so
+    there are no speed numbers. The NEON search gives the result of the scalar search on the test bench
+    (1536 cases) and byte-identical files in the whole encoder (2 hold songs, 16 / 32 / 64 / 96 / 160 kbit/s). On
+    AArch64 the multiply-adds of the search are fused, in the scalar search and in the NEON search alike. 32-bit
+    ARM keeps the scalar search.
+- Fix: the ARM build did not compile. The worker threads of the encoder used `_mm_pause`, and the NEON pre-rotation
+  of the MDCT used a `std::array` as a pointer. Encoder and decoder now build for AArch64 Linux (GCC 14.2) and run
+  under qemu: the files are within 0.2 % of the size of the x86 files at the same signal-to-noise ratio (they are
+  not byte-identical, GCC contracts multiply-adds on AArch64), and the ARM decoder is within 1.1e-6 of the x86
+  decoder on files of either encoder. The C++ sources also compile with clang 19 for arm64-pc-windows-msvc.
+- CMake: `LXVOXEL_SINGLE_THREAD` now also applies to the ARM encoder object (it was honoured on x86 only).
+
 ## v0.64 (2026-12-06)
 
 - **The quantiser is now TCQ exactly as specified in JPEG 2000 Part 2** (ITU-T T.801 (08/2002) | ISO/IEC 15444-2,

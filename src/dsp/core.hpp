@@ -183,8 +183,8 @@ struct MDCT2048 {
         const float32x4_t vscale=vdupq_n_f32(scale);
         for(i=0;i+4<=N4;i+=4){
             const float32x4x2_t z=vld2q_f32(yp+2*i);
-            const float32x4_t t0=vld1q_f32(trig+i);
-            const float32x4_t t1=vld1q_f32(trig+N4+i);
+            const float32x4_t t0=vld1q_f32(trig.data()+i);
+            const float32x4_t t1=vld1q_f32(trig.data()+N4+i);
             const float32x4_t rr=vmulq_f32(vsubq_f32(vmulq_f32(z.val[0],t0),vmulq_f32(z.val[1],t1)),vscale);
             const float32x4_t ii=vmulq_f32(vaddq_f32(vmulq_f32(z.val[1],t0),vmulq_f32(z.val[0],t1)),vscale);
             vst1q_f32(fft.re.data()+i,rr);

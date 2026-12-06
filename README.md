@@ -6,17 +6,20 @@ LX-VOXEL is a lossy audio codec I've been building for files: music you encode o
 streaming codec. The encoder looks at the whole track before it decides where the bits go, and that is a big part of
 why it sounds the way it does.
 
-The goal I set myself was simple to say and hard to do: beat Opus at the same bitrate, from 48 up to 256 kbit/s. As of
-v0.58 it does, in both metrics I measure with, on songs I never tuned on. Details and the honest caveats are below and
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+The goal I set myself was simple to say and hard to do: beat Opus at the same bitrate. From 48 up to 256 kbit/s it
+has done that since v0.58, in both metrics I measure with, on songs I never tuned on. Below 48 kbit/s the metrics
+stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-AAC and far ahead of Opus (see
+[Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The file format can still change between versions, and for now the decoder only reads files
-from the current format (v0.56 and newer).
+It is still experimental. The current version is v0.64.1. The file format still changes between versions, and a
+decoder reads only the files of its own format version (older files are rejected).
 
 ## How it compares to Opus
 
-Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 to v0.58 measure the same within ±0.01 at 48–128 kbit/s
-(from 32 kbit/s up, v0.59 produces exactly the same files as v0.56). Diff is LX minus Opus.
+Hold set (40 songs), LX-VOXEL against Opus, measured with v0.54. I have not re-run the full table since. Each
+version up to v0.64 moved LX-VOXEL by less than half an LXP point at these rates, mostly upwards (see the
+[changelog](CHANGELOG.md)). Diff is LX minus Opus.
 
 | kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -27,9 +30,9 @@ Hold set (40 songs), LX-VOXEL v0.54 against Opus. v0.56 to v0.58 measure the sam
 | 192 | 94.67 | 96.97 | **+2.30** | 4.957 | 4.986 | **+0.029** | 39 / 40 |
 | 256 | 96.18 | 98.73 | **+2.56** | 4.977 | 4.994 | **+0.016** | 40 / 40 |
 
-At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480. Encoding a song
-in a single pass runs at about 189× realtime, roughly as fast as Opus through ffmpeg on the same machine (the
-exact-rate default takes 2–3 passes).
+At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480 (measured
+with v0.48). The encoder runs at 53 to 73 times real time with AVX2 and at 42 to 51 times on CPUs that only have
+SSE4.1 (v0.64.1, exact-rate default, one thread, Core Ultra 7 270K Plus).
 
 A few things you should know about these numbers:
 
@@ -47,7 +50,29 @@ has a pitch pre-filter for that and I don't (yet).
 
 ### Below 48 kbit/s
 
-This is where Opus is still better, and I'd rather say it plainly. LX-VOXEL goes down to 16 kbit/s:
+Below 48 kbit/s I no longer compare codecs with the metrics, and I took the metric tables out of this section. At
+these rates every codec replaces part of the signal with something synthetic (noise fill, band replication,
+parametric stereo). LXP and Zimtohrli measure how close the result is to the original, not how good the
+replacement sounds. Two things made me stop trusting them down here:
+
+- Both metrics put Opus ahead of xHE-AAC at about 40 and 50 kbit/s. By ear it is clearly the other way round.
+- The noise fill of v0.63 (INF) was a large step by ear from 16 to 48 kbit/s. The metrics saw much less of it, at
+  32 to 48 kbit/s almost nothing.
+
+So this is a rating by ear:
+
+| Codec | Below 48 kbit/s |
+|---|---|
+| **LX-VOXEL** | **Very good** |
+| xHE-AAC | Good |
+| Opus | Bad |
+
+This is my own open listening, not a blind test: 10 songs at about 38 and 49 kbit/s, xHE-AAC encoded with exhale
+1.2.2 and decoded with FDK, Opus as libopus through ffmpeg. LX-VOXEL keeps mids, lows and voices better and is a
+little better in the highs. xHE-AAC keeps far more detail than Opus, but its energy fluctuates too much. exhale
+does not go below 36 kbit/s stereo and has no low-rate speech tools; other xHE-AAC encoders were not tested.
+
+LX-VOXEL goes down to 16 kbit/s:
 
 - **16–21 kbit/s:** mono core plus parametric stereo (PS). Only the mid channel is coded, and a small parametric
   stereo layer (about 1–2 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
@@ -60,31 +85,12 @@ This is where Opus is still better, and I'd rather say it plainly. LX-VOXEL goes
 
 Why not the stereo core below 32: at these rates I care more about artefacts than about the stage, and full stereo
 spends too many bits on the side channel. The hybrid keeps the stage where it matters most and leaves the rest to PS.
-On the 40-song hold set, against mono + PS only (LXP / Zimtohrli MOS):
+You can force a mode with `--ps`, `--hybrid` (from 20 kbit/s), `--stereo` (from 25 kbit/s) or `--mono`. How the
+switch points were found is in the [changelog](CHANGELOG.md) (v0.59).
 
-| kbit/s | mono + PS | hybrid on every song | automatic choice |
-|---:|---:|---:|---:|
-| 21 | 54.96 / 3.346 | 54.76 / 3.172 | (PS) |
-| 22 | 55.46 / 3.428 | 56.12 / 3.317 | +0.44 / −0.004 |
-| 24 | 56.22 / 3.533 | 58.15 / 3.524 | +1.70 / +0.027 |
-| 28 | 57.06 / 3.648 | 60.68 / 3.799 | +3.34 / +0.152 |
-
-At 21 kbit/s the hybrid loses on 39 of 40 songs in Zimtohrli, so it starts at 22. At 28 kbit/s it is ahead on 37 of
-40. You can force a mode with `--ps`, `--hybrid` (from 20 kbit/s), `--stereo` (from 25 kbit/s) or `--mono`.
-
-Hold set against Opus, measured with v0.57 (mono up to 23, mono + PS at 24–25, stereo core from 26):
-
-| kbit/s | LXP vs Opus | Zimtohrli vs Opus |
-|---:|---:|---:|
-| 16 | −5.20 | −0.667 |
-| 24 | −3.52 | −0.380 |
-| 28 | +0.77 | −0.287 |
-| 32 | +1.02 | −0.180 |
-| 40 | +1.03 | −0.114 |
-| 48 | **+5.36** | **+0.113** |
-
-The mono core helped a lot at 16 kbit/s (Zimtohrli +0.46 over the old stereo core, better on all 40 songs), but Opus
-with its speech/music hybrid is simply hard to beat this low.
+Up to 88 kbit/s the highs that the codec cannot afford to code are filled with noise that follows the original in
+level, in time (4 slots per block) and in stereo position (INF, since v0.63). That is most of what makes the low
+rates sound the way they do.
 
 ## How it works (short version)
 
@@ -135,7 +141,10 @@ That gives you `lxvoxel-enc`, `lxvoxel-dec` and the decoder library `lxvoxel` (D
 [include/lxvoxel/lxvoxel.h](include/lxvoxel/lxvoxel.h)). Linux builds the same way. If Python 3 is around, the MinGW
 build uses it for a small step that keeps the AVX2 code path from being swapped for the SSE one by the linker.
 
-The encoder picks SSE4.1, AVX2+FMA or NEON at runtime, and all paths produce the same bits.
+On x86, encoder and decoder pick SSE4.1 or AVX2+FMA at run time; SSE4.1 is the minimum, so CPUs without AVX2 work
+and since v0.64.1 they encode as fast as with v0.63 again. On 64-bit ARM both use NEON: built with GCC and checked
+under the qemu emulator, not yet run on ARM hardware. Files written on different paths are not byte-identical, but
+every decoder reads all of them.
 
 ## Using it
 
@@ -154,8 +163,8 @@ lxvoxel-dec song.vox song.f32
 - Stereo mode: `--ps` (mono core + parametric stereo), `--hybrid` (stereo below 2.1 kHz + PS above, from 20 kbit/s),
   `--stereo` (the stereo core, default from 32, allowed from 25) or `--mono`. Without an option the encoder picks PS
   or the hybrid below 32 kbit/s by itself. A mono song (left = right) gets the mono core automatically.
-- `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder usually runs its
-  pass 2–3 times (66–77× realtime). `--fbr` adds whole-track probes on top and is slower.
+- `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder runs its
+  pass 1 to 3 times (53 to 73 times real time with AVX2). `--fbr` adds whole-track probes on top and is slower.
 - `--verify` decodes the finished file once more and checks it against the encoder's own decode.
 
 ## Status and known issues
@@ -163,7 +172,9 @@ lxvoxel-dec song.vox song.f32
 - **No WAV in or out yet**, and FLAC input needs Windows. Raw `.f32` input has to be 48 kHz stereo.
 - **Rare encoder crash with 2 threads**, roughly 1 in 300 runs under heavy load. With `LX_THREADS=1` it doesn't happen
   and the output is bit-identical. I'm hunting it.
-- **Below 48 kbit/s** Opus is still ahead (see above). Files from the mono core need a v0.57 or newer decoder.
+- **Below 48 kbit/s** the comparison with other codecs is by ear only (see above).
+- **Old files:** a decoder reads only the files of its own format version; v0.64 files need a v0.64 decoder.
+- **ARM:** builds and passes its checks under emulation; the speed on real hardware has not been measured.
 - The only environment variables are `LX_THREADS` (1 or 2) and `LXVOXEL_FORCE_BASELINE` (forces the SSE4.1 path).
   All tuning is a fixed profile in [src/release_defaults.hpp](src/release_defaults.hpp).
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.64.0 LANGUAGES C CXX)
+project(LX_VOXEL VERSION 0.64.1 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -149,6 +149,9 @@ else()
   target_compile_definitions(lxvoxel_encoder_neon PRIVATE
     LXVOXEL_ENCODER_VARIANT=1
     LXVOXEL_ENCODER_ENTRY=lxvoxel_encoder_neon_main)
+  if(LXVOXEL_SINGLE_THREAD)
+    target_compile_definitions(lxvoxel_encoder_neon PRIVATE LXVOXEL_SINGLE_THREAD=1)
+  endif()
   lxvoxel_apply_neon_optimizations(lxvoxel_encoder_neon)
   set(LXVOXEL_ENCODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_encoder_neon>)
 

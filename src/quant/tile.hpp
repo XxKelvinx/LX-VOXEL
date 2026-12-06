@@ -30,6 +30,12 @@
 #include <cstdlib>
 #if defined(__SSE4_1__)
 #include <immintrin.h>
+#elif defined(LXVOXEL_TCQ_NEON) || ((defined(__aarch64__) || defined(_M_ARM64)) && !defined(__AARCH64EB__))
+// AArch64 (little endian): the trellis search uses NEON. 32-bit ARM stays with the scalar search.
+#include <arm_neon.h>
+#ifndef LXVOXEL_TCQ_NEON
+#define LXVOXEL_TCQ_NEON 1
+#endif
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -267,14 +273,14 @@ inline thread_local const float* g_tcq_eta=nullptr;
 // Candidate arithmetic, written out operation by operation (explicit fused multiply-add) so that the scalar search
 // and the vector search give the same bits whatever the compiler's contraction policy is.
 static inline float tcq_fmadd(float a,float b,float c){   // a*b + c
-#if defined(__FMA__)
+#if defined(__FMA__) || defined(LXVOXEL_TCQ_NEON)
     return std::fma(a,b,c);
 #else
     return a*b+c;
 #endif
 }
 static inline float tcq_fnmadd(float a,float b,float c){   // c - a*b
-#if defined(__FMA__)
+#if defined(__FMA__) || defined(LXVOXEL_TCQ_NEON)
     return std::fma(-a,b,c);
 #else
     return c-a*b;
@@ -320,11 +326,10 @@ static inline void j2k_cands(float u,float lp,float et,const float* x,TcqCand& c
 // the index under the current adaptive model (survivor-path neighbourhood, sign included). T.801 leaves the
 // encoder's search open (D.3 is informative); the decoder only follows the state machine.
 // pos[i] = index of coordinate i inside its coding tile (neighbourhood resets).
-#if !defined(__AVX2__)
-// Scalar search (also the reference of the vector search: same bits). No resume, `start` is ignored.
-struct TcqTrace { int32_t val[TCQ_MAXN][8]; uint8_t from[TCQ_MAXN][8]; };
-inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* price=nullptr){
-    (void)start;
+// Scalar search: the reference of the vector searches (same bits in a build with the same floating-point contraction)
+// and the search of builds without a vector version. No resume. LXVOXEL_TCQ_SCALAR selects it in every build.
+struct TcqTraceScalar { int32_t val[TCQ_MAXN][8]; uint8_t from[TCQ_MAXN][8]; };
+inline void tcq_quantize_scalar(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTraceScalar& tr,const float* price){
     const float* const eta=g_tcq_eta;
     constexpr float INF=std::numeric_limits<float>::infinity();
     constexpr int PE[8]={0,2,5,7,1,3,4,6}, PO[8]={1,3,4,6,0,2,5,7};   // parent of a state through an even | odd index
@@ -356,7 +361,7 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
     int st=0; for(int s=1;s<8;++s) st=cost[s]<cost[st]?s:st;
     for(int i=n-1;i>=0;--i){ out[i]=tr.val[i][st]; st=tr.from[i][st]; }
 }
-#else
+#if defined(__AVX2__) && !defined(LXVOXEL_TCQ_SCALAR)
 // Vector search (AVX2), same result as the scalar search bit for bit. Everything that does not depend on the
 // trellis state is computed ahead of the Viterbi recursion:
 //   stage 1 (8 coefficients per vector, two blocks ahead, into a small ring): the candidates of both union quantisers
@@ -543,6 +548,322 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
         const uint32_t word=uint32_t(w.a1[i+1][s8>>3]); const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;
         out[i]=w.sV[((p8>>4)&1u)*2+(word>>8)][i]&-int32_t((word&255u)!=0u); s8=p8;
     }
+}
+#elif (defined(__SSE4_1__) || defined(LXVOXEL_TCQ_NEON)) && !defined(LXVOXEL_TCQ_SCALAR)
+// Vector search with 4 lanes per vector (SSE4.1 or AArch64 NEON), same result as the scalar search bit for bit. The plan is the one of the
+// AVX2 search with two changes. The eight states sit in two vectors, ordered by union quantiser:
+//     X = states 0,1,4,5 (A0)      Y = states 2,3,6,7 (A1)      lane l = 0..7 counts X, then Y
+// so that a vector needs the table rows of one quantiser only, and the butterfly is two interleaves:
+//     X' = even branch of lanes (0,4,1,5) | odd branch of lanes (1,5,0,4)
+//     Y' = even branch of lanes (3,7,2,6) | odd branch of lanes (2,6,3,7)
+// And the look-up by neighbourhood slot comes first: the three table rows of a coefficient are read at the slot of
+// every lane with byte shuffles (a row of 6 slots is a 24-byte table), then the costs are computed per lane.
+// A level word is min(|level|,16) in each of its four bytes, so the sum of two words is the shuffle index of the
+// next slot in every byte. The vector operations are the small set q4 below, once for SSE4.1 and once for NEON;
+// the search itself is written once. On NEON the multiply-adds are fused, as in the scalar search of that build.
+namespace q4 {
+#if defined(__SSE4_1__)
+typedef __m128 F; typedef __m128i I;
+static inline F f_load(const float* p){ return _mm_load_ps(p); }
+static inline F f_loadu(const float* p){ return _mm_loadu_ps(p); }
+static inline void f_store(float* p,F v){ _mm_store_ps(p,v); }
+static inline F f_set1(float x){ return _mm_set1_ps(x); }
+static inline F f_dup(const float* p){ return _mm_set1_ps(*p); }
+static inline F f_add(F a,F b){ return _mm_add_ps(a,b); }
+static inline F f_sub(F a,F b){ return _mm_sub_ps(a,b); }
+static inline F f_mul(F a,F b){ return _mm_mul_ps(a,b); }
+static inline F f_madd(F a,F b,F c){ return _mm_add_ps(_mm_mul_ps(a,b),c); }    // a*b + c, as tcq_fmadd of this build
+static inline F f_nmadd(F a,F b,F c){ return _mm_sub_ps(c,_mm_mul_ps(a,b)); }   // c - a*b, as tcq_fnmadd
+static inline F f_min(F a,F b){ return _mm_min_ps(a,b); }                       // a < b ? a : b
+static inline I f_lt(F a,F b){ return _mm_castps_si128(_mm_cmplt_ps(a,b)); }     // all ones where a < b
+static inline I f_gt(F a,F b){ return _mm_castps_si128(_mm_cmpgt_ps(a,b)); }
+static inline I f_ge(F a,F b){ return _mm_castps_si128(_mm_cmpge_ps(a,b)); }
+static inline F f_floor(F a){ return _mm_floor_ps(a); }
+static inline F f_ceil(F a){ return _mm_ceil_ps(a); }
+static inline F f_neg(F a){ return _mm_xor_ps(a,_mm_set1_ps(-0.f)); }
+static inline F f_abs(F a){ return _mm_andnot_ps(_mm_set1_ps(-0.f),a); }
+static inline F f_sel(I m,F t,F e){ return _mm_blendv_ps(e,t,_mm_castsi128_ps(m)); }   // m ? t : e
+static inline F f_mask(I m,F a){ return _mm_and_ps(_mm_castsi128_ps(m),a); }
+static inline F f_zip_lo(F a,F b){ return _mm_unpacklo_ps(a,b); }               // a0 b0 a1 b1
+static inline F f_zip_hi(F a,F b){ return _mm_unpackhi_ps(a,b); }               // a2 b2 a3 b3
+static inline F f_swap(F a){ return _mm_shuffle_ps(a,a,0x4E); }                 // a2 a3 a0 a1
+static inline I f_bits(F a){ return _mm_castps_si128(a); }
+static inline F i_bits(I a){ return _mm_castsi128_ps(a); }
+static inline I f_trunc(F a){ return _mm_cvttps_epi32(a); }
+static inline F i_float(I a){ return _mm_cvtepi32_ps(a); }
+static inline I i_load(const int32_t* p){ return _mm_load_si128((const __m128i*)p); }
+static inline void i_store(int32_t* p,I v){ _mm_store_si128((__m128i*)p,v); }
+static inline void i_storeu(int32_t* p,I v){ _mm_storeu_si128((__m128i*)p,v); }
+static inline I i_set1(int32_t x){ return _mm_set1_epi32(x); }
+static inline I i_zero(){ return _mm_setzero_si128(); }
+static inline I i_dup(const int32_t* p){ return _mm_set1_epi32(*p); }
+static inline I i_dup2(const int32_t* p){ return _mm_shuffle_epi32(_mm_loadl_epi64((const __m128i*)p),0x44); }   // p0 p1 p0 p1
+static inline I i_u8x4(const uint8_t* p){ int32_t v; std::memcpy(&v,p,4); return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(v)); }
+static inline I i_and(I a,I b){ return _mm_and_si128(a,b); }
+static inline I i_or(I a,I b){ return _mm_or_si128(a,b); }
+static inline I i_xor(I a,I b){ return _mm_xor_si128(a,b); }
+static inline I i_andnot(I m,I a){ return _mm_andnot_si128(m,a); }              // ~m & a
+static inline I i_add(I a,I b){ return _mm_add_epi32(a,b); }
+static inline I i_sub(I a,I b){ return _mm_sub_epi32(a,b); }
+static inline I i_lin2(I a,I b,int ca,int cb){ return _mm_madd_epi16(_mm_or_si128(a,_mm_slli_epi32(b,16)),_mm_set1_epi32((cb<<16)|ca)); }   // a*ca + b*cb, all below 2^15
+static inline I i_abs(I a){ return _mm_abs_epi32(a); }
+static inline I i_min(I a,I b){ return _mm_min_epi32(a,b); }
+static inline I i_max(I a,I b){ return _mm_max_epi32(a,b); }
+static inline I i_gt(I a,I b){ return _mm_cmpgt_epi32(a,b); }
+static inline I i_eq(I a,I b){ return _mm_cmpeq_epi32(a,b); }
+static inline I i_sll(I a,int n){ return _mm_slli_epi32(a,n); }
+static inline I i_srl(I a,int n){ return _mm_srli_epi32(a,n); }
+static inline I i_sel(I m,I t,I e){ return _mm_castps_si128(_mm_blendv_ps(_mm_castsi128_ps(e),_mm_castsi128_ps(t),_mm_castsi128_ps(m))); }   // m ? t : e, m all ones or zero per lane
+static inline I i_zip_lo(I a,I b){ return _mm_unpacklo_epi32(a,b); }
+static inline I i_zip_hi(I a,I b){ return _mm_unpackhi_epi32(a,b); }
+static inline I i_swap(I a){ return _mm_shuffle_epi32(a,0x4E); }
+static inline int i_mask4(I m){ return _mm_movemask_ps(_mm_castsi128_ps(m)); }  // bit l = lane l is all ones
+static inline int i_mask8(I a,I b){ return _mm_movemask_ps(_mm_castsi128_ps(a))|(_mm_movemask_ps(_mm_castsi128_ps(b))<<4); }   // lanes of a, then of b
+static inline I b_add(I a,I b){ return _mm_add_epi8(a,b); }
+static inline I b_lut16(const uint8_t* t){ return _mm_loadu_si128((const __m128i*)t); }
+static inline I b_rep(I a){ return _mm_shuffle_epi8(a,_mm_setr_epi8(0,0,0,0,4,4,4,4,8,8,8,8,12,12,12,12)); }   // byte 0 of each lane into its four bytes
+// look-up of 32-bit entries in an aligned table of 4: idx holds 4*entry + (0,1,2,3) per lane
+static inline I b_tbl4(const void* p,I idx){ return _mm_shuffle_epi8(_mm_load_si128((const __m128i*)p),idx); }
+// byte look-up in a table of 16: index 0..15 gives the entry, 16..127 gives 0
+static inline I b_tbl16(I table,I idx){ return _mm_shuffle_epi8(table,_mm_adds_epu8(idx,_mm_set1_epi8(0x70))); }
+// byte look-up in a table of 32 (two aligned halves in memory), index 0..31; the index is prepared once per vector
+struct Ctl { I lo, hi; };
+static inline Ctl b_ctl(I idx){ return Ctl{_mm_adds_epu8(idx,_mm_set1_epi8(0x70)),_mm_sub_epi8(idx,_mm_set1_epi8(16))}; }
+static inline I b_tbl32(const void* p,const Ctl& k){
+    return _mm_or_si128(_mm_shuffle_epi8(_mm_load_si128((const __m128i*)p),k.lo),_mm_shuffle_epi8(_mm_load_si128((const __m128i*)p+1),k.hi));
+}
+#else
+// AArch64 NEON. I is int32x4_t; a comparison gives all ones or zero per lane.
+typedef float32x4_t F; typedef int32x4_t I;
+static inline uint32x4_t n_u32(I a){ return vreinterpretq_u32_s32(a); }
+static inline uint8x16_t n_u8(I a){ return vreinterpretq_u8_s32(a); }
+static inline I n_i(uint32x4_t a){ return vreinterpretq_s32_u32(a); }
+static inline I n_ib(uint8x16_t a){ return vreinterpretq_s32_u8(a); }
+static inline F f_load(const float* p){ return vld1q_f32(p); }
+static inline F f_loadu(const float* p){ return vld1q_f32(p); }
+static inline void f_store(float* p,F v){ vst1q_f32(p,v); }
+static inline F f_set1(float x){ return vdupq_n_f32(x); }
+static inline F f_dup(const float* p){ return vld1q_dup_f32(p); }
+static inline F f_add(F a,F b){ return vaddq_f32(a,b); }
+static inline F f_sub(F a,F b){ return vsubq_f32(a,b); }
+static inline F f_mul(F a,F b){ return vmulq_f32(a,b); }
+static inline F f_madd(F a,F b,F c){ return vfmaq_f32(c,a,b); }                 // a*b + c fused, as tcq_fmadd of this build
+static inline F f_nmadd(F a,F b,F c){ return vfmsq_f32(c,a,b); }                // c - a*b fused, as tcq_fnmadd
+static inline F f_min(F a,F b){ return vminq_f32(a,b); }                        // no NaN in the search; the sign of a zero decides nothing
+static inline I f_lt(F a,F b){ return n_i(vcltq_f32(a,b)); }
+static inline I f_gt(F a,F b){ return n_i(vcgtq_f32(a,b)); }
+static inline I f_ge(F a,F b){ return n_i(vcgeq_f32(a,b)); }
+static inline F f_floor(F a){ return vrndmq_f32(a); }
+static inline F f_ceil(F a){ return vrndpq_f32(a); }
+static inline F f_neg(F a){ return vnegq_f32(a); }
+static inline F f_abs(F a){ return vabsq_f32(a); }
+static inline F f_sel(I m,F t,F e){ return vbslq_f32(n_u32(m),t,e); }
+static inline F f_mask(I m,F a){ return vreinterpretq_f32_s32(vandq_s32(m,vreinterpretq_s32_f32(a))); }
+static inline F f_zip_lo(F a,F b){ return vzip1q_f32(a,b); }
+static inline F f_zip_hi(F a,F b){ return vzip2q_f32(a,b); }
+static inline F f_swap(F a){ return vextq_f32(a,a,2); }
+static inline I f_bits(F a){ return vreinterpretq_s32_f32(a); }
+static inline F i_bits(I a){ return vreinterpretq_f32_s32(a); }
+static inline I f_trunc(F a){ return vcvtq_s32_f32(a); }
+static inline F i_float(I a){ return vcvtq_f32_s32(a); }
+static inline I i_load(const int32_t* p){ return vld1q_s32(p); }
+static inline void i_store(int32_t* p,I v){ vst1q_s32(p,v); }
+static inline void i_storeu(int32_t* p,I v){ vst1q_s32(p,v); }
+static inline I i_set1(int32_t x){ return vdupq_n_s32(x); }
+static inline I i_zero(){ return vdupq_n_s32(0); }
+static inline I i_dup(const int32_t* p){ return vld1q_dup_s32(p); }
+static inline I i_dup2(const int32_t* p){ const int32x2_t h=vld1_s32(p); return vcombine_s32(h,h); }
+static inline I i_u8x4(const uint8_t* p){ uint32_t v; std::memcpy(&v,p,4); return n_i(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(uint64_t(v)))))); }
+static inline I i_and(I a,I b){ return vandq_s32(a,b); }
+static inline I i_or(I a,I b){ return vorrq_s32(a,b); }
+static inline I i_xor(I a,I b){ return veorq_s32(a,b); }
+static inline I i_andnot(I m,I a){ return vbicq_s32(a,m); }
+static inline I i_add(I a,I b){ return vaddq_s32(a,b); }
+static inline I i_sub(I a,I b){ return vsubq_s32(a,b); }
+static inline I i_lin2(I a,I b,int ca,int cb){ return vmlaq_n_s32(vmulq_n_s32(a,ca),b,cb); }
+static inline I i_abs(I a){ return vabsq_s32(a); }
+static inline I i_min(I a,I b){ return vminq_s32(a,b); }
+static inline I i_max(I a,I b){ return vmaxq_s32(a,b); }
+static inline I i_gt(I a,I b){ return n_i(vcgtq_s32(a,b)); }
+static inline I i_eq(I a,I b){ return n_i(vceqq_s32(a,b)); }
+static inline I i_sll(I a,int n){ return vshlq_s32(a,vdupq_n_s32(n)); }
+static inline I i_srl(I a,int n){ return n_i(vshlq_u32(n_u32(a),vdupq_n_s32(-n))); }
+static inline I i_sel(I m,I t,I e){ return vbslq_s32(n_u32(m),t,e); }
+static inline I i_zip_lo(I a,I b){ return vzip1q_s32(a,b); }
+static inline I i_zip_hi(I a,I b){ return vzip2q_s32(a,b); }
+static inline I i_swap(I a){ return vextq_s32(a,a,2); }
+static inline int i_mask4(I m){ static const uint32_t k[4]={1u,2u,4u,8u}; return int(vaddvq_u32(vandq_u32(n_u32(m),vld1q_u32(k)))); }
+static inline int i_mask8(I a,I b){ static const uint32_t k[8]={1u,2u,4u,8u,16u,32u,64u,128u};
+    return int(vaddvq_u32(vorrq_u32(vandq_u32(n_u32(a),vld1q_u32(k)),vandq_u32(n_u32(b),vld1q_u32(k+4))))); }
+static inline I b_add(I a,I b){ return n_ib(vaddq_u8(n_u8(a),n_u8(b))); }
+static inline I b_lut16(const uint8_t* t){ return n_ib(vld1q_u8(t)); }
+static inline I b_rep(I a){ static const uint8_t k[16]={0,0,0,0,4,4,4,4,8,8,8,8,12,12,12,12}; return n_ib(vqtbl1q_u8(n_u8(a),vld1q_u8(k))); }
+static inline I b_tbl4(const void* p,I idx){ return n_ib(vqtbl1q_u8(vld1q_u8((const uint8_t*)p),n_u8(idx))); }
+static inline I b_tbl16(I table,I idx){ return n_ib(vqtbl1q_u8(n_u8(table),n_u8(idx))); }   // an index of 16 and more gives 0
+struct Ctl { I idx; };
+static inline Ctl b_ctl(I idx){ return Ctl{idx}; }
+static inline I b_tbl32(const void* p,const Ctl& k){
+    uint8x16x2_t t; t.val[0]=vld1q_u8((const uint8_t*)p); t.val[1]=vld1q_u8((const uint8_t*)p+16);
+    return n_ib(vqtbl2q_u8(t,n_u8(k.idx)));
+}
+#endif
+}
+struct TcqTrace {
+    static constexpr int N=TCQ_MAXN, R=32;
+    // stage 1 ring (index i & 31), by candidate c = 2 * set + (0 even branch | 1 odd branch).
+    // sA = level word; sPk = first table row of the context + 3 bits per candidate (column)
+    alignas(16) float sLp[R], sDz[R], sD[4][R];
+    alignas(16) int32_t sPk[R], sA[4][R], sAo2[R][2], sAom2[R][2], sM1[R], sM2[R];
+    alignas(16) float py[4], pp[4], pe[4]; uint8_t pg[4], pt[4], pq[4];   // padded inputs of the last block
+    // kept for the back trace and for resuming
+    alignas(16) int32_t sV[4][N+8];      // levels of the candidates
+    alignas(16) int32_t a1[N+1][8];      // level word before coefficient i on the path of each lane
+    alignas(16) float cost[N/8+2][8];    // path cost before every 8th coefficient
+    uint8_t wb[N+8];                     // per lane: the odd branch won
+};
+struct TcqIn { const float* y; const float* price; const float* eta; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; int n; };
+static inline q4::F tcq_tail4(q4::I m){   // bits of the escape tail: m >= NBIN ? 2*floor(log2(m-NBIN+1))+1 : 0
+    using namespace q4;
+    const I tl=i_max(i_sub(m,i_set1(Model::NBIN-1)),i_set1(1));
+    const I e=i_srl(f_bits(i_float(tl)),23);   // 127 + floor(log2)
+    return f_mask(i_gt(m,i_set1(Model::NBIN-1)),i_float(i_sub(i_add(e,e),i_set1(253))));
+}
+// Stage 1: candidates of the coefficients [b, b+4), b a multiple of 4 (same arithmetic as j2k_cands), into the ring.
+// The last coefficient of the segment gets full masks (its successor is unknown). Two short cuts that do not change
+// a bit: without eta the distortion is d*d, and while every |u| of the block is below 8.5 no candidate reaches the
+// escape tail. xs = the sign costs as tables of 4 by min(|index|,3): [8*set] positive, [8*set+4] negative.
+static inline __attribute__((always_inline)) void tcq_stage1(TcqTrace& w,const TcqIn& in,const float* xs,int b){
+    using namespace q4;
+    const int left=in.n-b; const bool pad=left<5;
+    if(pad){
+        for(int k=0;k<4;++k){ const int si=b+(k<left?k:left-1);
+            w.py[k]=in.y[si]; w.pp[k]=in.price?in.price[si]:1.f; w.pe[k]=in.eta?in.eta[si]:0.f;
+            w.pg[k]=in.grp[si]; w.pt[k]=in.tmp[si]; w.pq[k]=k<left-1?in.pos[si+1]:uint8_t(255); }
+    }
+    const float* const py=pad?w.py:in.y+b; const float* const pp=in.price?(pad?w.pp:in.price+b):nullptr;
+    const float* const pe=in.eta?(pad?w.pe:in.eta+b):nullptr;
+    const uint8_t* const pg=pad?w.pg:in.grp+b; const uint8_t* const pt=pad?w.pt:in.tmp+b; const uint8_t* const pq=pad?w.pq:in.pos+b+1;
+    const int rg=b&(TcqTrace::R-1);
+    const F u=f_loadu(py), four=f_set1(4.f);
+    const I zi=i_zero(), i1=i_set1(1), NBv=i_set1(Model::NBIN), c16=i_set1(16), ofs=i_set1(0x03020100);
+    const bool plain=!pe;
+    const bool tail=i_mask4(f_ge(f_abs(u),f_set1(8.5f)))!=0;
+    const F et=pe?f_loadu(pe):f_set1(0.f);
+    const F lp=pp?f_mul(f_set1(in.lam),f_loadu(pp)):f_set1(in.lam);
+    f_store(w.sLp+rg,lp); f_store(w.sDz+rg,f_mul(u,u));
+    // first row of the coefficient's context in the 8-slot table: (temporal*NG + group) * 2 * TCQ_W
+    I pk=i_lin2(i_u8x4(pg),i_u8x4(pt),2*TCQ_W,Model::NG*2*TCQ_W);
+    const I p1=i_u8x4(pq), m1=i_gt(p1,zi);
+    i_store(w.sM1+rg,m1); i_store(w.sM2+rg,i_gt(p1,i1));
+    I wo[2];
+    for(int a=0;a<2;++a){
+        const F ua=a?f_neg(u):u, uq=f_mul(ua,f_set1(0.25f));   // A1(u) = -A0(-u)
+        for(int p=0;p<2;++p){
+            const int c=2*a+p;
+            const F l=p==0?f_sel(f_gt(ua,f_set1(1.5f)),f_madd(f_ceil(f_sub(uq,f_set1(0.25f))),four,f_set1(-1.f)),f_mul(f_floor(f_add(uq,f_set1(0.5f))),four))
+                          :f_sel(f_ge(ua,f_set1(-0.5f)),f_madd(f_ceil(f_sub(uq,f_set1(0.75f))),four,f_set1(1.f)),f_madd(f_floor(uq),four,f_set1(2.f)));
+            const F vf=a?f_neg(l):l;
+            const I v=f_trunc(vf);
+            const I outer=a?i_gt(zi,v):i_gt(v,zi);                                   // the side on which |index| = (|level|+1)/2
+            const I m=i_srl(i_sub(i_abs(v),outer),1);
+            const I neg=a?i_xor(outer,i_eq(m,i1)):i_gt(zi,v);                        // coded sign (A1 negation)
+            const I si=i_add(b_rep(i_sll(i_min(m,i_set1(3)),2)),ofs);
+            F bits=f_sel(neg,i_bits(b_tbl4(xs+8*a+4,si)),i_bits(b_tbl4(xs+8*a,si)));
+            if(tail) bits=f_add(tcq_tail4(m),bits);
+            const F d=f_sub(u,vf);
+            const F dist=plain?f_mul(d,d):f_nmadd(f_mul(et,vf),vf,f_mul(d,d));
+            const I word=b_rep(i_min(i_abs(v),c16));
+            i_storeu(w.sV[c]+b,v); f_store(w.sD[c]+rg,f_madd(lp,bits,dist)); i_store(w.sA[c]+rg,word);
+            pk=i_or(pk,i_sll(i_min(m,NBv),9+3*c));
+            if(p) wo[a]=word;
+        }
+    }
+    // odd-branch words of both sets side by side (and the same with the mask of the next position), for one broadcast
+    const I q0=i_zip_lo(wo[0],wo[1]), q1=i_zip_hi(wo[0],wo[1]);
+    i_store(w.sAo2[rg],q0); i_store(w.sAo2[rg+2],q1);
+    i_store(w.sAom2[rg],i_and(q0,i_zip_lo(m1,m1))); i_store(w.sAom2[rg+2],i_and(q1,i_zip_hi(m1,m1)));
+    i_store(w.sPk+rg,pk);
+}
+constexpr uint8_t Q4_PE[8]={0,4,1,5,3,7,2,6}, Q4_PO[8]={1,5,0,4,2,6,3,7};   // parent lane of a lane through an even | odd index
+// decision byte -> the parent lanes times 8, one byte each (the back trace chain is one shift and one mask)
+struct TcqParents { uint64_t t[256];
+    TcqParents(){ for(int m=0;m<256;++m){ uint64_t v=0; for(int l=0;l<8;++l) v|=uint64_t(8*(((m>>l)&1)?Q4_PO[l]:Q4_PE[l]))<<(8*l); t[m]=v; } } };
+inline const TcqParents& tcq_parents(){ static const TcqParents p; return p; }
+// tab must be aligned to 16 bytes (its rows are shuffle tables).
+inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& w,int start=0,const float* price=nullptr){
+    using namespace q4;
+    static_assert(Model::NNB==6 && Model::NT*Model::NG*2*TCQ_W<512 && TCQ_FT%4==0,"slot table, packed rows");
+    const TcqIn in{y,price,g_tcq_eta,grp,tmp,pos,lam,n};
+    alignas(16) float xs[16];
+    { const float* x=tab+TCQ_SGN;   // |index| = 0 costs nothing
+      for(int a=0;a<2;++a){ xs[8*a]=xs[8*a+4]=0.f; for(int k=0;k<3;++k){ xs[8*a+1+k]=x[6*a+2*k]; xs[8*a+5+k]=x[6*a+2*k+1]; } } }
+    const float* const ft=tab+TCQ_FT;
+    // slot of the next coefficient from the sum of two level words (each byte: sum of two magnitudes clamped to 16),
+    // as shuffle index of the rows: 4 * (NNB-1-bucket) + (0,1,2,3); sums of 16 and more give slot 0 (the last bucket)
+    alignas(16) static constexpr uint8_t LUTB[16]={20,16,12,12,8,8,8,8,4,4,4,4,4,4,4,4};
+    const I LUT=b_lut16(LUTB), OFS=i_set1(0x03020100);
+    constexpr float INF=std::numeric_limits<float>::infinity();
+    alignas(16) float c0[8]={0.f,INF,INF,INF,INF,INF,INF,INF};
+    F cX=f_load(c0), cY=f_load(c0+4);
+    I aX=i_zero(), aY=i_zero();
+    alignas(16) int32_t t[8];
+    for(int l=0;l<8;++l) t[l]=tcq_slot(0);
+    const int r=start>0?(start&~7):0;
+    if(r>0){
+        cX=f_load(w.cost[r>>3]); cY=f_load(w.cost[r>>3]+4); aX=i_load(w.a1[r]); aY=i_load(w.a1[r]+4);
+        if(r<n) for(int l=0;l<8;++l){ const int p=((w.wb[r-1]>>l)&1)?Q4_PO[l]:Q4_PE[l];
+            t[l]=tcq_slot(nb_bucket((pos[r]>0)*(w.a1[r][l]&255)+(pos[r]>1)*(w.a1[r-1][p]&255))); }
+    }
+    I sX=i_add(b_rep(i_sll(i_load(t),2)),OFS), sY=i_add(b_rep(i_sll(i_load(t+4),2)),OFS);
+    for(int b=r;b<n && b<r+8;b+=4) tcq_stage1(w,in,xs,b);
+    for(int i=r;i<n;++i){
+        if((i&3)==0){
+            if(i+8<n) tcq_stage1(w,in,xs,i+8);
+            if((i&7)==0){ f_store(w.cost[i>>3],cX); f_store(w.cost[i>>3]+4,cY); }
+        }
+        i_store(w.a1[i],aX); i_store(w.a1[i]+4,aY);
+        const int g=i&(TcqTrace::R-1);
+        const uint32_t pk=uint32_t(w.sPk[g]);
+        const float* const z0=ft+size_t(pk&511u)*8; const float* const z1=z0+TCQ_W*8;
+        const F lp=f_dup(w.sLp+g), dz=f_dup(w.sDz+g);
+        const Ctl kX=b_ctl(sX), kY=b_ctl(sY);
+        const F jzX=f_madd(lp,i_bits(b_tbl32(z0,kX)),dz), jzY=f_madd(lp,i_bits(b_tbl32(z1,kY)),dz);
+        const F jeX=f_madd(lp,i_bits(b_tbl32(z0+((pk>>9)&7u)*8,kX)),f_dup(w.sD[0]+g));
+        const F joX=f_madd(lp,i_bits(b_tbl32(z0+((pk>>12)&7u)*8,kX)),f_dup(w.sD[1]+g));
+        const F jeY=f_madd(lp,i_bits(b_tbl32(z1+((pk>>15)&7u)*8,kY)),f_dup(w.sD[2]+g));
+        const F joY=f_madd(lp,i_bits(b_tbl32(z1+((pk>>18)&7u)*8,kY)),f_dup(w.sD[3]+g));
+        // even branch: zero or the even candidate; word of the level that won
+        const I wEX=i_andnot(f_lt(jzX,jeX),i_dup(w.sA[0]+g)), wEY=i_andnot(f_lt(jzY,jeY),i_dup(w.sA[2]+g));
+        const F AX=f_add(cX,f_min(jzX,jeX)), AY=f_add(cY,f_min(jzY,jeY)), BX=f_add(cX,joX), BY=f_add(cY,joY);
+        // butterfly
+        const F EX=f_zip_lo(AX,AY), OX=f_swap(f_zip_lo(BX,BY)), EY=f_swap(f_zip_hi(AX,AY)), OY=f_zip_hi(BX,BY);
+        const I dX=f_lt(OX,EX), dY=f_lt(OY,EY);
+        cX=f_min(OX,EX); cY=f_min(OY,EY);
+        const I wpX=i_zip_lo(wEX,wEY), wpY=i_swap(i_zip_hi(wEX,wEY));
+        const I wO=i_dup2(w.sAo2[g]), wOm=i_dup2(w.sAom2[g]);   // the set of the odd parent is (0,1,0,1) in X' and in Y'
+        const I m1=i_dup(w.sM1+g), m2=i_dup(w.sM2+g);
+        const I amX=i_and(aX,m2), amY=i_and(aY,m2), amL=i_zip_lo(amX,amY), amH=i_zip_hi(amX,amY);
+        const I sumX=i_sel(dX,i_add(wOm,i_swap(amL)),i_add(i_and(wpX,m1),amL));
+        const I sumY=i_sel(dY,i_add(wOm,amH),i_add(i_and(wpY,m1),i_swap(amH)));
+        sX=b_add(b_tbl16(LUT,sumX),OFS); sY=b_add(b_tbl16(LUT,sumY),OFS);
+        aX=i_sel(dX,wO,wpX); aY=i_sel(dY,wO,wpY);
+        w.wb[i]=uint8_t(i_mask8(dX,dY));
+    }
+    i_store(w.a1[n],aX); i_store(w.a1[n]+4,aY); if((n&7)==0){ f_store(w.cost[n>>3],cX); f_store(w.cost[n>>3]+4,cY); }
+    alignas(16) float cf[8]; f_store(cf,cX); f_store(cf+4,cY);
+    constexpr uint8_t SL[8]={0,1,4,5,2,3,6,7};   // lane of state s; ties go to the lowest state as in the scalar search
+    unsigned ln=0; for(int s=1;s<8;++s) ln=cf[SL[s]]<cf[ln]?SL[s]:ln;
+    const uint64_t* PW=tcq_parents().t; uint64_t s8=uint64_t(ln)*8u;
+    for(int i=n-1;i>=0;--i){
+        const unsigned l=unsigned(s8>>3), odd=(unsigned(w.wb[i])>>l)&1u; const uint32_t word=uint32_t(w.a1[i+1][l]);
+        const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;                 // parent lane; lanes 4..7 use A1
+        out[i]=w.sV[((p8>>5)&1u)*2+odd][i]&-int32_t(word!=0u); s8=p8;
+    }
+}
+#else
+struct TcqTrace : TcqTraceScalar {};
+inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* price=nullptr){
+    (void)start; tcq_quantize_scalar(y,n,out,tab,grp,tmp,pos,lam,tr,price);
 }
 #endif
 

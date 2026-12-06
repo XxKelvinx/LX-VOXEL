@@ -187,7 +187,11 @@ ISO/IEC 15444-2, Annex D; value 4 in the quantiser field of the header flags). U
 - The encoder runs a Viterbi search over the eight states that minimises `w e^2 + lambda R`, where R is the exact
   code length under the current adaptive entropy model, sign included (the standard leaves the search to the
   encoder). With AVX2 the eight states are the eight lanes of one vector; candidates and cost rows are computed ahead
-  of the recursion, 8 coefficients at a time (23 cycles per coefficient). Without AVX2 the search is scalar. lambda = (ln 2 / 6) x multiplier; the multiplier
+  of the recursion, 8 coefficients at a time (23 cycles per coefficient). Without AVX2 a 128-bit search
+  (SSE4.1, or NEON on AArch64; one source over a small set of vector operations) keeps the eight states in two
+  vectors ordered by union quantiser and reads the cost rows at the neighbourhood slot of every state with byte
+  shuffles (40 cycles per coefficient with SSE4.1; the scalar search, which 32-bit ARM uses, needs 169). All
+  searches give the same result on one build. lambda = (ln 2 / 6) x multiplier; the multiplier
   is 0 at or below 40 kbit/s, 0.5 in M/S frames and 0 in L/R frames at 41-80, 1 at 81-244, 0 above 244. Below
   81 kbit/s a per-band price from the Laplace slope is added.
 - TCQ reconstruction points are used as decoded (reconstruction parameter r = 0); there is no decoder-side gain

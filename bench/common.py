@@ -51,7 +51,17 @@ def write_f32_as_wav(f32_path, wav_path, channels=2):
 
 
 def score_pairs(pairs, tmp_tag):
-    """pairs: list of (test_wav, ref_wav). Returns list of dicts with LXP total, part scores and Zimtohrli distance / MOS."""
+    """pairs: list of (test_wav, ref_wav). Returns list of dicts with LXP total, part scores and Zimtohrli distance / MOS.
+    LXP is not public: without lxp.exe its values are nan and only Zimtohrli is measured."""
+    keep = ("lxp", "lxp_sauberheit", "lxp_details", "lxp_raum", "lxp_struktur", "lr_det_share", "lr_nmr_mean", "lr_adb", "lr_bwdiff_mean")
+    if os.path.isfile(LXP):
+        out = _lxp_scores(pairs, tmp_tag, keep)
+    else:
+        out = [{k: float("nan") for k in keep[:5]} for _ in pairs]
+    return _add_zimtohrli(out, pairs)
+
+
+def _lxp_scores(pairs, tmp_tag, keep):
     os.makedirs(os.path.join(HERE, "tmp"), exist_ok=True)
     pt = os.path.join(HERE, "tmp", f"pairs_{tmp_tag}.tsv")
     ot = os.path.join(HERE, "tmp", f"lxp_{tmp_tag}.tsv")
@@ -63,9 +73,10 @@ def score_pairs(pairs, tmp_tag):
     import csv
     rows = list(csv.DictReader(open(ot, encoding="utf-8"), delimiter="\t"))
     assert len(rows) == len(pairs)
-    keep = ("lxp", "lxp_sauberheit", "lxp_details", "lxp_raum", "lxp_struktur", "lr_det_share", "lr_nmr_mean", "lr_adb", "lr_bwdiff_mean")
-    out = [{k: float(r[k]) for k in keep if k in r and r[k] != ""} for r in rows]
+    return [{k: float(r[k]) for k in keep if k in r and r[k] != ""} for r in rows]
 
+
+def _add_zimtohrli(out, pairs):
     def zim(pair):
         q = subprocess.run([ZIM, pair[1], pair[0], "--json"], capture_output=True, text=True)
         try:

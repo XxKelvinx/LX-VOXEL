@@ -39,7 +39,9 @@ Version history and per-version effects: [CHANGELOG.md](../CHANGELOG.md).
 
 ### Metrics
 
-- **LXP**: my own perceptual quality model, 0 to 100, higher is better.
+- **LXP**: my own perceptual quality model, 0 to 100, higher is better. LXP is not public and not part of this
+  repository, so for now nobody else can reproduce the LXP columns. The Zimtohrli columns and the rate matching can
+  be reproduced with the scripts in `bench/`.
 - **Zimtohrli MOS**: Google's perceptual similarity metric, mapped to MOS 1 to 5. I use a local C++ build. At high
   rates the MOS saturates near 5, so the ULX table uses the Zimtohrli distance instead (smaller is better).
 
@@ -445,7 +447,8 @@ expect:
 - a local music folder (environment variable `LX_PLAYLIST`). The audio is not in this repository, so your excerpts
   and results will differ from mine;
 - ffmpeg with libopus on the `PATH`;
-- the Zimtohrli and LXP executables (`LX_ZIMTOHRLI`, `LX_LXP`);
+- the Zimtohrli executable (`LX_ZIMTOHRLI`). LXP is not public; the scripts skip it when `lxp.exe` is not there
+  and print `nan` in the LXP columns;
 - a build of the encoder and decoder (see the main README).
 
 Steps:

@@ -1,7 +1,7 @@
 # Benchmark scripts
 
 These are the scripts behind the numbers in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md). They are not plug-and-play:
-the music isn't in the repo (for obvious reasons), and you need the metric tools yourself.
+the music isn't in the repo (for obvious reasons), you need Zimtohrli yourself, and LXP is not public.
 
 What you need:
 
@@ -9,7 +9,8 @@ What you need:
 - ffmpeg with libopus (for the Opus side of the comparison)
 - a folder with music (FLAC or WAV): `LX_PLAYLIST`
 - Zimtohrli: `LX_ZIMTOHRLI` = path to `zimtohrli.exe`
-- LXP, my own perceptual model: `LX_LXP` = path to `lxp.exe`
+- LXP is my own perceptual model and not public. Without it the scripts still run: they skip LXP and print `nan`
+  in its columns. (`LX_LXP` = path to `lxp.exe` is how my own setup finds it.)
 
 The usual round:
 

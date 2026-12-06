@@ -37,7 +37,7 @@ A few things you should know about these numbers:
 - Opus is libopus through ffmpeg 8.1, VBR, complexity 10, 20 ms frames. I re-adjust its rate per file until the Opus
   packets alone carry at least the nominal bitrate. LX-VOXEL is measured on the size of the whole `.voxel` file, so if
   anything LX is the one that gets slightly fewer bits.
-- LXP is my own perceptual model (0–100). Zimtohrli is Google's perceptual metric (MOS 1–5). Both compare against the
+- LXP is my own perceptual model (0–100); it is not public yet. Zimtohrli is Google's perceptual metric (MOS 1–5). Both compare against the
   original, and tuning against metrics is not the same thing as sounding better.
 - I haven't done a blind listening test yet. In my own open listening at 48 and 64 kbit/s LX was clearly better than
   Opus, and the quality is more predictable from song to song. That's my ears, not a study.

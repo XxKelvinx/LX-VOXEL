@@ -1,5 +1,5 @@
 #pragma once
-// LX-VOXEL coefficient coding: 4-state dependent scalar quantisation (TCQ) and the direct-coordinate tiling.
+// LX-VOXEL coefficient coding: trellis coded quantisation (TCQ) as in JPEG 2000 Part 2 and the direct-coordinate tiling.
 //
 // Tiling: the directly coded coordinates of a frame, which the decoder knows before the coefficient stream:
 //   band b, channel ch is direct  <=>
@@ -11,9 +11,11 @@
 // segment. Each segment of n coordinates is cut into tiles of 64 and the binary decomposition of n mod 64. Non-direct
 // bins carry q = 0.
 //
-// Coefficients (TCQ, VVC-style dependent quantisation): Q0 (states 0,1) v = 2k, Q1 (states 2,3) v = 2k - sgn(k),
-// next state = T[state][k & 1], restarting at every segment. Per tile one adaptive zero flag; per coordinate |k| unary
-// with NBIN contexted bins and an Exp-Golomb-0 tail in bypass bits, sign in bypass.
+// Coefficients: TCQ exactly as in JPEG 2000 Part 2 (ITU-T T.801 (08/2002) | ISO/IEC 15444-2, Annex D): eight states,
+// two union quantisers A0 and A1, the state moves on the parity of the index and restarts at every segment (v0.64;
+// up to v0.63 a 4-state dependent quantisation). Only the entropy coding of the index is ours: per tile one adaptive
+// zero flag; per coordinate |q| unary with NBIN contexted bins and an Exp-Golomb-0 tail in bypass bits, sign with an
+// adaptive bit.
 //
 // Binary adaptive rANS, 12-bit probabilities, byte renormalisation, two interleaved states on one byte stream.
 #include <array>
@@ -135,7 +137,7 @@ struct Bit {
 };
 
 // ---------------------------------------------------------------- context model
-// Coefficient classes: 0 = quantiser Q0 (states 0,1), 1 = quantiser Q1 (states 2,3).
+// Coefficient classes: 0 = union quantiser A0, 1 = union quantiser A1.
 struct Model {
     static constexpr int NCLS=2;
     static constexpr int NNB=6;     // neighbourhood magnitude bucket
@@ -145,6 +147,7 @@ struct Model {
     std::array<Bit,NCLS*NNB*NT*NG*NBIN> bins{};
     std::array<Bit,7*NT*NG*2> zero_block{};   // per (m, temporal, band group, ch)
     std::array<Bit,64> esc{};                  // escape flags (cut-band direct escapes)
+    std::array<Bit,6> sgn{};                   // sign of the index per (union quantiser, min(|q|,3))
 };
 
 static inline int nb_bucket(int s){ if(s<=0) return 0; const int b=1+(31-__builtin_clz(unsigned(s))); return b<Model::NNB-1?b:Model::NNB-1; }
@@ -184,11 +187,22 @@ static inline Bit& zero_ctx(Model& md,int m,int t,int g,int ch){
     return md.zero_block[size_t(((m*Model::NT+t)*Model::NG+g)*2+ch)];
 }
 
-// ---------------------------------------------------------------- dependent quantisation tables
-// Q0 (states 0,1): v = 2k;  Q1 (states 2,3): v = 2k - sgn(k);  next = T[state][k & 1].
-constexpr uint8_t TCQ_NEXT[4][2]={{0,2},{2,0},{1,3},{3,1}};
-static inline int32_t tcq_index(int32_t v,int st){ return st<2 ? v/2 : (v+(v>0)-(v<0))/2; }
-static inline int32_t tcq_value(int32_t k,int st){ return st<2 ? 2*k : 2*k-(k>0)+(k<0); }
+// ---------------------------------------------------------------- TCQ tables (JPEG 2000 Part 2)
+// ITU-T T.801 (08/2002) | ISO/IEC 15444-2, Annex D: eight states, union quantisers A0 = D0 u D2 and A1 = D1 u D3
+// (Figure D.2), A(s) of Table D.4, state update of Table D.5, "A1 negation" of Table D.3, initial state 0,
+// reconstruction parameter r = 0.
+constexpr uint8_t J2K_NEXT[8][2]={{0,4},{4,0},{1,5},{5,1},{6,2},{2,6},{7,3},{3,7}};   // Table D.5: S(s, q even | odd)
+static inline int j2k_set(int s){ return (s>>1)&1; }                                      // Table D.4: A(s), 0 = A0, 1 = A1
+// Figure D.2, reconstruction level of union index q in units of half a step (the grid of all levels is Z):
+//   A0: ... -4 -2 0 1 3 5 ...     A1: ... -5 -3 -1 0 2 4 ...
+static inline int32_t j2k_level(int32_t q,int a){ return a==0 ? 2*q-int32_t(q>0) : 2*q+int32_t(q<0); }
+static inline bool j2k_index(int32_t v,int a,int32_t& q){   // false: v is not a level of the union quantiser
+    if(a==0){ if(v<=0){ if(v&1) return false; q=v/2; } else { if(!(v&1)) return false; q=(v+1)/2; } }
+    else    { if(v<0){ if(!(v&1)) return false; q=(v-1)/2; } else { if(v&1) return false; q=v/2; } }
+    return true;
+}
+static inline int32_t j2k_neg(int32_t q,int a){ return (a==1 && (q==1 || q==-1)) ? -q : q; }   // Table D.3: A1 negation
+static inline int j2k_sctx(int a,uint32_t mag){ return a*3+int(std::min(mag,3u))-1; }           // sign context, mag >= 1
 
 // ---------------------------------------------------------------- rate model
 // Exact code length (bits) of a vector under the *current* adaptive model,
@@ -202,12 +216,8 @@ static inline float unary_cost(const Bit* ctx,uint32_t t){
     const uint32_t v=t-uint32_t(Model::NBIN)+1u; const unsigned k=31u-unsigned(__builtin_clz(v));
     return c+float(2*k+1);
 }
-// Entropy-constrained dependent quantisation (ECTCQ / VVC-DQ): Viterbi over the
-// 4-state trellis minimising  e^2 + lambda * R,  R = exact code length of |k| under
-// the current adaptive model (survivor-path neighbourhood) + 1 sign bit.
-// pos[i] = index of coordinate i inside its coding tile (neighbourhood resets).
-// lambda: the trellis selects among all points of the union grid Z (step 1), so the
-// marginal trade-off is the high-rate slope of that grid: dD/dR = -2 ln2 * 1/12.
+// lambda of the trellis cost e^2 + lambda * R: the trellis selects among all points of the union grid Z (step 1),
+// so the marginal trade-off is the high-rate slope of that grid: dD/dR = -2 ln2 * 1/12.
 constexpr float TCQ_LAMBDA=float(0.6931471805599453/6.0);
 constexpr int TCQ_MAXN=1024;
 // Exact slope -dD/dH / step^2 for a symmetric Laplace density and a
@@ -223,473 +233,352 @@ inline float tcq_laplace_slope(float meanabs){
     const double num=x*(1+q)-v;
     return float(std::log(2.0)*num/(x*x*v*v*dh));
 }
-// Code-length table of the current model, built once per frame (the model only
-// changes when a frame is entropy coded).  Row = (Q0|Q1, neighbourhood, temporal,
-// group); entry a<NB = unary(a) + sign bit, entry NB = all-continue prefix + sign
-// (the EG0 tail is added per value).
-constexpr int TCQ_ROWS=2*Model::NNB*Model::NT*Model::NG, TCQ_W=Model::NBIN+1, TCQ_TAB=TCQ_ROWS*TCQ_W;
+// Code-length table of the current model, built once per frame (the model only changes when a frame is entropy
+// coded). Three parts:
+//   [0, TCQ_SGN)       row = (A0|A1, neighbourhood, temporal, group): entry a<NB = unary(a), entry NB = all-continue
+//                      prefix (the EG0 tail is added per value)
+//   [TCQ_SGN, +12)     bits of the sign, [2*context + negative]
+//   [TCQ_FT, TCQ_TAB)  the rows again as [temporal*NG + group][A0|A1][column][8 neighbourhood slots] for the search
+static inline int tcq_slot(int nb){ return Model::NNB-1-nb; }   // slot of a neighbourhood bucket in the 8-slot rows
+constexpr int TCQ_ROWS=2*Model::NNB*Model::NT*Model::NG, TCQ_W=Model::NBIN+1, TCQ_SGN=TCQ_ROWS*TCQ_W, TCQ_FT=TCQ_SGN+16,
+              TCQ_TAB=TCQ_FT+Model::NT*Model::NG*2*TCQ_W*8;
 inline void tcq_rate_table(const Model& md,float* tab){
     constexpr int NB=Model::NBIN;
     for(int q=0;q<2;++q) for(int nb=0;nb<Model::NNB;++nb) for(int t=0;t<Model::NT;++t) for(int g=0;g<Model::NG;++g){
         const Bit* ctx=&md.bins[size_t((((q*Model::NNB+nb)*Model::NT+t)*Model::NG+g)*NB)];
         float* r=tab+(((q*Model::NNB+nb)*Model::NT+t)*Model::NG+g)*TCQ_W; float cum=0.f;
-        for(int j=0;j<NB;++j){ r[j]=cum+bitcost(ctx[j],0)+float(j!=0); cum+=bitcost(ctx[j],1); }
-        r[NB]=cum+1.f;
+        for(int j=0;j<NB;++j){ r[j]=cum+bitcost(ctx[j],0); cum+=bitcost(ctx[j],1); }
+        r[NB]=cum;
+    }
+    float* x=tab+TCQ_SGN;
+    for(int c=0;c<6;++c){ x[2*c]=bitcost(md.sgn[size_t(c)],0); x[2*c+1]=bitcost(md.sgn[size_t(c)],1); }
+    for(int c=12;c<16;++c) x[c]=0.f;
+    for(int rb=0;rb<Model::NT*Model::NG;++rb) for(int q=0;q<2;++q) for(int j=0;j<TCQ_W;++j){
+        float* f=tab+TCQ_FT+((rb*2+q)*TCQ_W+j)*8;
+        for(int sl=0;sl<8;++sl) f[sl]=sl<Model::NNB?tab[((q*Model::NNB+tcq_slot(sl))*Model::NT*Model::NG+rb)*TCQ_W+j]:0.f;
     }
 }
+static inline const float* tcq_ft(const float* tab,int rb,int set,int j){ return tab+TCQ_FT+(((rb*2+set)*TCQ_W)+j)*8; }
 
 // Optional per-coefficient term eta_i: J = (u-v)^2 + lambda*price*R - eta_i*v^2 (nullptr = none). The encoder sets
 // it only for bands that must decode to zero (v0.48 fix, eta = -1e9: every non-zero candidate is prohibitive).
 inline thread_local const float* g_tcq_eta=nullptr;
 
-// Forward-pass trace of one Viterbi run: survivor values/back-pointers and the
-// trellis state *before* each coefficient.  A later run whose inputs agree on the
-// prefix [0, start) resumes at `start` with identical results (the forward
-// recursion depends only on the prefix).
+// Candidate arithmetic, written out operation by operation (explicit fused multiply-add) so that the scalar search
+// and the vector search give the same bits whatever the compiler's contraction policy is.
+static inline float tcq_fmadd(float a,float b,float c){   // a*b + c
+#if defined(__FMA__)
+    return std::fma(a,b,c);
+#else
+    return a*b+c;
+#endif
+}
+static inline float tcq_fnmadd(float a,float b,float c){   // c - a*b
+#if defined(__FMA__)
+    return std::fma(-a,b,c);
+#else
+    return c-a*b;
+#endif
+}
+// floor(log2 x), x > 0, through the float exponent (exact below 2^24)
+static inline int32_t tcq_fl2(int32_t x){ const float f=float(x); uint32_t b; std::memcpy(&b,&f,4); return int32_t(b>>23)-127; }
+static inline float tcq_bits(uint32_t a,float sign){   // bits on top of the table entry: escape tail of the unary code + sign for a != 0
+    constexpr uint32_t NB=uint32_t(Model::NBIN);
+    const float tail=a>=NB ? float(2*tcq_fl2(int32_t(std::max(a,NB)-(NB-1u)))+1) : 0.f;
+    return tail+(a!=0u?sign:0.f);
+}
+static inline float tcq_dist(float u,int32_t v,float et){ const float vf=float(v), d=u-vf; return tcq_fnmadd(et*vf,vf,d*d); }
+// Nearest level of the even-index and of the odd-index sub-quantiser of A0:
+// even indices give {.. -8 -4 0 3 7 11 ..}, odd indices {.. -6 -2 1 5 9 ..}; ties go towards zero.
+// A1 is the mirror image, A1(u) = -A0(-u).
+static inline void j2k_a0(float u,float& le,float& lo){
+    const float uq=u*0.25f;
+    le=u>1.5f ? tcq_fmadd(std::ceil(uq-0.25f),4.f,-1.f) : std::floor(uq+0.5f)*4.f;
+    lo=u>=-0.5f ? tcq_fmadd(std::ceil(uq-0.75f),4.f,1.f) : tcq_fmadd(std::floor(uq),4.f,2.f);
+}
+// Candidates of one coefficient per union quantiser: [0] nearest level with an even index (not zero), [1] zero,
+// [2] nearest level with an odd index. v = level, j = column of the rate table (min(|index|, NBIN)), D = distortion
+// plus lambda times the bits on top of the table entry. Cost of a branch: J = D + lambda * table.
+struct TcqCand { int32_t v[2][3], j[2][3]; float D[2][3]; };
+static inline void j2k_cands(float u,float lp,float et,const float* x,TcqCand& c){
+    for(int a=0;a<2;++a){
+        float l[2]; j2k_a0(a?-u:u,l[0],l[1]);
+        for(int p=0;p<2;++p){
+            const int32_t v=int32_t(a?-l[p]:l[p]);
+            const bool outer=a?v<0:v>0;                                              // the side on which |index| = (|level|+1)/2
+            const uint32_t m=uint32_t(std::abs(v)+int32_t(outer))>>1;
+            const bool neg=a?(outer!=(m==1u)):v<0;                                   // coded sign (A1 negation)
+            const int k=p?2:0;
+            c.v[a][k]=v; c.j[a][k]=int32_t(std::min(m,uint32_t(Model::NBIN)));
+            c.D[a][k]=tcq_fmadd(lp,tcq_bits(m,x[2*(a*3+int(std::min(std::max(m,1u),3u))-1)+int(neg)]),tcq_dist(u,v,et));
+        }
+        c.v[a][1]=0; c.j[a][1]=0; c.D[a][1]=u*u;
+    }
+}
+
+// Entropy-constrained TCQ: Viterbi over the eight states minimising  e^2 + lambda * R,  R = exact code length of
+// the index under the current adaptive model (survivor-path neighbourhood, sign included). T.801 leaves the
+// encoder's search open (D.3 is informative); the decoder only follows the state machine.
+// pos[i] = index of coordinate i inside its coding tile (neighbourhood resets).
+#if !defined(__AVX2__)
+// Scalar search (also the reference of the vector search: same bits). No resume, `start` is ignored.
+struct TcqTrace { int32_t val[TCQ_MAXN][8]; uint8_t from[TCQ_MAXN][8]; };
+inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* price=nullptr){
+    (void)start;
+    const float* const eta=g_tcq_eta;
+    constexpr float INF=std::numeric_limits<float>::infinity();
+    constexpr int PE[8]={0,2,5,7,1,3,4,6}, PO[8]={1,3,4,6,0,2,5,7};   // parent of a state through an even | odd index
+    const float* x=tab+TCQ_SGN;
+    float cost[8]; int32_t a1[8]={},a2[8]={}; for(int s=0;s<8;++s) cost[s]=s?INF:0.f;
+    TcqCand c;
+    for(int i=0;i<n;++i){
+        const float u=y[i], lp=lam*(price?price[i]:1.f);
+        j2k_cands(u,lp,eta?eta[i]:0.f,x,c);
+        const int rb=int(tmp[i])*Model::NG+int(grp[i]);
+        float JE[8],JO[8]; int32_t VE[8],VO[8];
+        for(int st=0;st<8;++st){
+            const int a=j2k_set(st), sl=tcq_slot(nb_bucket((pos[i]>0)*a1[st]+(pos[i]>1)*a2[st]));
+            const float je=tcq_fmadd(lp,tcq_ft(tab,rb,a,c.j[a][0])[sl],c.D[a][0]);
+            const float jz=tcq_fmadd(lp,tcq_ft(tab,rb,a,0)[sl],c.D[a][1]);
+            const float jo=tcq_fmadd(lp,tcq_ft(tab,rb,a,c.j[a][2])[sl],c.D[a][2]);
+            const bool z=jz<je;
+            JE[st]=cost[st]+(z?jz:je); VE[st]=z?0:c.v[a][0];
+            JO[st]=cost[st]+jo;        VO[st]=c.v[a][2];
+        }
+        float nc[8]; int32_t n1[8],n2[8];
+        for(int ns=0;ns<8;++ns){
+            const bool w=JO[PO[ns]]<JE[PE[ns]];
+            const int sf=w?PO[ns]:PE[ns]; const int32_t v=w?VO[sf]:VE[sf];
+            nc[ns]=w?JO[sf]:JE[sf]; tr.val[i][ns]=v; tr.from[i][ns]=uint8_t(sf); n1[ns]=std::abs(v); n2[ns]=a1[sf];
+        }
+        for(int s=0;s<8;++s){ cost[s]=nc[s]; a1[s]=n1[s]; a2[s]=n2[s]; }
+    }
+    int st=0; for(int s=1;s<8;++s) st=cost[s]<cost[st]?s:st;
+    for(int i=n-1;i>=0;--i){ out[i]=tr.val[i][st]; st=tr.from[i][st]; }
+}
+#else
+// Vector search (AVX2), same result as the scalar search bit for bit. Everything that does not depend on the
+// trellis state is computed ahead of the Viterbi recursion:
+//   stage 1 (8 coefficients per vector, two blocks ahead, into a small ring): the candidates of both union quantisers
+//   stage 2 (per coefficient, 8 neighbourhood slots per vector, in registers): the cost of the even and of the odd
+//           branch for every slot and the level word that goes with it
+// The recursion (lane = trellis state) looks these rows up by the slot of each state.
+// The trace keeps per coefficient the candidate levels, one word per lane and one decision byte, and the path cost
+// at every 8th coefficient. A later run whose inputs agree on the prefix [0, start) resumes at the last multiple of
+// 8 at or below `start` with identical results (the forward recursion depends only on the prefix).
 struct TcqTrace {
-    alignas(16) int32_t val[TCQ_MAXN][4], from[TCQ_MAXN][4];
-    alignas(16) float cost[TCQ_MAXN+1][4];
-    alignas(16) int32_t a1[TCQ_MAXN+1][4], a2[TCQ_MAXN+1][4];
+    static constexpr int N=TCQ_MAXN, R=32;
+    // stage 1 ring (index i & 31), by candidate c = 2 * set + (0 even branch | 1 odd branch).
+    // sA = min(|level|, 16) + 256 * (c & 1); sPk = first table row of the context + 3 bits per candidate (column)
+    alignas(32) float sLp[R], sDz[R], sD[4][R];
+    alignas(32) int32_t sPk[R], sA[4][R], sAo2[R][2], sAom2[R][2], sM1[R], sM2[R];
+    alignas(32) float py[8], pp[8], pe[8]; alignas(16) uint8_t pg[8], pt[8], pq[8];   // padded inputs of the last block
+    // kept for the back trace and for resuming
+    alignas(32) int32_t sV[4][N+16];     // levels of the candidates
+    alignas(32) int32_t a1[N+1][8];      // word (as sA) of the level before coefficient i on the path of each lane
+    alignas(32) float cost[N/8+2][8];    // path cost before every 8th coefficient
+    uint8_t wb[N+8];                     // per lane: the odd branch won
 };
-
-#if defined(__SSE4_1__)
-// 4-lane Viterbi: lane = trellis state.  Per coefficient: candidates of Q0 (lanes 0,1)
-// and Q1 (lanes 2,3), branch-free selection, and the fixed butterfly
-//   ns0 <- (0,even)|(1,odd)  ns1 <- (2,even)|(3,odd)  ns2 <- (0,odd)|(1,even)  ns3 <- (2,odd)|(3,even)
-// realised as two shuffles + one compare/blend.
-static inline __m128i tcq_floor_log2(__m128i x){           // x >= 0; returns -127 for x = 0
-    return _mm_sub_epi32(_mm_srli_epi32(_mm_castps_si128(_mm_cvtepi32_ps(x)),23),_mm_set1_epi32(127));
-}
-inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0){
-    constexpr int NB=Model::NBIN, NTG=Model::NT*Model::NG;
-    auto& val=tr.val; auto& from=tr.from;
-    const __m128 INF=_mm_set1_ps(std::numeric_limits<float>::infinity());
-    __m128 cost=_mm_blend_ps(INF,_mm_setzero_ps(),1);
-    __m128i a1=_mm_setzero_si128(), a2=_mm_setzero_si128();
-    if(start>0){ cost=_mm_load_ps(tr.cost[start]); a1=_mm_load_si128((const __m128i*)tr.a1[start]); a2=_mm_load_si128((const __m128i*)tr.a2[start]); }
-    const __m128i qmask=_mm_setr_epi32(0,0,-1,-1), qrow=_mm_setr_epi32(0,0,Model::NNB*NTG,Model::NNB*NTG);
-    const __m128i one=_mm_set1_epi32(1), zero=_mm_setzero_si128(), vNB=_mm_set1_epi32(NB);
-    const __m128i srcA=_mm_setr_epi32(0,2,0,2), srcB=_mm_setr_epi32(1,3,1,3);
-    const __m128 vlam=_mm_set1_ps(lam);
-    for(int i=start;i<n;++i){
-        _mm_store_ps(tr.cost[i],cost); _mm_store_si128((__m128i*)tr.a1[i],a1); _mm_store_si128((__m128i*)tr.a2[i],a2);
-        const float u=y[i], su=std::copysign(1.f,u);
-        const int32_t kb0=int32_t(std::floor(u*0.5f)), kb1=int32_t(std::floor((u+su)*0.5f));
-        const __m128i kb=_mm_setr_epi32(kb0,kb0,kb1,kb1);
-        const __m128i odd=_mm_and_si128(kb,one);
-        const __m128i ke=_mm_add_epi32(kb,odd), ko=_mm_sub_epi32(_mm_add_epi32(kb,one),odd);
-        const auto value=[&](__m128i k){ const __m128i sg=_mm_sub_epi32(_mm_cmplt_epi32(k,zero),_mm_cmpgt_epi32(k,zero));
-                                         return _mm_sub_epi32(_mm_slli_epi32(k,1),_mm_and_si128(sg,qmask)); };
-        const __m128i ve=value(ke), vo=value(ko);
-        const __m128 vu=_mm_set1_ps(u);
-        const __m128 de=_mm_sub_ps(vu,_mm_cvtepi32_ps(ve)), dq=_mm_sub_ps(vu,_mm_cvtepi32_ps(vo));
-        // neighbourhood bucket of the survivor path: clamp(1 + floor(log2 s), 0, NNB-1)
-        const __m128i sN=_mm_add_epi32(_mm_and_si128(a1,_mm_set1_epi32(-int(pos[i]>0))),_mm_and_si128(a2,_mm_set1_epi32(-int(pos[i]>1))));
-        const __m128i nb=_mm_min_epi32(_mm_max_epi32(_mm_add_epi32(tcq_floor_log2(sN),one),zero),_mm_set1_epi32(Model::NNB-1));
-        const __m128i row=_mm_mullo_epi32(_mm_add_epi32(_mm_add_epi32(qrow,_mm_mullo_epi32(nb,_mm_set1_epi32(NTG))),_mm_set1_epi32(int(tmp[i])*Model::NG+int(grp[i]))),_mm_set1_epi32(TCQ_W));
-        const auto rate=[&](__m128i k)->__m128{
-            const __m128i a=_mm_abs_epi32(k);
-            const __m128i idx=_mm_add_epi32(row,_mm_min_epi32(a,vNB));
-            const __m128i tl=_mm_sub_epi32(_mm_max_epi32(a,vNB),_mm_set1_epi32(NB-1));
-            const __m128 tail=_mm_and_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(a,_mm_set1_epi32(NB-1))),
-                                         _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32(tcq_floor_log2(tl),1),one)));
-#if defined(__AVX2__)
-            const __m128 r=_mm_i32gather_ps(tab,idx,4);
-#else
-            alignas(16) int32_t ix[4]; _mm_store_si128((__m128i*)ix,idx);
-            const __m128 r=_mm_setr_ps(tab[ix[0]],tab[ix[1]],tab[ix[2]],tab[ix[3]]);
-#endif
-            return _mm_add_ps(r,tail);
-        };
-#if defined(__AVX2__)
-        const __m128 r0=_mm_i32gather_ps(tab,row,4);
-#else
-        alignas(16) int32_t rx[4]; _mm_store_si128((__m128i*)rx,row);
-        const __m128 r0=_mm_setr_ps(tab[rx[0]],tab[rx[1]],tab[rx[2]],tab[rx[3]]);
-#endif
-        // J = lambda R + e^2 as one explicit fused op where FMA exists, independent of the
-        // compiler's contraction policy.
+struct TcqIn { const float* y; const float* price; const float* eta; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; int n; __m256 xz[2]; };
+static inline __m256 tcq_fmadd8(__m256 a,__m256 b,__m256 c){
 #if defined(__FMA__)
-        const __m128 je=_mm_fmadd_ps(vlam,rate(ke),_mm_mul_ps(de,de));
-        const __m128 jz=_mm_fmadd_ps(vlam,r0,_mm_mul_ps(vu,vu));
-        const __m128 jo=_mm_fmadd_ps(vlam,rate(ko),_mm_mul_ps(dq,dq));
+    return _mm256_fmadd_ps(a,b,c);
 #else
-        const __m128 je=_mm_add_ps(_mm_mul_ps(de,de),_mm_mul_ps(vlam,rate(ke)));
-        const __m128 jz=_mm_add_ps(_mm_mul_ps(vu,vu),_mm_mul_ps(vlam,r0));
-        const __m128 jo=_mm_add_ps(_mm_mul_ps(dq,dq),_mm_mul_ps(vlam,rate(ko)));
+    return _mm256_add_ps(_mm256_mul_ps(a,b),c);
 #endif
-        const __m128 z=_mm_cmplt_ps(jz,je);
-        const __m128 JE=_mm_add_ps(cost,_mm_blendv_ps(je,jz,z));
-        const __m128i VE=_mm_andnot_si128(_mm_castps_si128(z),ve);
-        const __m128 JO=_mm_add_ps(cost,jo);
-        const __m128 A=_mm_shuffle_ps(JE,JO,_MM_SHUFFLE(2,0,2,0)), B=_mm_shuffle_ps(JO,JE,_MM_SHUFFLE(3,1,3,1));
-        const __m128i VA=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(VE),_mm_castsi128_ps(vo),_MM_SHUFFLE(2,0,2,0)));
-        const __m128i VB=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(vo),_mm_castsi128_ps(VE),_MM_SHUFFLE(3,1,3,1)));
-        const __m128i A1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(2,0,2,0)), B1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(3,1,3,1));
-        const __m128 w=_mm_cmplt_ps(B,A); const __m128i wi=_mm_castps_si128(w);
-        cost=_mm_blendv_ps(A,B,w);
-        const __m128i v=_mm_blendv_epi8(VA,VB,wi);
-        _mm_store_si128((__m128i*)val[i],v);
-        _mm_store_si128((__m128i*)from[i],_mm_blendv_epi8(srcA,srcB,wi));
-        a2=_mm_blendv_epi8(A1,B1,wi); a1=_mm_abs_epi32(v);
-    }
-    _mm_store_ps(tr.cost[n],cost); _mm_store_si128((__m128i*)tr.a1[n],a1); _mm_store_si128((__m128i*)tr.a2[n],a2);
-    alignas(16) float c[4]; _mm_store_ps(c,cost);
-    int st=0; for(int s2=1;s2<4;++s2) st=c[s2]<c[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
 }
-#else
-inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0){
-    constexpr float INF=std::numeric_limits<float>::infinity();
-    constexpr int NB=Model::NBIN;
-    const auto rate=[&](const float* r,uint32_t a)->float{
-        const uint32_t t=std::max(a,uint32_t(NB))-uint32_t(NB-1);
-        return r[std::min(a,uint32_t(NB))]+float(a>=uint32_t(NB))*float(2*(31-__builtin_clz(t))+1);
-    };
-    constexpr uint8_t PRED[4][2][2]={{{0,0},{1,1}},{{2,0},{3,1}},{{0,1},{1,0}},{{2,1},{3,0}}};
-    float cost[4]={0.f,INF,INF,INF}; int32_t a1[4]={},a2[4]={};
-    auto& val=tr.val; auto& from=tr.from;
-    if(start>0) for(int s2=0;s2<4;++s2){ cost[s2]=tr.cost[start][s2]; a1[s2]=tr.a1[start][s2]; a2[s2]=tr.a2[start][s2]; }
-    for(int i=start;i<n;++i){
-        for(int s2=0;s2<4;++s2){ tr.cost[i][s2]=cost[s2]; tr.a1[i][s2]=a1[s2]; tr.a2[i][s2]=a2[s2]; }
-        const float u=y[i], su=std::copysign(1.f,u);
-        float ce[2][3]; int32_t cv[2][3]; uint32_t ca[2][3];
-        for(int q=0;q<2;++q){
-            const int32_t kb=int32_t(std::floor((u+float(q)*su)*0.5f));
-            const int32_t odd=kb&1, ks[3]={kb+odd,0,kb+1-odd};
-            for(int c=0;c<3;++c){ const int32_t v=tcq_value(ks[c],2*q); const float e=u-float(v);
-                ce[q][c]=e*e; cv[q][c]=v; ca[q][c]=uint32_t(std::abs(ks[c])); }
-        }
-        const int rb=int(tmp[i])*Model::NG+int(grp[i]);
-        float bj[4][2]; int32_t bv[4][2];
-        for(int st=0;st<4;++st){
-            const int q=st>>1;
-            const int sN=(pos[i]>0)*a1[st]+(pos[i]>1)*a2[st];
-            const float* r=tab+((q*Model::NNB+nb_bucket(sN))*Model::NT*Model::NG+rb)*TCQ_W;
-            const float je=ce[q][0]+lam*rate(r,ca[q][0]), jz=ce[q][1]+lam*r[0], jo=ce[q][2]+lam*rate(r,ca[q][2]);
-            const bool z=jz<je;
-            bj[st][0]=cost[st]+(z?jz:je); bv[st][0]=z?0:cv[q][0];
-            bj[st][1]=cost[st]+jo;        bv[st][1]=cv[q][2];
-        }
-        float nc[4]; int32_t n1[4],n2[4];
-        for(int ns=0;ns<4;++ns){
-            const int s0=PRED[ns][0][0],p0=PRED[ns][0][1],s1=PRED[ns][1][0],p1=PRED[ns][1][1];
-            const bool w=bj[s1][p1]<bj[s0][p0];
-            const int sf=w?s1:s0, pf=w?p1:p0;
-            nc[ns]=bj[sf][pf]; val[i][ns]=bv[sf][pf]; from[i][ns]=sf;
-            n1[ns]=std::abs(bv[sf][pf]); n2[ns]=a1[sf];
-        }
-        for(int s2=0;s2<4;++s2){ cost[s2]=nc[s2]; a1[s2]=n1[s2]; a2[s2]=n2[s2]; }
-    }
-    for(int s2=0;s2<4;++s2){ tr.cost[n][s2]=cost[s2]; tr.a1[n][s2]=a1[s2]; tr.a2[n][s2]=a2[s2]; }
-    int st=0; for(int s2=1;s2<4;++s2) st=cost[s2]<cost[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
-}
-#endif
-
-#if defined(__SSE4_1__)
-// 4-lane Viterbi: lane = trellis state.  Per coefficient: candidates of Q0 (lanes 0,1)
-// and Q1 (lanes 2,3), branch-free selection, and the fixed butterfly
-//   ns0 <- (0,even)|(1,odd)  ns1 <- (2,even)|(3,odd)  ns2 <- (0,odd)|(1,even)  ns3 <- (2,odd)|(3,even)
-// realised as two shuffles + one compare/blend.
-inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start,const float* price){
-    const float* const g_tcq_eta=lx_tcq::g_tcq_eta;   // v0.55: read the thread_local once (emutls call per access)
-    constexpr int NB=Model::NBIN, NTG=Model::NT*Model::NG;
-    auto& val=tr.val; auto& from=tr.from;
-    const __m128 INF=_mm_set1_ps(std::numeric_limits<float>::infinity());
-    __m128 cost=_mm_blend_ps(INF,_mm_setzero_ps(),1);
-    __m128i a1=_mm_setzero_si128(), a2=_mm_setzero_si128();
-    if(start>0){ cost=_mm_load_ps(tr.cost[start]); a1=_mm_load_si128((const __m128i*)tr.a1[start]); a2=_mm_load_si128((const __m128i*)tr.a2[start]); }
-    const __m128i qmask=_mm_setr_epi32(0,0,-1,-1), qrow=_mm_setr_epi32(0,0,Model::NNB*NTG,Model::NNB*NTG);
-    const __m128i one=_mm_set1_epi32(1), zero=_mm_setzero_si128(), vNB=_mm_set1_epi32(NB);
-    const __m128i srcA=_mm_setr_epi32(0,2,0,2), srcB=_mm_setr_epi32(1,3,1,3);
-    for(int i=start;i<n;++i){
-        _mm_store_ps(tr.cost[i],cost); _mm_store_si128((__m128i*)tr.a1[i],a1); _mm_store_si128((__m128i*)tr.a2[i],a2);
-        const float u=y[i], su=std::copysign(1.f,u);
-        const int32_t kb0=int32_t(std::floor(u*0.5f)), kb1=int32_t(std::floor((u+su)*0.5f));
-        const __m128i kb=_mm_setr_epi32(kb0,kb0,kb1,kb1);
-        const __m128i odd=_mm_and_si128(kb,one);
-        const __m128i ke=_mm_add_epi32(kb,odd), ko=_mm_sub_epi32(_mm_add_epi32(kb,one),odd);
-        const auto value=[&](__m128i k){ const __m128i sg=_mm_sub_epi32(_mm_cmplt_epi32(k,zero),_mm_cmpgt_epi32(k,zero));
-                                         return _mm_sub_epi32(_mm_slli_epi32(k,1),_mm_and_si128(sg,qmask)); };
-        const __m128i ve=value(ke), vo=value(ko);
-        const __m128 vu=_mm_set1_ps(u);
-        const __m128 de=_mm_sub_ps(vu,_mm_cvtepi32_ps(ve)), dq=_mm_sub_ps(vu,_mm_cvtepi32_ps(vo));
-        // neighbourhood bucket of the survivor path: clamp(1 + floor(log2 s), 0, NNB-1)
-        const __m128i sN=_mm_add_epi32(_mm_and_si128(a1,_mm_set1_epi32(-int(pos[i]>0))),_mm_and_si128(a2,_mm_set1_epi32(-int(pos[i]>1))));
-        const __m128i nb=_mm_min_epi32(_mm_max_epi32(_mm_add_epi32(tcq_floor_log2(sN),one),zero),_mm_set1_epi32(Model::NNB-1));
-        const __m128i row=_mm_mullo_epi32(_mm_add_epi32(_mm_add_epi32(qrow,_mm_mullo_epi32(nb,_mm_set1_epi32(NTG))),_mm_set1_epi32(int(tmp[i])*Model::NG+int(grp[i]))),_mm_set1_epi32(TCQ_W));
-        const auto rate=[&](__m128i k)->__m128{
-            const __m128i a=_mm_abs_epi32(k);
-            const __m128i idx=_mm_add_epi32(row,_mm_min_epi32(a,vNB));
-            const __m128i tl=_mm_sub_epi32(_mm_max_epi32(a,vNB),_mm_set1_epi32(NB-1));
-            const __m128 tail=_mm_and_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(a,_mm_set1_epi32(NB-1))),
-                                         _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32(tcq_floor_log2(tl),1),one)));
-#if defined(__AVX2__)
-            const __m128 r=_mm_i32gather_ps(tab,idx,4);
-#else
-            alignas(16) int32_t ix[4]; _mm_store_si128((__m128i*)ix,idx);
-            const __m128 r=_mm_setr_ps(tab[ix[0]],tab[ix[1]],tab[ix[2]],tab[ix[3]]);
-#endif
-            return _mm_add_ps(r,tail);
-        };
-#if defined(__AVX2__)
-        const __m128 r0=_mm_i32gather_ps(tab,row,4);
-#else
-        alignas(16) int32_t rx[4]; _mm_store_si128((__m128i*)rx,row);
-        const __m128 r0=_mm_setr_ps(tab[rx[0]],tab[rx[1]],tab[rx[2]],tab[rx[3]]);
-#endif
-        const __m128 vlam=_mm_set1_ps(lam*price[i]);
-        // J = lambda R + e^2 as one explicit fused op where FMA exists, independent of the
-        // compiler's contraction policy.
+static inline __m256 tcq_fnmadd8(__m256 a,__m256 b,__m256 c){
 #if defined(__FMA__)
-        __m128 je=_mm_fmadd_ps(vlam,rate(ke),_mm_mul_ps(de,de));
-        __m128 jz=_mm_fmadd_ps(vlam,r0,_mm_mul_ps(vu,vu));
-        __m128 jo=_mm_fmadd_ps(vlam,rate(ko),_mm_mul_ps(dq,dq));
+    return _mm256_fnmadd_ps(a,b,c);
 #else
-        __m128 je=_mm_add_ps(_mm_mul_ps(de,de),_mm_mul_ps(vlam,rate(ke)));
-        __m128 jz=_mm_add_ps(_mm_mul_ps(vu,vu),_mm_mul_ps(vlam,r0));
-        __m128 jo=_mm_add_ps(_mm_mul_ps(dq,dq),_mm_mul_ps(vlam,rate(ko)));
+    return _mm256_sub_ps(c,_mm256_mul_ps(a,b));
 #endif
-        if(g_tcq_eta){ const __m128 et=_mm_set1_ps(g_tcq_eta[i]); const __m128 fe=_mm_cvtepi32_ps(ve), fo=_mm_cvtepi32_ps(vo);
-            je=_mm_sub_ps(je,_mm_mul_ps(et,_mm_mul_ps(fe,fe))); jo=_mm_sub_ps(jo,_mm_mul_ps(et,_mm_mul_ps(fo,fo))); }
-        const __m128 z=_mm_cmplt_ps(jz,je);
-        const __m128 JE=_mm_add_ps(cost,_mm_blendv_ps(je,jz,z));
-        const __m128i VE=_mm_andnot_si128(_mm_castps_si128(z),ve);
-        const __m128 JO=_mm_add_ps(cost,jo);
-        const __m128 A=_mm_shuffle_ps(JE,JO,_MM_SHUFFLE(2,0,2,0)), B=_mm_shuffle_ps(JO,JE,_MM_SHUFFLE(3,1,3,1));
-        const __m128i VA=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(VE),_mm_castsi128_ps(vo),_MM_SHUFFLE(2,0,2,0)));
-        const __m128i VB=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(vo),_mm_castsi128_ps(VE),_MM_SHUFFLE(3,1,3,1)));
-        const __m128i A1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(2,0,2,0)), B1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(3,1,3,1));
-        const __m128 w=_mm_cmplt_ps(B,A); const __m128i wi=_mm_castps_si128(w);
-        cost=_mm_blendv_ps(A,B,w);
-        const __m128i v=_mm_blendv_epi8(VA,VB,wi);
-        _mm_store_si128((__m128i*)val[i],v);
-        _mm_store_si128((__m128i*)from[i],_mm_blendv_epi8(srcA,srcB,wi));
-        a2=_mm_blendv_epi8(A1,B1,wi); a1=_mm_abs_epi32(v);
-    }
-    _mm_store_ps(tr.cost[n],cost); _mm_store_si128((__m128i*)tr.a1[n],a1); _mm_store_si128((__m128i*)tr.a2[n],a2);
-    alignas(16) float c[4]; _mm_store_ps(c,cost);
-    int st=0; for(int s2=1;s2<4;++s2) st=c[s2]<c[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
 }
-#else
-inline void tcq_quantize_price(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start,const float* price){
-    const float* const g_tcq_eta=lx_tcq::g_tcq_eta;   // v0.55: read the thread_local once (emutls call per access)
-    constexpr float INF=std::numeric_limits<float>::infinity();
-    constexpr int NB=Model::NBIN;
-    const auto rate=[&](const float* r,uint32_t a)->float{
-        const uint32_t t=std::max(a,uint32_t(NB))-uint32_t(NB-1);
-        return r[std::min(a,uint32_t(NB))]+float(a>=uint32_t(NB))*float(2*(31-__builtin_clz(t))+1);
-    };
-    constexpr uint8_t PRED[4][2][2]={{{0,0},{1,1}},{{2,0},{3,1}},{{0,1},{1,0}},{{2,1},{3,0}}};
-    float cost[4]={0.f,INF,INF,INF}; int32_t a1[4]={},a2[4]={};
-    auto& val=tr.val; auto& from=tr.from;
-    if(start>0) for(int s2=0;s2<4;++s2){ cost[s2]=tr.cost[start][s2]; a1[s2]=tr.a1[start][s2]; a2[s2]=tr.a2[start][s2]; }
-    for(int i=start;i<n;++i){
-        for(int s2=0;s2<4;++s2){ tr.cost[i][s2]=cost[s2]; tr.a1[i][s2]=a1[s2]; tr.a2[i][s2]=a2[s2]; }
-        const float u=y[i], su=std::copysign(1.f,u);
-        float ce[2][3]; int32_t cv[2][3]; uint32_t ca[2][3];
-        for(int q=0;q<2;++q){
-            const int32_t kb=int32_t(std::floor((u+float(q)*su)*0.5f));
-            const int32_t odd=kb&1, ks[3]={kb+odd,0,kb+1-odd};
-            for(int c=0;c<3;++c){ const int32_t v=tcq_value(ks[c],2*q); const float e=u-float(v);
-                ce[q][c]=e*e; cv[q][c]=v; ca[q][c]=uint32_t(std::abs(ks[c])); }
-        }
-        const int rb=int(tmp[i])*Model::NG+int(grp[i]);
-        float bj[4][2]; int32_t bv[4][2];
-        for(int st=0;st<4;++st){
-            const int q=st>>1;
-            const int sN=(pos[i]>0)*a1[st]+(pos[i]>1)*a2[st];
-            const float* r=tab+((q*Model::NNB+nb_bucket(sN))*Model::NT*Model::NG+rb)*TCQ_W;
-            const float lp=lam*price[i];
-            float je=ce[q][0]+lp*rate(r,ca[q][0]), jz=ce[q][1]+lp*r[0], jo=ce[q][2]+lp*rate(r,ca[q][2]);
-            if(g_tcq_eta){ const float et=g_tcq_eta[i]; je-=et*float(cv[q][0])*float(cv[q][0]); jo-=et*float(cv[q][2])*float(cv[q][2]); }
-            const bool z=jz<je;
-            bj[st][0]=cost[st]+(z?jz:je); bv[st][0]=z?0:cv[q][0];
-            bj[st][1]=cost[st]+jo;        bv[st][1]=cv[q][2];
-        }
-        float nc[4]; int32_t n1[4],n2[4];
-        for(int ns=0;ns<4;++ns){
-            const int s0=PRED[ns][0][0],p0=PRED[ns][0][1],s1=PRED[ns][1][0],p1=PRED[ns][1][1];
-            const bool w=bj[s1][p1]<bj[s0][p0];
-            const int sf=w?s1:s0, pf=w?p1:p0;
-            nc[ns]=bj[sf][pf]; val[i][ns]=bv[sf][pf]; from[i][ns]=sf;
-            n1[ns]=std::abs(bv[sf][pf]); n2[ns]=a1[sf];
-        }
-        for(int s2=0;s2<4;++s2){ cost[s2]=nc[s2]; a1[s2]=n1[s2]; a2[s2]=n2[s2]; }
-    }
-    for(int s2=0;s2<4;++s2){ tr.cost[n][s2]=cost[s2]; tr.a1[n][s2]=a1[s2]; tr.a2[n][s2]=a2[s2]; }
-    int st=0; for(int s2=1;s2<4;++s2) st=cost[s2]<cost[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
+static inline __m256 tcq_tail8(__m256i m){   // bits of the escape tail: m >= NBIN ? 2*floor(log2(m-NBIN+1))+1 : 0
+    const __m256i tl=_mm256_max_epi32(_mm256_sub_epi32(m,_mm256_set1_epi32(Model::NBIN-1)),_mm256_set1_epi32(1));
+    const __m256i e=_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(tl)),23);   // 127 + floor(log2)
+    return _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(m,_mm256_set1_epi32(Model::NBIN-1))),_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_add_epi32(e,e),_mm256_set1_epi32(253))));
 }
-#endif
-
-#if defined(__SSE4_1__)
-// 4-lane Viterbi: lane = trellis state.  Per coefficient: candidates of Q0 (lanes 0,1)
-// and Q1 (lanes 2,3), branch-free selection, and the fixed butterfly
-//   ns0 <- (0,even)|(1,odd)  ns1 <- (2,even)|(3,odd)  ns2 <- (0,odd)|(1,even)  ns3 <- (2,odd)|(3,even)
-// realised as two shuffles + one compare/blend.
-inline void tcq_quantize_fear(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* weights=nullptr,const float* missing=nullptr,const float* price=nullptr){
-    constexpr int NB=Model::NBIN, NTG=Model::NT*Model::NG;
-    auto& val=tr.val; auto& from=tr.from;
-    const __m128 INF=_mm_set1_ps(std::numeric_limits<float>::infinity());
-    __m128 cost=_mm_blend_ps(INF,_mm_setzero_ps(),1);
-    __m128i a1=_mm_setzero_si128(), a2=_mm_setzero_si128();
-    if(start>0){ cost=_mm_load_ps(tr.cost[start]); a1=_mm_load_si128((const __m128i*)tr.a1[start]); a2=_mm_load_si128((const __m128i*)tr.a2[start]); }
-    const __m128i qmask=_mm_setr_epi32(0,0,-1,-1), qrow=_mm_setr_epi32(0,0,Model::NNB*NTG,Model::NNB*NTG);
-    const __m128i one=_mm_set1_epi32(1), zero=_mm_setzero_si128(), vNB=_mm_set1_epi32(NB);
-    const __m128i srcA=_mm_setr_epi32(0,2,0,2), srcB=_mm_setr_epi32(1,3,1,3);
-    for(int i=start;i<n;++i){
-        _mm_store_ps(tr.cost[i],cost); _mm_store_si128((__m128i*)tr.a1[i],a1); _mm_store_si128((__m128i*)tr.a2[i],a2);
-        const float u=y[i], su=std::copysign(1.f,u);
-        const int32_t kb0=int32_t(std::floor(u*0.5f)), kb1=int32_t(std::floor((u+su)*0.5f));
-        const __m128i kb=_mm_setr_epi32(kb0,kb0,kb1,kb1);
-        const __m128i odd=_mm_and_si128(kb,one);
-        const __m128i ke=_mm_add_epi32(kb,odd), ko=_mm_sub_epi32(_mm_add_epi32(kb,one),odd);
-        const auto value=[&](__m128i k){ const __m128i sg=_mm_sub_epi32(_mm_cmplt_epi32(k,zero),_mm_cmpgt_epi32(k,zero));
-                                         return _mm_sub_epi32(_mm_slli_epi32(k,1),_mm_and_si128(sg,qmask)); };
-        const __m128i ve=value(ke), vo=value(ko);
-        const __m128 vu=_mm_set1_ps(u);
-        const __m128 de=_mm_sub_ps(vu,_mm_cvtepi32_ps(ve)), dq=_mm_sub_ps(vu,_mm_cvtepi32_ps(vo));
-        // neighbourhood bucket of the survivor path: clamp(1 + floor(log2 s), 0, NNB-1)
-        const __m128i sN=_mm_add_epi32(_mm_and_si128(a1,_mm_set1_epi32(-int(pos[i]>0))),_mm_and_si128(a2,_mm_set1_epi32(-int(pos[i]>1))));
-        const __m128i nb=_mm_min_epi32(_mm_max_epi32(_mm_add_epi32(tcq_floor_log2(sN),one),zero),_mm_set1_epi32(Model::NNB-1));
-        const __m128i row=_mm_mullo_epi32(_mm_add_epi32(_mm_add_epi32(qrow,_mm_mullo_epi32(nb,_mm_set1_epi32(NTG))),_mm_set1_epi32(int(tmp[i])*Model::NG+int(grp[i]))),_mm_set1_epi32(TCQ_W));
-        const auto rate=[&](__m128i k)->__m128{
-            const __m128i a=_mm_abs_epi32(k);
-            const __m128i idx=_mm_add_epi32(row,_mm_min_epi32(a,vNB));
-            const __m128i tl=_mm_sub_epi32(_mm_max_epi32(a,vNB),_mm_set1_epi32(NB-1));
-            const __m128 tail=_mm_and_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(a,_mm_set1_epi32(NB-1))),
-                                         _mm_cvtepi32_ps(_mm_add_epi32(_mm_slli_epi32(tcq_floor_log2(tl),1),one)));
-#if defined(__AVX2__)
-            const __m128 r=_mm_i32gather_ps(tab,idx,4);
-#else
-            alignas(16) int32_t ix[4]; _mm_store_si128((__m128i*)ix,idx);
-            const __m128 r=_mm_setr_ps(tab[ix[0]],tab[ix[1]],tab[ix[2]],tab[ix[3]]);
-#endif
-            return _mm_add_ps(r,tail);
-        };
-#if defined(__AVX2__)
-        const __m128 r0=_mm_i32gather_ps(tab,row,4);
-#else
-        alignas(16) int32_t rx[4]; _mm_store_si128((__m128i*)rx,row);
-        const __m128 r0=_mm_setr_ps(tab[rx[0]],tab[rx[1]],tab[rx[2]],tab[rx[3]]);
-#endif
-        const __m128 vlam=_mm_set1_ps(lam*(price?price[i]:1.f));
-        const __m128 dw=_mm_set1_ps(weights?weights[i]:1.f);
-        const __m128 uz=_mm_mul_ps(vu,vu);
-        const __m128 loss=_mm_mul_ps(uz,_mm_set1_ps(missing?missing[i]:0.f));
-        const __m128 e0=_mm_mul_ps(dw,_mm_add_ps(uz,loss));
-        const __m128 ee=_mm_mul_ps(dw,_mm_add_ps(_mm_mul_ps(de,de),_mm_and_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(ve,zero)),loss)));
-        const __m128 eo=_mm_mul_ps(dw,_mm_mul_ps(dq,dq));
-        // J = lambda R + e^2 as one explicit fused op where FMA exists, independent of the
-        // compiler's contraction policy.
-#if defined(__FMA__)
-        const __m128 je=_mm_fmadd_ps(vlam,rate(ke),ee);
-        const __m128 jz=_mm_fmadd_ps(vlam,r0,e0);
-        const __m128 jo=_mm_fmadd_ps(vlam,rate(ko),eo);
-#else
-        const __m128 je=_mm_add_ps(ee,_mm_mul_ps(vlam,rate(ke)));
-        const __m128 jz=_mm_add_ps(e0,_mm_mul_ps(vlam,r0));
-        const __m128 jo=_mm_add_ps(eo,_mm_mul_ps(vlam,rate(ko)));
-#endif
-        const __m128 z=_mm_cmplt_ps(jz,je);
-        const __m128 JE=_mm_add_ps(cost,_mm_blendv_ps(je,jz,z));
-        const __m128i VE=_mm_andnot_si128(_mm_castps_si128(z),ve);
-        const __m128 JO=_mm_add_ps(cost,jo);
-        const __m128 A=_mm_shuffle_ps(JE,JO,_MM_SHUFFLE(2,0,2,0)), B=_mm_shuffle_ps(JO,JE,_MM_SHUFFLE(3,1,3,1));
-        const __m128i VA=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(VE),_mm_castsi128_ps(vo),_MM_SHUFFLE(2,0,2,0)));
-        const __m128i VB=_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(vo),_mm_castsi128_ps(VE),_MM_SHUFFLE(3,1,3,1)));
-        const __m128i A1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(2,0,2,0)), B1=_mm_shuffle_epi32(a1,_MM_SHUFFLE(3,1,3,1));
-        const __m128 w=_mm_cmplt_ps(B,A); const __m128i wi=_mm_castps_si128(w);
-        cost=_mm_blendv_ps(A,B,w);
-        const __m128i v=_mm_blendv_epi8(VA,VB,wi);
-        _mm_store_si128((__m128i*)val[i],v);
-        _mm_store_si128((__m128i*)from[i],_mm_blendv_epi8(srcA,srcB,wi));
-        a2=_mm_blendv_epi8(A1,B1,wi); a1=_mm_abs_epi32(v);
+// Stage 1: candidates of the coefficients [b, b+8), b a multiple of 8 (same arithmetic as j2k_cands), into the ring.
+// The last coefficient of the segment gets full masks (its successor is unknown). Two short cuts that do not change
+// a bit: without eta the distortion is d*d, and while every |u| of the block is below 8.5 no candidate reaches the
+// escape tail. part 0..3 computes candidate c = part (the recursion calls one part every second coefficient, so
+// that the candidates of a later block are computed in the shadow of the dependency chain); part -1 does everything.
+// Inlined on purpose: a call inside the recursion would spill its vector registers.
+static inline __attribute__((always_inline)) void tcq_stage1(TcqTrace& w,const TcqIn& in,int b,int part){
+    const int left=in.n-b; const bool pad=left<9;
+    if(pad && part<=0){
+        for(int k=0;k<8;++k){ const int si=b+(k<left?k:left-1);
+            w.py[k]=in.y[si]; w.pp[k]=in.price?in.price[si]:1.f; w.pe[k]=in.eta?in.eta[si]:0.f;
+            w.pg[k]=in.grp[si]; w.pt[k]=in.tmp[si]; w.pq[k]=k<left-1?in.pos[si+1]:uint8_t(255); }
     }
-    _mm_store_ps(tr.cost[n],cost); _mm_store_si128((__m128i*)tr.a1[n],a1); _mm_store_si128((__m128i*)tr.a2[n],a2);
-    alignas(16) float c[4]; _mm_store_ps(c,cost);
-    int st=0; for(int s2=1;s2<4;++s2) st=c[s2]<c[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
+    const float* const py=pad?w.py:in.y+b; const float* const pp=in.price?(pad?w.pp:in.price+b):nullptr;
+    const float* const pe=in.eta?(pad?w.pe:in.eta+b):nullptr;
+    const int rg=b&(TcqTrace::R-1);
+    const __m256 u=_mm256_loadu_ps(py), one=_mm256_set1_ps(1.f), half=_mm256_set1_ps(0.5f), four=_mm256_set1_ps(4.f), sgn=_mm256_set1_ps(-0.f);
+    const __m256i zi=_mm256_setzero_si256(), i1=_mm256_set1_epi32(1), NBv=_mm256_set1_epi32(Model::NBIN), c16=_mm256_set1_epi32(16);
+    const bool plain=!pe;
+    const bool tail=_mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps(sgn,u),_mm256_set1_ps(8.5f),_CMP_GE_OQ))!=0;
+    const __m256 et=pe?_mm256_loadu_ps(pe):_mm256_setzero_ps();
+    __m256 lp; __m256i pk;
+    if(part<=0){
+        const uint8_t* const pg=pad?w.pg:in.grp+b; const uint8_t* const pt=pad?w.pt:in.tmp+b; const uint8_t* const pq=pad?w.pq:in.pos+b+1;
+        lp=pp?_mm256_mul_ps(_mm256_set1_ps(in.lam),_mm256_loadu_ps(pp)):_mm256_set1_ps(in.lam);
+        _mm256_store_ps(w.sLp+rg,lp); _mm256_store_ps(w.sDz+rg,_mm256_mul_ps(u,u));
+        // first row of the coefficient's context in the 8-slot table: (temporal*NG + group) * 2 * TCQ_W
+        pk=_mm256_madd_epi16(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)pg)),_mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)pt)),16)),
+                             _mm256_set1_epi32(((Model::NG*2*TCQ_W)<<16)|(2*TCQ_W)));
+        const __m256i p1=_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)pq));
+        _mm256_store_si256((__m256i*)(w.sM1+rg),_mm256_cmpgt_epi32(p1,zi)); _mm256_store_si256((__m256i*)(w.sM2+rg),_mm256_cmpgt_epi32(p1,i1));
+    } else { lp=_mm256_load_ps(w.sLp+rg); pk=_mm256_load_si256((const __m256i*)(w.sPk+rg)); }
+    for(int a=0;a<2;++a){
+        if(part>=0 && (part>>1)!=a) continue;
+        const __m256 ua=a?_mm256_xor_ps(u,sgn):u, uq=_mm256_mul_ps(ua,_mm256_set1_ps(0.25f));   // A1(u) = -A0(-u)
+        for(int p=0;p<2;++p){
+            if(part>=0 && (part&1)!=p) continue;
+            const int c=2*a+p;
+            const __m256 l=p==0?_mm256_blendv_ps(_mm256_mul_ps(_mm256_floor_ps(_mm256_add_ps(uq,half)),four),
+                                                 tcq_fmadd8(_mm256_ceil_ps(_mm256_sub_ps(uq,_mm256_set1_ps(0.25f))),four,_mm256_set1_ps(-1.f)),_mm256_cmp_ps(ua,_mm256_set1_ps(1.5f),_CMP_GT_OQ))
+                                :_mm256_blendv_ps(tcq_fmadd8(_mm256_floor_ps(uq),four,_mm256_set1_ps(2.f)),
+                                                 tcq_fmadd8(_mm256_ceil_ps(_mm256_sub_ps(uq,_mm256_set1_ps(0.75f))),four,one),_mm256_cmp_ps(ua,_mm256_set1_ps(-0.5f),_CMP_GE_OQ));
+            const __m256 vf=a?_mm256_xor_ps(l,sgn):l;
+            const __m256i v=_mm256_cvttps_epi32(vf);
+            const __m256i outer=a?_mm256_cmpgt_epi32(zi,v):_mm256_cmpgt_epi32(v,zi);             // the side on which |index| = (|level|+1)/2
+            const __m256i m=_mm256_srli_epi32(_mm256_sub_epi32(_mm256_abs_epi32(v),outer),1);
+            const __m256i neg=a?_mm256_xor_si256(outer,_mm256_cmpeq_epi32(m,i1)):_mm256_cmpgt_epi32(zi,v);   // coded sign (A1 negation)
+            __m256 bits=_mm256_permutevar8x32_ps(in.xz[a],_mm256_sub_epi32(_mm256_slli_epi32(_mm256_min_epi32(m,_mm256_set1_epi32(3)),1),neg));
+            if(tail) bits=_mm256_add_ps(tcq_tail8(m),bits);
+            const __m256 d=_mm256_sub_ps(u,vf);
+            const __m256 dist=plain?_mm256_mul_ps(d,d):tcq_fnmadd8(_mm256_mul_ps(et,vf),vf,_mm256_mul_ps(d,d));
+            _mm256_storeu_si256((__m256i*)(w.sV[c]+b),v); _mm256_store_ps(w.sD[c]+rg,tcq_fmadd8(lp,bits,dist));
+            _mm256_store_si256((__m256i*)(w.sA[c]+rg),_mm256_or_si256(_mm256_min_epi32(_mm256_abs_epi32(v),c16),_mm256_set1_epi32(p<<8)));
+            pk=_mm256_or_si256(pk,_mm256_slli_epi32(_mm256_min_epi32(m,NBv),9+3*c));
+        }
+    }
+    if(part<0 || part==3){
+        // odd-branch words of both sets side by side (and the same with the mask of the next position), for one broadcast
+        const __m256i a0=_mm256_load_si256((const __m256i*)(w.sA[1]+rg)), a1=_mm256_load_si256((const __m256i*)(w.sA[3]+rg)), m1=_mm256_load_si256((const __m256i*)(w.sM1+rg));
+        const __m256i lo=_mm256_unpacklo_epi32(a0,a1), hi=_mm256_unpackhi_epi32(a0,a1);
+        const __m256i q0=_mm256_permute2x128_si256(lo,hi,0x20), q1=_mm256_permute2x128_si256(lo,hi,0x31);
+        const __m256i lm=_mm256_unpacklo_epi32(m1,m1), hm=_mm256_unpackhi_epi32(m1,m1);
+        _mm256_store_si256((__m256i*)w.sAo2[rg],q0); _mm256_store_si256((__m256i*)w.sAo2[rg+4],q1);
+        _mm256_store_si256((__m256i*)w.sAom2[rg],_mm256_and_si256(q0,_mm256_permute2x128_si256(lm,hm,0x20)));
+        _mm256_store_si256((__m256i*)w.sAom2[rg+4],_mm256_and_si256(q1,_mm256_permute2x128_si256(lm,hm,0x31)));
+    }
+    _mm256_store_si256((__m256i*)(w.sPk+rg),pk);
 }
-#else
-inline void tcq_quantize_fear(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* weights=nullptr,const float* missing=nullptr,const float* price=nullptr){
-    constexpr float INF=std::numeric_limits<float>::infinity();
-    constexpr int NB=Model::NBIN;
-    const auto rate=[&](const float* r,uint32_t a)->float{
-        const uint32_t t=std::max(a,uint32_t(NB))-uint32_t(NB-1);
-        return r[std::min(a,uint32_t(NB))]+float(a>=uint32_t(NB))*float(2*(31-__builtin_clz(t))+1);
-    };
-    constexpr uint8_t PRED[4][2][2]={{{0,0},{1,1}},{{2,0},{3,1}},{{0,1},{1,0}},{{2,1},{3,0}}};
-    float cost[4]={0.f,INF,INF,INF}; int32_t a1[4]={},a2[4]={};
-    auto& val=tr.val; auto& from=tr.from;
-    if(start>0) for(int s2=0;s2<4;++s2){ cost[s2]=tr.cost[start][s2]; a1[s2]=tr.a1[start][s2]; a2[s2]=tr.a2[start][s2]; }
-    for(int i=start;i<n;++i){
-        for(int s2=0;s2<4;++s2){ tr.cost[i][s2]=cost[s2]; tr.a1[i][s2]=a1[s2]; tr.a2[i][s2]=a2[s2]; }
-        const float u=y[i], su=std::copysign(1.f,u);
-        float ce[2][3]; int32_t cv[2][3]; uint32_t ca[2][3];
-        for(int q=0;q<2;++q){
-            const int32_t kb=int32_t(std::floor((u+float(q)*su)*0.5f));
-            const int32_t odd=kb&1, ks[3]={kb+odd,0,kb+1-odd};
-            for(int c=0;c<3;++c){ const int32_t v=tcq_value(ks[c],2*q); const float e=u-float(v);
-                ce[q][c]=(weights?weights[i]:1.f)*(e*e+float(v==0)*(missing?missing[i]:0.f)*u*u); cv[q][c]=v; ca[q][c]=uint32_t(std::abs(ks[c])); }
-        }
-        const int rb=int(tmp[i])*Model::NG+int(grp[i]);
-        float bj[4][2]; int32_t bv[4][2];
-        for(int st=0;st<4;++st){
-            const int q=st>>1;
-            const int sN=(pos[i]>0)*a1[st]+(pos[i]>1)*a2[st];
-            const float* r=tab+((q*Model::NNB+nb_bucket(sN))*Model::NT*Model::NG+rb)*TCQ_W;
-            const float lp=lam*(price?price[i]:1.f);
-            const float je=ce[q][0]+lp*rate(r,ca[q][0]), jz=ce[q][1]+lp*r[0], jo=ce[q][2]+lp*rate(r,ca[q][2]);
-            const bool z=jz<je;
-            bj[st][0]=cost[st]+(z?jz:je); bv[st][0]=z?0:cv[q][0];
-            bj[st][1]=cost[st]+jo;        bv[st][1]=cv[q][2];
-        }
-        float nc[4]; int32_t n1[4],n2[4];
-        for(int ns=0;ns<4;++ns){
-            const int s0=PRED[ns][0][0],p0=PRED[ns][0][1],s1=PRED[ns][1][0],p1=PRED[ns][1][1];
-            const bool w=bj[s1][p1]<bj[s0][p0];
-            const int sf=w?s1:s0, pf=w?p1:p0;
-            nc[ns]=bj[sf][pf]; val[i][ns]=bv[sf][pf]; from[i][ns]=sf;
-            n1[ns]=std::abs(bv[sf][pf]); n2[ns]=a1[sf];
-        }
-        for(int s2=0;s2<4;++s2){ cost[s2]=nc[s2]; a1[s2]=n1[s2]; a2[s2]=n2[s2]; }
+static __attribute__((noinline)) void tcq_stage1_all(TcqTrace& w,const TcqIn& in,int b){ tcq_stage1(w,in,b,-1); }
+constexpr uint8_t J2K_PE[8]={0,2,5,7,1,3,4,6}, J2K_PO[8]={1,3,4,6,0,2,5,7};   // parent of a state through an even | odd index
+// decision byte -> the parents times 8, one byte each (the back trace chain is one shift and one mask)
+struct TcqParents { uint64_t t[256];
+    TcqParents(){ for(int m=0;m<256;++m){ uint64_t v=0; for(int l=0;l<8;++l) v|=uint64_t(8*(((m>>l)&1)?J2K_PO[l]:J2K_PE[l]))<<(8*l); t[m]=v; } } };
+inline const TcqParents& tcq_parents(){ static const TcqParents p; return p; }
+// Lane = trellis state (lanes 2,3,6,7 use A1). Next state ns takes the even branch of PE[ns] or the odd branch of
+// PO[ns]. Per coefficient: the cost rows of the two sets over the 8 slots (stage 2), their look-up by the slot of
+// every state (one permute per row), the butterfly, and the slot of the next coefficient for both branches.
+// Slot of the next coefficient from s = sum of two magnitudes clamped to 16: one byte shuffle. The table holds
+// NNB-1-bucket for s <= 15; s >= 16 sets bit 7 of the index byte and gives slot 0 (the last bucket). The upper bytes
+// of the words (kind of the candidate) get bit 7 as well and give 0.
+inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& w,int start=0,const float* price=nullptr){
+    static_assert(Model::NNB==6 && Model::NT*Model::NG*2*TCQ_W<512,"slot table, packed rows");
+    TcqIn in{y,price,g_tcq_eta,grp,tmp,pos,lam,n,{}};
+    { const float* x=tab+TCQ_SGN;   // sign costs by 2*min(|index|,3) + negative; |index| = 0 costs nothing
+      for(int a=0;a<2;++a) in.xz[a]=_mm256_setr_ps(0.f,0.f,x[6*a],x[6*a+1],x[6*a+2],x[6*a+3],x[6*a+4],x[6*a+5]); }
+    const float* const ft=tab+TCQ_FT;
+    const __m256i PE=_mm256_setr_epi32(0,2,5,7,1,3,4,6), PO=_mm256_setr_epi32(1,3,4,6,0,2,5,7);
+    const __m256i LUT=_mm256_broadcastsi128_si256(_mm_setr_epi8(5,4,3,3,2,2,2,2,1,1,1,1,1,1,1,1)), C=_mm256_set1_epi32(int(0x80808070u));
+    __m256 cost=_mm256_blend_ps(_mm256_set1_ps(std::numeric_limits<float>::infinity()),_mm256_setzero_ps(),1);
+    __m256i a1=_mm256_setzero_si256();
+    alignas(32) int32_t t[8];
+    for(int l=0;l<8;++l) t[l]=tcq_slot(0);
+    const int r=start>0?(start&~7):0;
+    if(r>0){
+        cost=_mm256_load_ps(w.cost[r>>3]); a1=_mm256_load_si256((const __m256i*)w.a1[r]);
+        if(r<n) for(int l=0;l<8;++l){ const int p=((w.wb[r-1]>>l)&1)?J2K_PO[l]:J2K_PE[l];
+            t[l]=tcq_slot(nb_bucket((pos[r]>0)*(w.a1[r][l]&255)+(pos[r]>1)*(w.a1[r-1][p]&255))); }
     }
-    for(int s2=0;s2<4;++s2){ tr.cost[n][s2]=cost[s2]; tr.a1[n][s2]=a1[s2]; tr.a2[n][s2]=a2[s2]; }
-    int st=0; for(int s2=1;s2<4;++s2) st=cost[s2]<cost[st]?s2:st;
-    for(int i=n-1;i>=0;--i){ out[i]=val[i][st]; st=from[i][st]; }
+    __m256i idx=_mm256_load_si256((const __m256i*)t);
+    for(int b=r;b<n && b<r+16;b+=8) tcq_stage1_all(w,in,b);
+    for(int i=r;i<n;++i){
+        if((i&1)==0){
+            const int b=(i&~7)+16;
+            if(b<n) switch((i&7)>>1){
+                case 0: tcq_stage1(w,in,b,0); break;
+                case 1: tcq_stage1(w,in,b,1); break;
+                case 2: tcq_stage1(w,in,b,2); break;
+                default: tcq_stage1(w,in,b,3); break; }
+            if((i&7)==0) _mm256_store_ps(w.cost[i>>3],cost);
+        }
+        _mm256_store_si256((__m256i*)w.a1[i],a1);
+        const int g=i&(TcqTrace::R-1);
+        const uint32_t pk=uint32_t(w.sPk[g]);
+        const float* const z0=ft+size_t(pk&511u)*8; const float* const z1=z0+TCQ_W*8;
+        const __m256 lp=_mm256_broadcast_ss(w.sLp+g), dz=_mm256_broadcast_ss(w.sDz+g);
+        const __m256 je0=tcq_fmadd8(lp,_mm256_loadu_ps(z0+((pk>>9)&7u)*8),_mm256_broadcast_ss(w.sD[0]+g)), jz0=tcq_fmadd8(lp,_mm256_loadu_ps(z0),dz);
+        const __m256 je1=tcq_fmadd8(lp,_mm256_loadu_ps(z1+((pk>>15)&7u)*8),_mm256_broadcast_ss(w.sD[2]+g)), jz1=tcq_fmadd8(lp,_mm256_loadu_ps(z1),dz);
+        const __m256 jo0=tcq_fmadd8(lp,_mm256_loadu_ps(z0+((pk>>12)&7u)*8),_mm256_broadcast_ss(w.sD[1]+g));
+        const __m256 jo1=tcq_fmadd8(lp,_mm256_loadu_ps(z1+((pk>>18)&7u)*8),_mm256_broadcast_ss(w.sD[3]+g));
+        const __m256i ta0=_mm256_andnot_si256(_mm256_castps_si256(_mm256_cmp_ps(jz0,je0,_CMP_LT_OQ)),_mm256_set1_epi32(w.sA[0][g]));
+        const __m256i ta1=_mm256_andnot_si256(_mm256_castps_si256(_mm256_cmp_ps(jz1,je1,_CMP_LT_OQ)),_mm256_set1_epi32(w.sA[2][g]));
+        const __m256 jE=_mm256_blend_ps(_mm256_permutevar8x32_ps(_mm256_min_ps(jz0,je0),idx),_mm256_permutevar8x32_ps(_mm256_min_ps(jz1,je1),idx),0xCC);
+        const __m256 jO=_mm256_blend_ps(_mm256_permutevar8x32_ps(jo0,idx),_mm256_permutevar8x32_ps(jo1,idx),0xCC);
+        const __m256i aE=_mm256_blend_epi32(_mm256_permutevar8x32_epi32(ta0,idx),_mm256_permutevar8x32_epi32(ta1,idx),0xCC);
+        // child layout: lane ns; the set of PO[ns] is ns & 1
+        const __m256i aEp=_mm256_permutevar8x32_epi32(aE,PE);
+        const __m256i aOp=_mm256_set1_epi64x(*(const long long*)w.sAo2[g]), aOm=_mm256_set1_epi64x(*(const long long*)w.sAom2[g]);
+        const __m256i am=_mm256_and_si256(a1,_mm256_set1_epi32(w.sM2[g]));
+        const __m256i ibE=_mm256_shuffle_epi8(LUT,_mm256_adds_epu8(_mm256_add_epi32(_mm256_and_si256(aEp,_mm256_set1_epi32(w.sM1[g])),_mm256_permutevar8x32_epi32(am,PE)),C));
+        const __m256i ibO=_mm256_shuffle_epi8(LUT,_mm256_adds_epu8(_mm256_add_epi32(aOm,_mm256_permutevar8x32_epi32(am,PO)),C));
+        const __m256 A=_mm256_permutevar8x32_ps(_mm256_add_ps(cost,jE),PE), B=_mm256_permutevar8x32_ps(_mm256_add_ps(cost,jO),PO);
+        const __m256 wm=_mm256_cmp_ps(B,A,_CMP_LT_OQ); const __m256i wi=_mm256_castps_si256(wm);
+        cost=_mm256_min_ps(B,A);
+        idx=_mm256_blendv_epi8(ibE,ibO,wi); a1=_mm256_blendv_epi8(aEp,aOp,wi);
+        w.wb[i]=uint8_t(_mm256_movemask_ps(wm));
+    }
+    _mm256_store_si256((__m256i*)w.a1[n],a1); if((n&7)==0) _mm256_store_ps(w.cost[n>>3],cost);
+    alignas(32) float cf[8]; _mm256_store_ps(cf,cost);
+    unsigned st=0; for(unsigned s=1;s<8;++s) st=cf[s]<cf[st]?s:st;
+    const uint64_t* PW=tcq_parents().t; uint64_t s8=uint64_t(st)*8u;
+    for(int i=n-1;i>=0;--i){
+        const uint32_t word=uint32_t(w.a1[i+1][s8>>3]); const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;
+        out[i]=w.sV[((p8>>4)&1u)*2+(word>>8)][i]&-int32_t((word&255u)!=0u); s8=p8;
+    }
 }
 #endif
 
-// ---------------------------------------------------------------- dependent quantisation (4-state TCQ)
-// Q0 (states 0,1): v = 2k;  Q1 (states 2,3): v = 2k - sgn(k);  next = T[state][k & 1].
-// Per tile one zero flag; inside a non-zero tile each coordinate codes |k| unary with contexted bins (quantiser
-// Q0|Q1, neighbourhood, temporal, group), sign in bypass.
+// ---------------------------------------------------------------- coefficient coding (TCQ indices)
+// Per tile one zero flag; inside a non-zero tile each coordinate codes the union index after the A1 negation of
+// Table D.3: |q| unary with contexted bins (union quantiser A0|A1, neighbourhood, temporal, group) and an
+// Exp-Golomb-0 tail, then the sign with an adaptive bit per (union quantiser, min(|q|,3)): the two signs of an index
+// are not equally likely, because the levels of A0 and A1 are not symmetric around zero.
 inline bool encode_tcq(Encoder& e,Model& md,int m,const int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch,int& st){
     const int N=1<<m; int any=0; for(int i=0;i<N;++i) any|=q[i];
     if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=any!=0; e.put(zb.p0(),nz); zb.update(nz);
-        if(!nz){ for(int i=0;i<N;++i) st=TCQ_NEXT[st][0]; return true; } }
+        if(!nz){ for(int i=0;i<N;++i) st=J2K_NEXT[st][0]; return true; } }
     for(int i=0;i<N;++i){
-        const int32_t k=tcq_index(q[i],st); if(tcq_value(k,st)!=q[i]) return false;
+        const int a=j2k_set(st); int32_t k;
+        if(!j2k_index(q[i],a,k)) return false;
+        k=j2k_neg(k,a);
         const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        const uint32_t a=uint32_t(k<0?-k:k);
-        put_unary(e,coord_ctx(md,st<2?0:1,s,tmp[i],grp[i]),a); if(a) e.bypass(k<0);
-        st=TCQ_NEXT[st][a&1u];
+        const uint32_t mag=uint32_t(std::abs(k));
+        put_unary(e,coord_ctx(md,a,s,tmp[i],grp[i]),mag);
+        if(mag){ Bit& b=md.sgn[size_t(j2k_sctx(a,mag))]; const unsigned neg=unsigned(k<0); e.put(b.p0(),neg); b.update(neg); }
+        st=J2K_NEXT[st][mag&1u];
     }
     return true;
 }
+// T.801 D.4.1, full dequantisation with r = 0: the level of the index in the union quantiser of the state.
 inline void decode_tcq(Decoder& d,Model& md,int m,int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch,int& st){
     const int N=1<<m;
     if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=d.get(zb.p0()); zb.update(nz);
-        if(!nz){ std::memset(q,0,sizeof(int32_t)*size_t(N)); for(int i=0;i<N;++i) st=TCQ_NEXT[st][0]; return; } }
+        if(!nz){ std::memset(q,0,sizeof(int32_t)*size_t(N)); for(int i=0;i<N;++i) st=J2K_NEXT[st][0]; return; } }
     for(int i=0;i<N;++i){
+        const int a=j2k_set(st);
         const int s=std::abs(i>0?q[i-1]:0)+std::abs(i>1?q[i-2]:0);
-        const uint32_t a=get_unary(d,coord_ctx(md,st<2?0:1,s,tmp[i],grp[i]));
-        int32_t k=int32_t(a); if(a && d.bypass()) k=-k;
-        q[i]=tcq_value(k,st); st=TCQ_NEXT[st][a&1u];
+        const uint32_t mag=get_unary(d,coord_ctx(md,a,s,tmp[i],grp[i]));
+        int32_t k=int32_t(mag);
+        if(mag){ Bit& b=md.sgn[size_t(j2k_sctx(a,mag))]; const unsigned neg=d.get(b.p0()); b.update(neg); if(neg) k=-k; }
+        q[i]=j2k_level(j2k_neg(k,a),a); st=J2K_NEXT[st][mag&1u];
     }
 }
 

@@ -4,6 +4,29 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64 (2026-12-06)
+
+- **The quantiser is now TCQ exactly as specified in JPEG 2000 Part 2** (ITU-T T.801 (08/2002) | ISO/IEC 15444-2,
+  Annex D): eight states, the union quantisers A0 and A1 of Figure D.2, the state table of Table D.5, the A1 negation
+  of Table D.3, reconstruction parameter r = 0. It replaces the 4-state trellis quantiser
+  that v0.41 to v0.63 used. Only the entropy coding of the index is LX-VOXEL's own: the magnitude as before, the
+  sign with an adaptive bit (6 contexts), because the two signs of an index are not equally likely in these
+  quantisers.
+  - Against v0.63, every fourth hold song (10 songs), LXP / Zimtohrli MOS: 16 kbit/s -0.05 / +0.016,
+    32 +0.39 / +0.019, 64 +0.44 / +0.012, 96 -0.27 / +0.003, 128 +0.08 / +0.001, 192 -0.02 / -0.002. Not judged by
+    ear yet.
+  - The trellis search is new: with AVX2 the eight states are the eight lanes of one vector and everything that does
+    not depend on the state is computed ahead of the recursion, 8 coefficients at a time. 23 cycles per coefficient
+    against 65 for the 4-lane search of v0.63 (Core Ultra 7 270K Plus, performance core).
+  - Encoder with AVX2, 6 hold songs, times real time, v0.63 -> v0.64: 32 kbit/s 74 -> 73, 64 54 -> 60, 96 49 -> 54,
+    160 50 -> 54. Without AVX2 (SSE4.1 baseline, also ARM) the search is scalar and the encoder is slower than v0.63:
+    32 kbit/s 53 -> 42, 64 45 -> 35, 96 43 -> 32, 160 45 -> 30.
+  - Decoder 1 to 3 % slower (one adaptive bit per non-zero coefficient instead of a bypass bit).
+- Bitstream changed: bitstream minor 47. Older decoders reject the files; v0.64 decoders do not read older files.
+- Removed: the three 4-state searches (`tcq_quantize`, `tcq_quantize_price`, `tcq_quantize_fear`); one
+  `tcq_quantize` with an optional per-coefficient rate price takes their place. The weighted search behind
+  `LX_FEAR_TCQ` modes 1 to 5 and 7 was not reachable in a release build.
+
 ## v0.63 (2026-12-06)
 
 - **INF, Intelligent Noise Fill.** The noise system (called EFX in the code) now shapes the fill in time and in

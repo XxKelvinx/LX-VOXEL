@@ -97,7 +97,7 @@ with its speech/music hybrid is simply hard to beat this low.
 - **FBR** (FEAR Bit Rate) takes those numbers for the *whole file* and water-fills the bit budget across it. The file
   lands on the target size almost exactly, and a quiet intro is judged on its own instead of being starved because a
   loud chorus comes later.
-- **Quantisation** is trellis coded (4-state dependent scalar quantisation). Before this I spent months on lattice vector
+- **Quantisation** is trellis coded (TCQ as specified in JPEG 2000 Part 2, eight states). Before this I spent months on lattice vector
   quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
 - **Stereo** picks L/R or M/S per block (intensity stereo is in the format but off since v0.61: it measured worse).

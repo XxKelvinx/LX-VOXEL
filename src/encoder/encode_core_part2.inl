@@ -782,7 +782,7 @@
             }
 
             double frame_error_energy=0.0,frame_source_energy=0.0;
-            // Direct coordinates (quant/tile.hpp): only decoder-known direct coordinates are quantised by the 4-state
+            // Direct coordinates (quant/tile.hpp): only decoder-known direct coordinates are quantised by the 8-state
             // TCQ; SFC/AC bands never carry coordinates.
             const auto& tile_edges=edges_for(fr.block);
             lx_tile::Geom tile_geom{tile_edges.data(),fr.k,int(is_start[fi]),uint8_t(0),uint8_t(0),lx_tile::cut_bins(fr.k)};
@@ -830,11 +830,11 @@
                 }
             }
             // Rate table of the current entropy model (constant within the frame).
-            alignas(16) std::array<float,lx_tcq::TCQ_TAB> tcq_tab;
+            alignas(32) std::array<float,lx_tcq::TCQ_TAB> tcq_tab;
             lx_tcq::tcq_rate_table(tile_model,tcq_tab.data());
             // Quantize segment [b0,b1) of both channels on the current geometry.
             const auto tile_quantize_segment=[&](int b0,int b1){
-                // Gather both channels, then run the 4-state trellis per channel (the post-SFC
+                // Gather both channels, then run the TCQ trellis per channel (the post-SFC
                 // pass resumes on the common input prefix).  An 8-lane two-channel trellis was
                 // measured: no gain (the per-coefficient table gathers dominate, not lane count).
                 static const float lmul=[](){const char*p=::lxvoxel_release_env("LXR_TCQL");return p?float(std::atof(p)):1.f;}();
@@ -895,13 +895,12 @@
                         if(c.dead && (fear_tcq_mode==0 || fear_tcq_mode==6)){   // dead bands present: trellis with the penalty
                             if(!fear_tcq_mode) for(int t=0;t<c.n;++t) c.price[t]=1.f;
                             lx_tcq::g_tcq_eta=c.pen;
-                            lx_tcq::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
+                            lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
                             lx_tcq::g_tcq_eta=nullptr;
                             return;
                         }
                         if(!fear_tcq_mode) lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start);
-                        else if(fear_tcq_mode==6) lx_tcq::tcq_quantize_price(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.price);
-                        else lx_tcq::tcq_quantize_fear(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.w,c.m,c.price);
+                        else lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.price);   // mode 6: per-coefficient rate price
                     };
                     solve(cs[0],t0); solve(cs[1],t1);
                 }
@@ -1773,7 +1772,7 @@
         size_t class_bytes=0,mag_bytes=0;
         uint64_t coded_symbols=side_steps?0u:esl.symbols+elr.symbols;
         if(vox){
-            // Production VOX path: encode the canonical four-state stream once.
+            // Production VOX path: encode the canonical TCQ stream once.
             // The previous path first produced an ISA-local 16-state stream and
             // then encoded the same symbols a second time for VOX serialization.
             // Four-state SIMD preserves the canonical lane assignment exactly.

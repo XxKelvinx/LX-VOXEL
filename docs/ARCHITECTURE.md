@@ -63,7 +63,7 @@ Encoder:
  FBR: one global allocation over all (frame, band) cells of the file -> step codes (1/16 octave)
    |   -> entropy forecast, temporal equalisation, rounding to the 1/2-octave grid
    v
- per superframe (32 frames): 4-state TCQ trellis -> adaptive binary rANS (coefficients)
+ per superframe (32 frames): 8-state TCQ trellis -> adaptive binary rANS (coefficients)
    |                         side information -> adaptive binary range coder
    v
  .vox writer --(in-memory pipe)--> in-process decoder (second thread) --> EFX analysis against the
@@ -175,18 +175,23 @@ final encode).
 
 ## 4. Quantisation
 
-The quantiser is **4-state dependent scalar quantisation (TCQ)**, in the style of VVC dependent quantisation (value 4
-in the quantiser field of the header flags).
+The quantiser is **trellis coded quantisation (TCQ) exactly as specified in JPEG 2000 Part 2** (ITU-T T.801 (08/2002) |
+ISO/IEC 15444-2, Annex D; value 4 in the quantiser field of the header flags). Up to v0.63 it was a 4-state trellis quantiser.
 
 - Step of band b: `Delta = base_delta x 2^(code/16)`; TCQ works on an integer grid of step `Delta / 2`.
-- Two quantisers: Q0 = even integers `2k`, Q1 = `{2k - sgn k}` (odd values plus zero). The state moves by
-  `T = {{0,2},{2,0},{1,3},{3,1}}` on the parity of k; states 0-1 use Q0, 2-3 use Q1. The state restarts at every
-  segment.
-- The encoder runs a Viterbi search (4 lanes in SSE4.1) that minimises `w e^2 + lambda R`, where R is the exact code
-  length under the current adaptive entropy model plus the sign bit. lambda = (ln 2 / 6) x multiplier; the multiplier
+- Two union quantisers (Figure D.2), levels in units of `Delta / 2`: A0 = `{..., -4, -2, 0, 1, 3, 5, ...}` (index q
+  gives `2q - [q > 0]`), A1 = `{..., -5, -3, -1, 0, 2, 4, ...}` (`2q + [q < 0]`). Eight states; states 0, 1, 4, 5 use
+  A0 and states 2, 3, 6, 7 use A1 (Table D.4). The state moves on the parity of the index by Table D.5,
+  `S = {{0,4},{4,0},{1,5},{5,1},{6,2},{2,6},{7,3},{3,7}}` (even | odd), starts at 0 and restarts at every segment. In
+  A1 the indices +1 and -1 are swapped before coding (Table D.3).
+- The encoder runs a Viterbi search over the eight states that minimises `w e^2 + lambda R`, where R is the exact
+  code length under the current adaptive entropy model, sign included (the standard leaves the search to the
+  encoder). With AVX2 the eight states are the eight lanes of one vector; candidates and cost rows are computed ahead
+  of the recursion, 8 coefficients at a time (23 cycles per coefficient). Without AVX2 the search is scalar. lambda = (ln 2 / 6) x multiplier; the multiplier
   is 0 at or below 40 kbit/s, 0.5 in M/S frames and 0 in L/R frames at 41-80, 1 at 81-244, 0 above 244. Below
   81 kbit/s a per-band price from the Laplace slope is added.
-- TCQ reconstruction points are used as decoded; there is no decoder-side gain correction of the reconstruction.
+- TCQ reconstruction points are used as decoded (reconstruction parameter r = 0); there is no decoder-side gain
+  correction of the reconstruction.
 
 **Dead bands.** In a band at step code >= 448 in which no coefficient reaches half a step, the input is set to zero
 and every non-zero candidate gets a prohibitive penalty (v0.48, narrowed in v0.49). Without this, the trellis with a
@@ -198,8 +203,10 @@ rate price could pick a non-zero index in digital silence to change its state, d
 0-39 and 40-47, and cut into tiles of 64 coefficients plus the binary decomposition of the remainder. Not directly
 coded are SFC bands, the second channel of intensity bands, bands above 16.59 kHz up to 144 kbit/s (anti-collapse,
 section 7) and, in the mono core, the whole S channel. Per tile one adaptive zero flag (context: tile size, temporal
-state, band group, channel). Per coefficient: |k| unary with 6 context-coded bins and an Exp-Golomb-0 escape in
-bypass bits, sign in bypass. Contexts: quantiser (Q0 or Q1), magnitude of the two previous values in the tile
+state, band group, channel). Per coefficient: |q| unary with 6 context-coded bins and an Exp-Golomb-0 escape in
+bypass bits, then the sign with an adaptive bit (context: union quantiser and min(|q|, 3); the levels of A0 and A1 are
+not symmetric around zero, so the two signs are not equally likely). Contexts of the magnitude: union quantiser (A0
+or A1), magnitude of the two previous values in the tile
 (6 buckets), temporal state from the same bin and its neighbour in the previous frame of equal block size (n/a, zero,
 small, large), band group (band / 8). The coder is a binary adaptive rANS with 12-bit probabilities and two
 interleaved states on one byte stream; each probability mixes a fast (1/16) and a slow (1/128) estimate. Models

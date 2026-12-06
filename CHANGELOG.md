@@ -58,6 +58,12 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
   every stream at the same value. The files were always decodable. Side effect: `--exact-fbr` files up to
   88 kbit/s differ slightly from v0.64.2 when more than one pass was needed (the analysis of the later passes sees
   the reset stream).
+- Docs: `docs/ARCHITECTURE.md` brought up to date with the code (it still said v0.58): header minor 47, frame
+  support of the 128-sample overlap, intensity stereo off since v0.61, one pass as the default, compatibility
+  rules, and a longer section on the top bands (anti-collapse, SFC = Spectral Form Continuation) with a table of
+  which tool fills what. New section 13, "Design decisions and the reasons behind them": what was tried instead
+  and what it measured (no short blocks, no intensity stereo, window transitions, INF and AC, and more). The
+  README short version names the 48 ERB bands and AC.
 
 ## v0.64.2 (2026-12-06)
 

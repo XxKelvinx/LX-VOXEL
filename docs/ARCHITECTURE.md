@@ -1,11 +1,13 @@
-# LX-VOXEL architecture (v0.58)
+# LX-VOXEL architecture (v0.64.3)
 
-This document describes how LX-VOXEL v0.58 works. It is written from the source code, not from older design notes.
-Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`.
+This document describes how LX-VOXEL v0.64.3 works. It is written from the source code, not from older design notes.
+Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`. Section 13 lists the
+main design decisions with the reasons and measurements behind them.
 
 LX-VOXEL is an offline file codec. The bitstream carries 48 kHz stereo; FLAC input at other rates or in mono is
 converted before encoding (section 10). The encoder sees the whole track before it spends a bit. It allocates bits
-across the complete file and repeats the encode until the file hits the requested size.
+across the complete file and codes it in one pass; with `--exact-fbr` the coding pass is repeated until the file
+hits the requested size.
 
 ## Source map
 
@@ -56,8 +58,8 @@ Encoder:
  variable overlap: boundaries between stationary 1024-blocks get a 512-sample transition (re-transform)
    |
    v
- stereo per frame: M/S or L/R (mono core: M/S only); intensity stereo in bands 40-47; SGC rotation;
-   |               SFC / anti-collapse in the top bands
+ stereo per frame: M/S or L/R (mono core: M/S only); SGC rotation (above 88 kbit/s);
+   |               top bands 40-47: SFC (above 112 kbit/s), anti-collapse gains (AC) for empty bands
    v
  FBR: one global allocation over all (frame, band) cells of the file -> step codes (1/16 octave)
    |   -> entropy forecast, temporal equalisation, rounding to the 1/2-octave grid
@@ -68,14 +70,16 @@ Encoder:
  .voxel writer --(in-memory pipe)--> in-process decoder (second thread) --> INF analysis against the
    |                                                                      original spectra -> INF trailer
    v
- exact-rate loop: repeat with a corrected common scale until core + INF + PS is within [-0.3 %, 0] of the target
+ default: done after this one pass. --exact-fbr: repeat with a corrected common scale until core + INF + PS is
+ within [-0.3 %, 0] of the target
 ```
 
 Decoder, per frame:
 
 ```
  side stream + step codes -> TCQ indices from the coefficient stream -> dequantise (step, M/S or L/R)
-   -> intensity stereo -> SFC / anti-collapse noise in empty top bands
+   -> intensity stereo (in the syntax, not used by the encoder since v0.61)
+   -> top bands 40-47: SFC continuation, anti-collapse noise (AC) in empty bands
    -> INF trailer: TNS parameters, band energy correction (BEC), noise fill with temporal envelope (up to 88 kbit/s)
    -> mono core: R = L
    -> floor fill (above 88 kbit/s) -> TNS synthesis -> mirror 20 -> 21 kHz
@@ -87,7 +91,7 @@ After the last frame, `decode_file` applies the parametric stereo upmix if the t
 ## 2. Transform
 
 **Fold-MDCT.** Each frame is a critically sampled MDCT with a sparse Princen-Bradley window: a sine crossfade over the
-overlap region, flat elsewhere. Hop size equals block length N; the support of a frame is `[pos - 80, pos + N + 80)`
+overlap region, flat elsewhere. Hop size equals block length N; the support of a frame is `[pos - 64, pos + N + 64)`
 for the standard 128-sample overlap (the value is `OVERLAP` in `MDCT/mdct.hpp` and `dsp/core.hpp`). The window is applied only to the boundary samples, the interior is a signed
 fold, followed by an orthonormal DCT-IV computed through an N/2-point complex FFT (512, 384, 256, 192 points;
 radix-4, mixed radix-2/4 and 3*2^n). Because the overlap operator does not depend on the block length, any sequence
@@ -96,10 +100,13 @@ of block sizes reconstructs perfectly without transition windows or transition s
 **Block sizes.** The syntax has four sizes, coded with two bits per frame: 1024, 768, 512 and 384 samples. In the
 release profile (`LX_DISABLE_256=1`) the encoder does not choose 384; it only appears at the end of a file, where the
 largest block that still fits is used. (Internal names such as `Long2048`, `K_1024`, `Micro256` are historical and do
-not denote the lengths.)
+not denote the lengths.) Why there is nothing shorter than 512: section 13.
 
 **Bands.** 48 ERB-like bands, defined on a 2048-bin master grid and projected exactly onto each block length. The
 coded range ends at about 20.0 kHz (854 of 1024 bins for a 1024-block). Band 33 starts at 4.9 kHz, band 40 at 9.4 kHz.
+These 48 bands are the unit of every decision: FEAR computes masking threshold and utility per band and frame, FBR
+turns them into one quantiser step per band and frame (section 3), and BEC, INF, anti-collapse and SFC work on the
+same bands (section 7).
 
 **Block decision** (encoder only, `encode_core_part1.inl`). For each frame the encoder looks at the next 1024 + 128
 samples in cells of 128 samples (energy and high-pass energy):
@@ -243,12 +250,24 @@ persist over the whole file.
   ratio between the channels in 1/16 octave.
 - **SGC** (above 88 kbit/s, M/S frames): pairs of bands below the SFC / IS range share an energy-preserving rotation
   angle (3 bits).
-- **Intensity stereo** (off in the encoder profile since v0.61, measured worse in Zimtohrli at every rate; the decoder still reads it) in bands 40-47 (9.4-20 kHz): one channel is coded, the other follows from a 6-bit angle per
-  pair of bands. A frame uses IS when its perceptually weighted structural error stays below `qratio` times the
-  quantisation noise it saves. `qratio` is 4 up to 112 kbit/s, 1 up to 144 and 0 above, which disables IS there.
+- **Intensity stereo** is in the syntax and the decoder still reads it (bands 40-47, 9.4-20 kHz: one channel is
+  coded, the other follows from a 6-bit angle per pair of bands), but the encoder has not used it since v0.61
+  (`LX_IS_QRATIO=0` at every rate). It measured worse in Zimtohrli at every rate and lost up to 8 dB of energy
+  above 11 kHz on dense stereo highs.
 - **Parametric stereo** for the mono core: section 12.
 
 ## 7. Extensions
+
+Six tools deal with what the quantiser leaves empty or gets wrong in level. Who does what:
+
+| Tool | Works on | Does | Side information |
+|---|---|---|---|
+| BEC (Band Energy Correction) | every group of directly coded bands | scales the group to the energy of the original | one index per frame, channel and group |
+| INF noise fill | holes inside partly coded groups, from 3 to 8 kHz up, up to 88 kbit/s | noise at the missing energy, following the original in time and stereo position | the BEC index, plus 4 slot levels per frame and channel |
+| AC (anti-collapse) | bands 40-47 in which nothing is coded | flat noise at a transmitted gain | one gain per band |
+| SFC (Spectral Form Continuation) | up to 4 of the bands 40-47 per frame, above 112 kbit/s | the decoder continues the spectrum instead of decoding coefficients | gain, mode, and AR(2) + tilt in prediction mode |
+| Floor fill | zeros from 9.5 kHz up, above 88 kbit/s | noise far below the quantisation noise | none |
+| Mirror | 20 to 21 kHz | copy of the band below 20 kHz | none (two header bytes) |
 
 ### INF trailer
 
@@ -312,12 +331,34 @@ coded bands; not in silent bands (step code >= 448) or next to one in time (prev
 without any coefficient; each channel weighted by its share of the decoded band energy, so a hard-panned source gets
 no noise on the empty side. Applied after INF and before TNS synthesis.
 
-### Top bands: anti-collapse and SFC
+### Top bands: anti-collapse (AC) and SFC
 
-Bands 40-47 that decode to all zeros receive deterministic noise at a transmitted gain ("anti-collapse"). Up to
-144 kbit/s the bins above 16.59 kHz are never coded directly and rely on this; above 144 kbit/s they are coded like
-all other bins. Above 112 kbit/s SFC (Spectral Form Continuation) can replace a top band by a decoder-side continuation: an AR(2) model fitted by
-Burg's method to the decoded spectral context, or folding from the band below, scaled to a transmitted gain.
+**Anti-collapse (AC).** A band from 40 to 47 (9.4 kHz and up) in which no coefficient is coded in either channel
+would decode to a hole. For every such band the encoder sends one gain, the RMS of the source band, as an 8-bit
+index (0 = silence, 1 to 255 = -70 to 0 dBFS in equal dB steps), coded adaptively in the side stream. The decoder
+writes deterministic noise into the band (a hash of frame, channel and bin, so there is no state to keep; the two
+channels are independent, the noise is flat over the block) and scales it so that the stereo energy of the band
+equals the gain. With gain 0 the band stays empty and its bins count as holes. Up to 144 kbit/s the bins above
+16.59 kHz are never coded directly and rely on AC; above 144 kbit/s they are coded like all other bins. BEC then
+corrects the energy of the band per channel like in any other band.
+
+AC and INF share the work. INF fills the holes inside bands that are partly coded and takes its level from what is
+coded there; AC fills bands with nothing coded and brings its own level. Letting INF fill the empty bands as well
+(level estimated from the band step, tried during v0.64.3) measured 1.3 to 1.8 LXP worse at 48 to 96 kbit/s and
+sounded clearly worse, so the two stay separate.
+
+**SFC (Spectral Form Continuation)**, above 112 kbit/s. The encoder may hand up to 4 of the bands 40-47 per frame
+to the decoder instead of coding them. Such a band carries a gain and one mode bit:
+
+- *Prediction (mode 0):* an AR(2) model continues the decoded spectrum below the band. The encoder fits it with
+  Burg's method and sends two 4-bit reflection coefficients, shared by both channels. The prediction-error energy
+  of the model drives a deterministic excitation, so a tonal context continues coherently and a diffuse one
+  diffusely. A 3-bit tilt shapes the energy inside the band.
+- *Folding (mode 1):* the stereo shape of the band directly below is resampled onto the band. No further
+  parameters, 11 bits less than prediction.
+
+Either mode can be followed by IFC (Innovation Filter Correction), a small local correction: one of four Gabor
+shapes at one of 16 positions in the band with a 3-bit amplitude. The band is then scaled to the transmitted gain.
 
 ## 8. File format
 
@@ -334,7 +375,7 @@ Footer                "LXMF", 32 bytes at end of file
 |---|---|---|---|
 | 0 | u32 | magic | `"VOX\0"` |
 | 4 | u16 | major | 0 |
-| 6 | u16 | minor | 43 |
+| 6 | u16 | minor | 47 |
 | 8 | u32 | header_bytes | 56 |
 | 12 | u32 | sample_rate | 48000 |
 | 16 | u16 | channels | 2 (also for the mono core) |
@@ -383,14 +424,13 @@ the file then decodes as core only. Tools that rewrite tags must keep entries 0x
 
 ### Compatibility
 
-The decoder accepts only the current bitstream: major 0, minor 43, flags exactly 0x0709 or 0x0F09, `reserved[0]` = 0,
-and an INF entry of version 2 or 4 with bit 7 set (v0.56 and later). An INF entry of another version makes the file
-fail to open. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected. Files of
-encoders before v0.56 fail these checks and are refused; the older syntax variants and quantiser families are no
-longer decoded.
-
-Older decoders behave as follows: a decoder before v0.57 rejects mono-core files (flag 0x0800); v0.55 and older
-reject the INF entry of these files and decode the core without INF and TNS.
+The decoder accepts only the current bitstream: major 0, minor 47 (since v0.64), flags exactly 0x0709 or 0x0F09,
+`reserved[0]` = 0, an INF entry of version 2 or 4 with bit 7 set, and a PS entry of version 1. An INF entry of
+another version makes the file fail to open; a PS entry of version 2 (hybrid files of v0.59 to v0.64.2) is refused
+with an error. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected. Files
+of encoders before v0.64 fail the minor check and are refused; the older syntax variants and quantiser families are
+no longer decoded. Decoders before v0.64 refuse current files for the same reason. The format is still changing:
+the minor goes up whenever old decoders could not read new files correctly.
 
 ## 9. CPU dispatch and threads
 
@@ -398,8 +438,8 @@ Encoder and decoder are each compiled twice on x86, once with SSE4.1 (`-O2`) and
 with NEON on ARM. The path is chosen at run time (`--cpu-info` prints it; `LXVOXEL_FORCE_BASELINE=1` forces SSE4.1).
 On MinGW, `cmake/lx_isolate_isa.py` renames the COMDAT sections of the AVX2 objects; otherwise the linker keeps one
 copy of each inline function, usually the SSE4.1 one, for both paths. The AVX2 decoder is built with a GCC inlining
-budget (`--param=large-function-growth=400`) so that it inlines the same DSP helpers as the v0.57 decoder and its
-FMA-contracted output stays bit-identical to it.
+budget (`--param=large-function-growth=400`). It was introduced to keep the FMA-contracted output bit-identical to
+the v0.57 decoder; later versions changed the decoder output on purpose, the option stayed.
 
 The two encoder paths are not guaranteed to produce identical files (different optimisation levels, FMA
 contraction). For decoding, what matters is that the entropy decoders never depend on float values: the core streams
@@ -460,7 +500,8 @@ buffer.
 - The bitstream is 48 kHz stereo only; the decoder always outputs 48 kHz stereo. Other FLAC rates and mono FLAC are
   converted before encoding; raw `.f32` input must already be 48 kHz stereo.
 - FLAC input needs the Windows build (Media Foundation); other platforms accept raw `.f32` only.
-- The encoder holds the whole file in memory and runs several complete passes. There is no streaming encoder.
+- The encoder holds the whole file in memory and runs the analysis, one coding pass and the INF pass over it (more
+  coding passes with `--exact-fbr`). There is no streaming encoder.
 - The decoder has no random access (entropy models run over the whole file); the C API decodes everything at open.
 - The decoder keeps large arrays on the stack, and the encoder runs the decoder in-process. On Windows the default
   1 MiB stack is not enough: MinGW builds need `-Wl,--stack,268435456` (MSVC `/STACK:268435456`). The repository
@@ -507,3 +548,111 @@ was removed in v0.64.3.
     sequence, never louder than M. The decoder interpolates the parameters linearly between parameter frames.
 - **Compatibility.** Decoders before v0.57 reject mono-core files. Decoders from v0.64.3 refuse PS payload version 2
   (hybrid files of v0.59 to v0.64.2) with an error.
+
+## 13. Design decisions and the reasons behind them
+
+Nothing in this codec is there because other codecs have it. The parts described here were measured against their
+alternatives on songs that were never used for tuning (the hold set, 40 songs; LXP and Zimtohrli MOS at the same
+file size, see `docs/BENCHMARKS.md`), and where the metrics and the ear disagreed, the ear decided. This section collects the main
+decisions with what was tried instead. "LXP / MOS" always means the change in LXP (0 to 100) and Zimtohrli MOS
+(0 to 5); the changelog has the full numbers for every version.
+
+**A file codec with a global bit allocation.** The encoder sees the whole track, so it does not have to guess. FBR
+solves one allocation over every (frame, band) cell of the file and then freezes it; rate control only moves one
+common scale. A regulator that corrected the rate per superframe was removed in v0.52: the adaptive entropy models
+cost more than predicted while they are still learning, and the regulator answered by coarsening the start of every
+file by about 9 step levels. Without it the first seconds at 48 kbit/s went from 68.6 / 4.263 to 74.0 / 4.503
+(Opus 72.5 / 4.475). The price is that there is no streaming and no random access; that is accepted (section 11).
+
+**One pass by default.** Hitting the size within 0.3 % needs 2.5 passes on average. A single pass from a calibrated
+start lands within 2 to 4 % on average, and the quality per bit is the same. So the default is
+one pass, and `--exact-fbr` is there for when the size matters (comparisons, fixed budgets).
+
+**No blocks shorter than 512 samples.** Most transform codecs switch to very short blocks around attacks. LX-VOXEL
+does not, on purpose. The syntax has 384-sample blocks; switching them on changed LXP by -0.03 / -0.05 / -0.03 and
+MOS by -0.002 / -0.001 / 0.000 at 48 / 96 / 160 kbit/s, which is nothing, while they cost frequency resolution and
+side information. Pre-echo is kept down by other means: the 128-sample window transition (2.7 ms) around attacks,
+the block decision that puts a 512-block on a real attack, TNS in the highs, and a noise fill that follows
+the time course of the original. Measured on synthetic attacks after silence at 64 kbit/s, the error in the 15 ms
+before the attack is 56.7 dB below the attack (57.6 dB with 384-blocks, Opus 49.0 dB), and no pre-echo is audible.
+
+**A short window transition, long only where the signal is stationary.** The standard transition is 128 samples.
+160 samples measured better by an amount inside the noise and smeared attacks (plucked notes after silence: 14.5 ms
+of smear instead of 3.0 ms). Between two stationary 1024-blocks the transition grows to 512 samples, because short
+overlap leaks between neighbouring bins on sustained sounds: +0.28 / +0.33 / +0.25 LXP at 48 / 96 / 160 kbit/s
+against 128 everywhere, and MOS lower on none of the 40 songs. A full 1024 overlap everywhere was worse (-0.41 LXP
+at 48). Only very tonal files (tonality of the whole file from 18 dB; music measures 5 to 16 dB) get 1024: on
+plucked tones at 160 kbit/s the noise below 1 kHz was audibly modulated, and with the long transition it is gone
+(LXP 86.6 -> 94.3).
+
+**Block switching on novelty, not on energy jumps.** Low, overtone-rich tones (brass, bowed strings, voice, saw
+bass) are pulse trains: their energy jumps from cell to cell although nothing new happens. An energy-based detector
+read them as attacks and coded them over 90 % in short blocks. Since v0.49 an attack only counts as far as it rises
+above the loudest part of the preceding 1024 samples. Held brass chords at 48 kbit/s went from LXP 25 to 55,
+a cello-like tone from 23 to 53, voice from 61 to 74.
+
+**Scalar quantisation with a trellis, not vector quantisation.** The codec started with pyramid vector quantisation
+and then spent months on lattices (Barnes-Wall in 16, 32 and 64 dimensions, whole frames as one vector). Larger
+vectors did not keep paying off: at normal bitrates most coefficients of a large vector are zero, and a lattice
+spends its strength on points that sparse vectors almost never use. What survived is coding the coefficients
+directly, without a shape/gain split. The trellis gets back part of what the lattices promised. The 8-state TCQ of
+JPEG 2000 Part 2 replaced an own 4-state design in v0.64: +0.39 / +0.44 LXP at 32 / 64 kbit/s, MOS up at every rate
+up to 128, and a search of 23 instead of 65 cycles per coefficient because eight states fit one AVX2 vector. The
+rate term of the search is on only where it measured better: not in L/R frames (on uncorrelated stereo it cost
+4.8 LXP at 48 kbit/s) and not at the lowest and highest rates.
+
+**No intensity stereo.** It is in the syntax and the decoder reads it, but the encoder has not used it since v0.61.
+On dense, wide highs (hi-hats, reverb) it lost up to 8 dB of energy above 11 kHz, visible as holes in the
+spectrogram. Off against on over the hold set: MOS better at every rate from 24 to 144 kbit/s (+0.069 at 32), LXP
+better from 32 kbit/s on with one exception (96: -0.14). The bits it saved are better spent on coding both
+channels and letting the noise tools fill the rest with the right stereo position.
+
+**Mono core with parametric stereo below 32 kbit/s.** Full stereo spends too many bits on the side channel there.
+The metrics would put the switch at about 26 kbit/s (at 24 mono + PS is ahead of the stereo core in Zimtohrli and
+behind in LXP, at 28 it is behind in both). It sits at 32 by ear: at these rates artefacts matter more than the width of the stage, and PS has more reserve.
+`--stereo` is there from 25 kbit/s for whoever hears it the other way.
+
+**Noise that follows the original, not just its level (INF).** Up to v0.62 the fill noise had the right level per
+band and nothing else below 41 kbit/s: a hi-hat became a hiss that started early and stood too long, and because
+the two channels got independent noise, centred highs came out wide (side 1 to 4 dB too loud above 8 kHz). INF
+gives the fill a temporal envelope of 4 slots per block and the stereo correlation of the decoded band, which the
+decoder estimates itself, so it costs no bits. Against v0.62: 16 kbit/s +3.3 / +0.39, 24 +1.2 / +0.07. Eight slots
+measured worse than four at every rate. Two other answers to the same problem were tried and dropped: intensity
+stereo (-0.4 to -0.7 LXP at 32 to 56 kbit/s) and moving bits from bass and mids into 4.5 to 13 kHz (1 to 2 dB less
+error up there, but -0.8 to -1.2 LXP and worse by ear).
+
+**Two noise tools for two jobs (INF and AC).** INF fills holes in bands that are partly coded and takes its level
+from what is coded around them. A band with nothing coded has no such anchor, so AC sends its energy explicitly.
+Both merges were tried in v0.64.3. INF filling the empty bands with an estimated level: -1.3 to -1.8 LXP at 48 to
+96 kbit/s and clearly worse by ear. AC keeping its gain but taking the time and stereo shape of INF: equal within
+noise (32 kbit/s +0.21 / +0.022, 48 to 80 kbit/s within 0.07 LXP). AC stays flat: the one envelope per frame and
+channel fits the INF bands better the fewer bands share it, and flat plus shaped noise together is more robust
+than one model for everything.
+
+**No noise in the holes above 88 kbit/s.** From 96 kbit/s the codec uses BEC and a floor fill of 1/16 band step
+from 9.5 kHz (about 13 dB below the quantisation noise, no bits). 1/8 step already cost 0.3 LXP on music and 2 on
+clicks over a tone; 1/16 is neutral. A real noise fill up there was measured again in v0.64.3 (from 12 kHz, with
+the time envelope): +1.1 LXP at 96 kbit/s with MOS unchanged, -0.1 at 128. It is not adopted until it has been
+judged by ear; it would be an encoder-only change.
+
+**A small TNS.** TNS was added because fast attacks in the highs sounded smeared (+0.5 to +1.4 LXP, +0.047 MOS at
+48 kbit/s). It is order 2 in two regions above 4.9 kHz. Larger filters, more regions and a lower start frequency
+were measured and gained nothing. Blocks whose envelope repeats within the block get no filter: a pulse train is
+several events, and an order-2 filter shapes it wrongly (saw bass at 48 kbit/s +4.8 / +0.41 with the guard).
+
+**Masking over time pays for quiet passages.** Forward masking (detail right after a loud hit is coded more
+coarsely, not dropped) frees bits; temporal equalisation spends them on sparse passages such as intros. Together,
+on whole songs at 48 kbit/s: the first seconds +1.08 / +0.037, the rest +0.02 / -0.004.
+
+**The top of the spectrum.** Up to 144 kbit/s nothing above 16.59 kHz is coded directly; the bits are worth more
+below, and AC keeps the energy there. Above 144 kbit/s those bands are coded like all others. The mirror from 20 to
+21 kHz costs two header bytes and keeps the spectrum from ending in a wall at 20 kHz.
+
+**Entropy coding that cannot drift.** Everything is coded with adaptive binary models that persist over the whole
+file, which is what a file codec can afford and a streaming codec cannot. Both entropy decoders (core and INF
+trailer) depend on integer state only, never on float values, so a file written on one CPU path decodes on any
+other without desynchronisation (section 9).
+
+**Where the design loses.** Very dense low impulse trains (solo sawtooth bass, a buzzy cello) at 48 to 64 kbit/s:
+there is no pitch pre-filter, and Opus is better there. And anything live: a whole-track look-ahead cannot be
+streamed.

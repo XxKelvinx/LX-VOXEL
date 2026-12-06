@@ -98,8 +98,11 @@ rates sound the way they do.
   encoder only uses it at the very end of a file right now). The overlap is short (128 samples) around transients and
   grows to 512 between stationary blocks (1024 in very tonal files, since v0.60). Short overlap keeps pre-echo
   tight, long overlap keeps tonal sounds clean.
-- **FEAR** (Fast Ear Auditory Rate-Model) is the psychoacoustic model. It works out how much noise each band can hide,
-  including the masking that lingers after loud hits.
+- **Bands.** The spectrum is split into 48 ERB-like bands, narrow in the bass and wide in the highs, like the ear.
+  Everything below is decided per band and frame.
+- **FEAR** (Fast Ear Auditory Rate-Model) is the psychoacoustic model. It works out how much noise each of the 48
+  bands can hide in every frame, including the masking that lingers after loud hits, and so steers how finely each
+  band is quantised.
 - **FBR** (FEAR Bit Rate) takes those numbers for the *whole file* and water-fills the bit budget across it. The file
   lands on the target size almost exactly, and a quiet intro is judged on its own instead of being starved because a
   loud chorus comes later.
@@ -107,9 +110,14 @@ rates sound the way they do.
   quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
 - **Stereo** picks L/R or M/S per block (intensity stereo is in the format but off since v0.61: it measured worse).
-- **Extras:** a band energy correction (BEC) and a noise fill that follows the original in level, time and stereo
-  position (INF, Intelligent Noise Fill), a little TNS for sharp high-frequency hits, a
-  bit-free mirror of the 20–21 kHz band, and gap filling above 9.5 kHz at higher rates.
+- **Noise tools.** INF (Intelligent Noise Fill) fills the holes inside partly coded bands with noise that follows
+  the original in level, time and stereo position (up to 88 kbit/s). AC (anti-collapse) takes care of the bands
+  from 9.4 kHz up that got no bits at all: the encoder sends their energy and the decoder fills them with noise, so
+  the highs never collapse into holes. Above 112 kbit/s SFC (Spectral Form Continuation) can hand a top band to
+  the decoder altogether, which continues the spectrum with an AR(2) predictor or with the structure of the band
+  below. BEC (Band Energy Correction) keeps the energy of every coded band right.
+- **Extras:** a little TNS for sharp high-frequency hits, a bit-free mirror of the 20–21 kHz band, and gap filling
+  above 9.5 kHz at higher rates.
 
 The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

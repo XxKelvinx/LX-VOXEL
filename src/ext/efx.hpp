@@ -1,5 +1,7 @@
 #pragma once
 // LX-VOXEL extension "EFX" (energy fill / band gain correction, TNS side information).
+// Since v0.63 the noise system as a whole (level, temporal envelope and stereo position of the fill) is called
+// INF, Intelligent Noise Fill. Identifiers keep the older name (lx_efx).
 //
 // Carried as a binary metadata entry (type 0x200) in the .vox trailer. The v0.57 encoder writes it into every file.
 //
@@ -118,8 +120,7 @@ inline bool top_ramp_for(const double* e_hi,const double* e_src,int& att0,int& a
 //          | range-coded symbols
 // Version 2 (no TNS, no temporal envelope) or 4; bit 7 (holes from the integers, v0.56) is always set.
 inline std::vector<uint8_t> serialise(const Params& p,const std::vector<uint8_t>& rc){
-    const int ver=p.tns_lo<48?4:2;
-    if(ver==2 && p.tslots!=0) throw std::logic_error("EFX: temporal envelope without TNS has no syntax");
+    const int ver=(p.tns_lo<48 || p.tslots>0)?4:2;   // v0.63: version 4 also carries the time slots alone (tns_lo >= 48 = no TNS)
     std::vector<uint8_t> o={'E','F',uint8_t(ver|0x80),uint8_t(p.q*4.f+0.5f),uint8_t(p.max+0.5f),uint8_t(p.bands)};
     const uint16_t fm=uint16_t(p.fillmin/10.f+0.5f); o.push_back(uint8_t(fm&255)); o.push_back(uint8_t(fm>>8));
     if(ver==4){ o.push_back(uint8_t(p.tslots)); o.push_back(uint8_t(p.tq*4.f+0.5f));

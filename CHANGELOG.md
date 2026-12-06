@@ -4,6 +4,38 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.63 (2026-12-06)
+
+- **INF, Intelligent Noise Fill.** The noise system (called EFX in the code) now shapes the fill in time and in
+  stereo position at every rate up to 88 kbit/s. What the codec cannot afford to code in the highs is replaced by
+  noise; up to v0.62 that noise had the right level per band and, below 41 kbit/s, nothing else.
+  - Time: the fill follows the temporal envelope of the original in 4 slots per block at every rate up to
+    88 kbit/s (was 41 to 88). A hi-hat stays a hit instead of a hiss that starts early and stands too long. Costs
+    0.3 to 0.5 kbit/s (0.6 to 1.8 % of the rate); 8 slots measured worse at every rate.
+  - Stereo: the fill noise of the two channels is as correlated as the decoded coefficients of the band (the decoder
+    estimates it, no bits). Before, the two channels always got independent noise, so centred highs came out wide and
+    the side signal was 1 to 4 dB too loud above 8 kHz.
+  - Against v0.62, every fourth hold song (10 songs), LXP / Zimtohrli MOS: 16 kbit/s +3.3 / +0.39, 20 +1.1 / +0.16,
+    24 +1.2 / +0.07, 32 +0.1 / +0.03, 40 +0.1 / +0.01, 48 +0.2 / 0, 64 +0.1 / 0, unchanged from 96. By ear the gain
+    is larger than these numbers say, from 16 to 48 kbit/s: both metrics underrate the time course of noise in the
+    highs.
+  - Tried and dropped for the same problem: the old intensity stereo (LXP -0.4 to -0.7 at 32 to 56 kbit/s) and
+    moving bits from bass and mids into 4.5 to 13 kHz (1 to 2 dB less error up there, LXP -0.8 to -1.2, and worse
+    by ear than the shaped fill alone).
+- Bitstream changed: bitstream minor 46. Older decoders reject the files; v0.63 decoders do not read older files.
+  The EFX trailer version 4 now also carries the time slots without TNS (below 41 kbit/s).
+- Fix: clicks in digital silence crashed the encoder from 192 kbit/s (access violation). The scale stages after the
+  rate solution could make single bands so fine that the trellis input left the int32 range. The common scale is
+  now bounded from the final step codes and the trellis input is clamped.
+- Fix: the reference of the band step codes was taken after the low-band merge of the 256 block instead of before
+  it. No change on the files checked (the 256 block only ends a file); it mattered as soon as such a block held the
+  largest cell.
+- Against xHE-AAC (exhale 1.2.2, decoded with FDK) at the rate exhale used per song, 10 hold songs, LXP / MOS:
+  preset a, 41 kbit/s: xHE-AAC 65.7 / 4.27, LX-VOXEL 71.4 / 4.40, Opus 68.8 / 4.40; preset b, 52: 69.0 / 4.44,
+  78.3 / 4.66, 72.7 / 4.56; preset 2, 82: 73.2 / 4.72, 87.2 / 4.85, 83.3 / 4.79. exhale has no low-rate tools and
+  does not go below 36 kbit/s stereo; other xHE-AAC encoders were not tested.
+- `include/lxvoxel/version.h` follows the release again (it still said 0.61).
+
 ## v0.62 (2026-12-06)
 
 - Standard window transition 128 samples (2.7 ms), the long transitions 512 and, for very tonal files, 1024.

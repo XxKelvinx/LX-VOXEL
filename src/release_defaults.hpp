@@ -96,7 +96,11 @@ inline float efx_top_hz() noexcept { return 21000.f; }
 inline int efx_floor_level64() noexcept { return kbps()>88.f?4:0; }
 inline float efx_floor_fmin_hz() noexcept { return 9500.f; }
 inline bool efx_floor_long_only() noexcept { return false; }
-inline int efx_tslots() noexcept { return (kbps()>40.f && kbps()<=88.f)?4:0; }
+// v0.63, INF (Intelligent Noise Fill, the noise system called EFX in the code), time part: the fill noise follows
+// the temporal envelope of the original in 4 slots per block at every rate up to 88 kbps (was 41..88). Costs
+// 0.3..0.5 kbps. Hold 10 against v0.62 together with the stereo part (LXP / Zimtohrli MOS): 16 kbps +3.3 / +0.39,
+// 20 +1.1 / +0.16, 24 +1.2 / +0.07, 32 +0.1 / +0.03, 48 +0.2 / 0; 8 slots are worse at every rate.
+inline int efx_tslots() noexcept { return kbps()<=88.f?4:0; }
 // TNS (v0.47), 41..244 kbps: two regions, 4.9..9.4 kHz (bands 33..39) and 9.4 kHz upwards (bands 40..47), order 2,
 // 4-bit reflection coefficients, one filter per channel allowed, lag window on. Costs about 0.2 kbps. Measured
 // 48..256 against Opus: better in LXP and Zimtohrli up to 192, no change at 256; larger filters, more regions or a

@@ -73,7 +73,26 @@ struct State {
     std::vector<float> oL, oR;          // original spectra of the frame (ANALYSE), zeros when decoding
     std::vector<uint8_t> holeBuf[2];
     uint32_t rs=1u;
-    float rnd(){ rs=rs*1664525u+1013904223u; return float(rs>>8)*(1.0f/8388608.0f)-1.0f; }
+    // v0.63, INF (Intelligent Noise Fill), stereo part: the fill noise of the two channels is as correlated as the
+    // decoded coefficients of the band (leaky sums over the bands, so that a band with nothing coded leans on the
+    // ones below). Up to v0.62 the two channels used independent noise: the highs of a centred source came out wide
+    // and the side 1..4 dB too loud. The stream rs is reseeded per frame and group identically for both channels;
+    // the right channel mixes it with its own stream ro. No bits.
+    uint32_t ro=0x1234567u; bool mix_own=false, neg=false; float rho_cur=0.f; std::vector<float> rho_band; std::vector<int> rho_edge;
+    void rho_prepare(const float* xl,const float* xr,const int* edge,int nb,int coded){
+        rho_band.assign(size_t(nb),0.f); rho_edge.assign(edge,edge+nb+1);
+        double cx=0,el=0,er=0;
+        for(int b=0;b<nb;++b){ const int lo=edge[b],hi=std::min(edge[b+1],coded); cx*=0.5; el*=0.5; er*=0.5;
+            for(int i=lo;i<hi;++i){ cx+=double(xl[i])*xr[i]; el+=double(xl[i])*xl[i]; er+=double(xr[i])*xr[i]; }
+            rho_band[size_t(b)]= (el>1e-30 && er>1e-30)? float(cx/std::sqrt(el*er)) : (b?rho_band[size_t(b-1)]:0.f); }
+    }
+    void seed_group(size_t fi,int lo,int c){ rs=uint32_t(fi)*2654435761u ^ uint32_t(lo)*40503u ^ 0x9E3779B9u;
+        int b=0; while(b+1<int(rho_band.size()) && rho_edge[size_t(b+1)]<=lo) ++b;
+        rho_cur=rho_band.empty()?0.f:std::fmin(1.f,std::fmax(-1.f,rho_band[size_t(b)]));
+        mix_own=(c==1 && std::fabs(rho_cur)<1.f); neg=(c==1 && rho_cur<0.f && !mix_own); }
+    float rnd(){ rs=rs*1664525u+1013904223u; const float a=float(rs>>8)*(1.0f/8388608.0f)-1.0f;
+        if(!mix_own) return neg?-a:a;
+        ro=ro*1664525u+1013904223u; const float b=float(ro>>8)*(1.0f/8388608.0f)-1.0f; const float r=rho_cur; return r*a+std::sqrt(1.f-r*r)*b; }
     // One frame. cL/cR: dequantised L/R spectra (modified in place); delta: step of each directly coded band (0 = not
     // coded directly); zhl/zhr: holes from the integer state (1 hole, 0 coefficient, 2 = not known there: X==0).
     void process(float* cL,float* cR,int k,int coded,const int* edge,int nb,const float* delta,size_t fi,
@@ -128,6 +147,7 @@ struct State {
         // fill range: band centre >= fillmin, in integers (0.5*(lo+hi)*24000/k >= fillmin)
         const int64_t fill_lim=int64_t(std::lround(double(effill)))*int64_t(k);
         static const double eoff=std::pow(10.0,double(-10.f)/10.0);   // level of an all-zero group: 10 dB below its quantisation noise
+        if(nch>1) rho_prepare(X[0],X[1],edge,nb,coded);
         for(int c=0;c<nch;++c){   // v0.57 mono core (nch 1): only L is analysed / coded, the decoder copies it to R
             int efBelow=0;   // index of the last coded group below, same frame and channel
             struct Pend{int lo,hi;double need;}; std::vector<Pend> pend;   // fills that wait for the temporal envelope
@@ -163,8 +183,9 @@ struct State {
                 if((empty || idx>0) && in_fill && nh>0){
                     const double need=target-(empty?0.0:Ed);
                     if(xc.p.tslots>0){ pend.push_back({lo,hi,need}); continue; }
-                    std::vector<float> sh(size_t(hi-lo),0.f); double es=0;
-                    for(int i=lo;i<hi;++i){ if(!hole[c][size_t(i)]) continue; const float v=rnd(); sh[size_t(i-lo)]=v; es+=double(v)*v; }
+                    std::vector<float> sh(size_t(hi-lo),0.f); double es=0; seed_group(fi,lo,c);
+                    // one draw per bin, hole or not, keeps the two channels in step
+                    for(int i=lo;i<hi;++i){ if(!hole[c][size_t(i)]){ (void)rnd(); continue; } const float v=rnd(); sh[size_t(i-lo)]=v; es+=double(v)*v; }
                     if(es>1e-30){ const float sc=float(std::sqrt(need/es)); for(int i=lo;i<hi;++i) if(hole[c][size_t(i)]) X[c][i]=sh[size_t(i-lo)]*sc; }
                 } else { const float sc=float(std::pow(10.0,idx*efq/20.0)); for(int i=lo;i<hi;++i) X[c][i]*=sc; }
             }
@@ -183,7 +204,7 @@ struct State {
                 std::vector<double> pw(size_t(S),1.0); double mean=0;
                 for(int s=0;s<S;++s){ pw[size_t(s)]=std::pow(10.0,sym[size_t(s)]*tq/10.0); mean+=pw[size_t(s)]; }
                 mean/=S; for(auto& v:pw) v=std::sqrt(v/mean);
-                for(const auto& g:pend){ const int W=g.hi-g.lo; y.resize(size_t(W)); xf.resize(size_t(W));
+                for(const auto& g:pend){ const int W=g.hi-g.lo; y.resize(size_t(W)); xf.resize(size_t(W)); seed_group(fi,g.lo,c);
                     for(int t=0;t<W;++t) y[size_t(t)]=rnd()*float(pw[size_t((t*S)/W)]);
                     dct4(y.data(),xf.data(),W);
                     double es=0; for(int i=g.lo;i<g.hi;++i) if(hole[c][size_t(i)]) es+=double(xf[size_t(i-g.lo)])*xf[size_t(i-g.lo)];

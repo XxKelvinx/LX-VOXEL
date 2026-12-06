@@ -596,6 +596,22 @@
     // v0.52: fine common scale of the exact-rate loop (octaves, positive = finer). The step codes are fixed at this
     // point, so the file rate follows this value continuously; the codes alone move it in stairs of 1/16 octave.
     if(g_rate_fine_oct!=0.0) bpc=float(std::min(double(bpc)+g_rate_fine_oct,std::max(double(bpc),rate_bpc_cap)));
+    // int32 bound of the lattice coordinates, taken from the final step codes. The bound inside the rate solution
+    // uses the allocation; the scale stages after it may make single bands much finer (sparse material at high
+    // rates: clicks in silence), and the trellis input then left the int32 range. 2^27 half-step pairs leave room
+    // for the M/S rotation and the TNS residual.
+    {
+        double m=0.0;
+        for(size_t fi=0;fi<plan.size();++fi) for(int band=0;band<ERB_BANDS;++band){
+            const int sk=int(delta_scale[fi*ERB_BANDS+size_t(band)]);
+            const double rel=std::ldexp(double(LX_DELTA_FRAC16[sk&15]),sk>>4);
+            m=std::max(m,std::max(double(statLinePeak[fi][band]),0.0)/(rel*rel));
+        }
+        if(m>0.0){
+            const double cap=std::log2(std::sqrt(12.0/double(K_LONG)))-std::log2(std::sqrt(m)/double(1<<27));
+            if(double(bpc)>cap){ bpc=float(cap); rate_saturated=true; }
+        }
+    }
     if(vox) vox->set_base_delta(float(std::sqrt(12.0/double(K_LONG))*std::exp2(-double(bpc))));
 
     fear4w.stop();
@@ -836,7 +852,9 @@
                     const int n=lx_tile::gather(tile_geom,ch,b0,b1,c.bins,c.band); c.n=n; c.start=0;
                     lx_tile::tile_ctx(tile_hist,ch,fr.k,c.bins,c.band,n,c.g,c.t);
                     for(int p=0;p<n;){ const int N=1<<lx_tile::next_m(n-p); for(int t=0;t<N;++t) c.p[p+t]=uint8_t(t<255?t:255); p+=N; }
-                    for(int t=0;t<n;++t) c.y[t]=tile_input(ch,c.band[t],c.bins[t]);
+                    // The trellis converts y to int32 half steps and doubles them: keep |y| below 2^29 (and finite), otherwise
+                    // the conversion overflows and the rate table is read out of range.
+                    for(int t=0;t<n;++t){ const float v=tile_input(ch,c.band[t],c.bins[t]); c.y[t]=v==v?std::clamp(v,-536870912.f,536870912.f):0.f; }
                     // v0.48 fix, narrowed in v0.49: a band at (or within two octaves of) the coarsest step code in which no
                     // coefficient reaches half a step carries nothing. A non-zero index there is decoded with an absurd
                     // amplitude, and the trellis with a rate price sometimes took one to change its state (digital silence at

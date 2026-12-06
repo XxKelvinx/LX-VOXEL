@@ -2029,6 +2029,10 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         for(size_t i=0;i<cells.size();++i) cells[i].bpc=allocation_bpc[i];
         }
     }
+    // The reference of all scale indices is the maximum of the rate solution. It is taken before the Micro256 merge:
+    // the merge can lower the largest cell, and a reference taken afterwards would make every other cell finer
+    // than the rate solution assumed.
+    float maxb=0.f;for(const auto&c:cells)maxb=std::max(maxb,c.bpc);
     // Micro256 low-band merge.  A 256 transform has too little
     // frequency resolution to justify thirty independent low/mid-band rates.
     // Bands [0,30) therefore share one cell-volume-preserving bpc whenever a
@@ -2046,7 +2050,6 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         const float common=float(num/std::max(den,1.0));
         for(int b=0;b<30;++b) cells[fi*ERB_BANDS+b].bpc=common;
     }
-    float maxb=0.f;for(const auto&c:cells)maxb=std::max(maxb,c.bpc);
     // Global SFC-band masking level.  The selector must not renormalize away
     // quiet exposed frames: FBR is global, therefore the SFC rate price is
     // referenced to the track-global geometric masking level as well.

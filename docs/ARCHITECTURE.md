@@ -77,7 +77,7 @@ Decoder, per frame:
 ```
  side stream + step codes -> TCQ indices from the coefficient stream -> dequantise (step, M/S or L/R)
    -> intensity stereo -> SFC / anti-collapse noise in empty top bands
-   -> EFX: TNS parameters, per-group gain correction, noise fill (up to 88 kbit/s; temporal envelope from 41)
+   -> EFX: TNS parameters, per-group gain correction, noise fill with temporal envelope (INF, up to 88 kbit/s)
    -> mono core: R = L
    -> floor fill (above 88 kbit/s) -> TNS synthesis -> mirror 20 -> 21 kHz
    -> inverse MDCT with overlap-add -> interleaved float PCM
@@ -241,9 +241,15 @@ the mono core EFX codes one channel.
 - **Gain correction:** per frame, channel and group of directly coded bands one index in `[-K, K]`, `K = max / q`.
   The decoder scales the group energy by `10^(idx q / 10)`.
 - **Noise fill:** for idx > 0 above `fillmin`, the missing energy goes into the holes (coefficients quantised to zero)
-  as noise. From 41 to 88 kbit/s the fill has a temporal envelope of 4 slots per block (a DCT-IV over the group's
-  coefficients gives its time course), 3 dB steps.
-- **TNS parameters** travel in the same stream (EFX version 4); no EFX means no TNS.
+  as noise. Level, time course and stereo position of this fill together are called INF (Intelligent Noise Fill,
+  v0.63). Up to 88 kbit/s the fill has a temporal envelope of 4 slots per block (a DCT-IV over the group's
+  coefficients gives its time course), 3 dB steps; up to v0.62 only from 41 kbit/s. The noise of the two channels
+  is as correlated as the decoded coefficients of the band: per frame the decoder takes the cross-correlation of
+  the decoded L and R coefficients band by band (sums that decay by one half per band, so a band with nothing coded
+  leans on the ones below), seeds one noise stream per frame and group for both channels and mixes the right
+  channel as `rho * shared + sqrt(1 - rho^2) * own`. No bits.
+- **TNS parameters** travel in the same stream (EFX version 4); no EFX means no TNS. Version 4 with
+  `tns_lo >= 48` carries the time slots without TNS (below 41 kbit/s).
 - **Holes from the integers (v0.56, bit 7 of the version byte, required):** symbol presence and contexts depend on
   the holes. They come from the integer quantiser output and the fill frequency test is integer arithmetic, so every
   ISA path finds the same holes. (Up to v0.55 the decoder tested `X == 0` on the float spectrum; on the AVX2 path FMA
@@ -252,7 +258,7 @@ the mono core EFX codes one channel.
 
 | Rate (kbit/s) | step | range | group | noise fill |
 |---|---|---|---|---|
-| <= 40 | 2 dB | +-6 dB | 3 bands | from 3 kHz |
+| <= 40 | 2 dB | +-6 dB | 3 bands | from 3 kHz, 4-slot envelope (v0.63) |
 | 41-88 | 1 dB | +-9 dB | 2 bands (<= 72), 1 band | from 4.5 / 5 / 8 kHz (<= 56 / 72 / 88), 4-slot envelope |
 | 89-144 | 1 dB | +-6 dB | 1 band | none (gain only) |
 | > 144 | 0.5 dB | +-6 dB | 1 band | none (gain only) |

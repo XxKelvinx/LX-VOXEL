@@ -101,7 +101,8 @@ with its speech/music hybrid is simply hard to beat this low.
   quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
 - **Stereo** picks L/R or M/S per block (intensity stereo is in the format but off since v0.61: it measured worse).
-- **Extras:** per-band level correction and shaped noise fill (EFX), a little TNS for sharp high-frequency hits, a
+- **Extras:** per-band level correction and a noise fill that follows the original in level, time and stereo
+  position (INF, Intelligent Noise Fill; `EFX` in the code), a little TNS for sharp high-frequency hits, a
   bit-free mirror of the 20–21 kHz band, and gap filling above 9.5 kHz at higher rates.
 
 The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

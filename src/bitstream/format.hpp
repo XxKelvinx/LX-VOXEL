@@ -15,7 +15,7 @@
 namespace vox_beta {
 constexpr uint32_t MAGIC = 0x00584f56u; // "VOX\0" little-endian
 constexpr uint16_t MAJOR = 0;
-constexpr uint16_t MINOR = 45; // v0.62; TCQ + unary context coder on 2 interleaved rANS states
+constexpr uint16_t MINOR = 46; // v0.63 (INF); TCQ + unary context coder on 2 interleaved rANS states
 // v0.41: band step codes live on a 1/2-octave grid (multiples of 8 in the
 // 1/16-octave delta table); only grid indices are entropy coded.
 constexpr int SCALE_GRID = 8;

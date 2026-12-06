@@ -22,16 +22,9 @@ matched per file, Opus VBR against LX-VOXEL FBR: the Opus rate is re-adjusted un
 the nominal rate, and LX-VOXEL with `--exact-fbr` lands just below it (1 to 3 passes for the exact size, 2.5 on average). On every
 one of the 320 files LX-VOXEL has fewer bits than Opus. Diff is LX minus Opus.
 
-| kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 48 | 70.88 | 77.36 | **+6.48** | 4.488 | 4.625 | **+0.137** | 40 / 40 |
-| 64 | 76.71 | 82.60 | **+5.90** | 4.659 | 4.760 | **+0.101** | 40 / 40 |
-| 80 | 81.83 | 87.49 | **+5.66** | 4.768 | 4.852 | **+0.084** | 40 / 40 |
-| 96 | 85.74 | 89.32 | **+3.59** | 4.835 | 4.901 | **+0.065** | 39 / 40 |
-| 128 | 91.01 | 94.09 | **+3.08** | 4.906 | 4.951 | **+0.045** | 39 / 40 |
-| 160 | 93.55 | 95.78 | **+2.23** | 4.938 | 4.974 | **+0.036** | 39 / 40 |
-| 192 | 94.67 | 97.04 | **+2.38** | 4.957 | 4.985 | **+0.028** | 39 / 40 |
-| 256 | 96.18 | 98.81 | **+2.63** | 4.977 | 4.994 | **+0.016** | 39 / 40 |
+![LX-VOXEL against Opus: LXP and Zimtohrli MOS at 48 to 256 kbit/s, 40 songs](docs/img/lx_voxel_vs_opus.png)
+
+The same numbers as text, with confidence intervals, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480 (measured
 with v0.48). The encoder runs at 130 to 210 times real time with AVX2 and at 117 to 163 times on CPUs that only

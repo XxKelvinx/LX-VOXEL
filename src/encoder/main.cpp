@@ -32,6 +32,8 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 #if defined(__linux__)
@@ -734,6 +736,8 @@ static int main_impl(int argc,char**argv){
             vox_path=path_from_utf8(positional[1]);
     }
     if(positional.size()>2) throw std::runtime_error("too many positional output paths");
+    const bool vox_stdout=vox_path && vox_path->native().size()==1 && vox_path->native()[0]=='-';
+    if(vox_stdout) std::cout.rdbuf(std::cerr.rdbuf());   // stdout carries the .vox bytes; statistics go to stderr
 
     auto io0=Clock::now();
     auto input=lxio::read_audio_input(input_path);
@@ -946,7 +950,13 @@ static int main_impl(int argc,char**argv){
     g_rate_fine_oct=0.0;
     auto t1=Clock::now();
     if(vw){
-        notify_output_updated(*vox_path);
+        if(vox_stdout){
+#if defined(_WIN32)
+            _setmode(_fileno(stdout),_O_BINARY);
+#endif
+            const std::string& m=lxvoxel::metadata::memory_vox();
+            if(std::fwrite(m.data(),1,m.size(),stdout)!=m.size() || std::fflush(stdout)!=0) throw std::runtime_error(".vox stdout write failed");
+        } else notify_output_updated(*vox_path);
     }
     if(want_recon){std::ofstream fo(*recon_path,std::ios::binary);fo.write((const char*)recon.data(),std::streamsize(recon.size()*sizeof(float)));}double sec=std::chrono::duration<double>(t1-t0).count();
     const double io_ms=std::chrono::duration<double,std::milli>(io1-io0).count();

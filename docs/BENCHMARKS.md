@@ -257,7 +257,7 @@ Dev 24 songs: 96 kbit/s 0.00 / +0.004 / -0.14, 112 kbit/s +0.59 / +0.006 / -0.22
 MULE and Opus at 96 kbit/s: with intensity stereo the band 11.5-16.5 kHz of a dense hi-hat track came out 7.6 dB too
 quiet, without it 0.6 dB.
 
-### v0.61: overlap benchmark
+### Overlap lengths (2026-12-05)
 
 Every combination against 128 / 512 / 1024 (standard / long / very tonal files). Score = mean LXP change + 50 x mean
 Zimtohrli MOS change over 48 / 96 / 160 kbit/s. Hold set 40 songs:
@@ -281,6 +281,12 @@ Check of the best on other material (score): dev set 24 songs: 192 / 512 +0.061,
 Synthetic tonal items: 160 / 640 +0.52, 160 / 512 +0.45, 192 / 512 +0.32; 768 instead of 1024 for very tonal files
 -0.63 (with 160) and -1.10 (with 128). Pre-echo (error 1-15 ms before attacks after silence, dB below the attack) at
 48 / 96 / 160 kbit/s: 128: -58.9 / -61.9 / -70.7, 160: -57.6 / -61.9 / -70.3.
+
+128 / 512 / 1024 stays: the gain of 160 is within noise, and 160 smears attacks. Time precision on short-STFT envelopes
+(128-sample window, 1 ms hop; attacks where the energy from 2 to 16 kHz jumps 12 dB above the previous 20 ms), hold 40
+at 48 kbit/s, 128 / 160 / Opus: error before attacks -17.7 / -17.3 / -22.5 dB below the attack, smear (ms before the
+attack with more than 6 dB too much energy above 4 kHz) 3.6 / 3.9 / 0.6. Plucked notes after silence: -31.9 / -28.2 /
+-28.6 dB, smear 3.0 / 14.5 / 14.9 ms. At 96 and 160 kbit/s 128 and 160 differ by less than 1 dB.
 
 ### v0.60: long overlap for very tonal files
 

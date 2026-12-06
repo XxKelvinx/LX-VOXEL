@@ -15,7 +15,7 @@
 namespace vox_beta {
 constexpr uint32_t MAGIC = 0x00584f56u; // "VOX\0" little-endian
 constexpr uint16_t MAJOR = 0;
-constexpr uint16_t MINOR = 44; // v0.61: standard transition 160 samples (43: 128); TCQ + unary context coder on 2 interleaved rANS states
+constexpr uint16_t MINOR = 45; // v0.62; TCQ + unary context coder on 2 interleaved rANS states
 // v0.41: band step codes live on a 1/2-octave grid (multiples of 8 in the
 // 1/16-octave delta table); only grid indices are entropy coded.
 constexpr int SCALE_GRID = 8;
@@ -211,6 +211,17 @@ public:
         packets_.push_back(std::move(p));
     }
     uint64_t write(const std::filesystem::path& path) const {
+        if(path.native().size()==1 && path.native()[0]=='-'){   // in-memory .vox (lxvoxel::metadata::memory_vox)
+            std::string& m=lxvoxel::metadata::memory_vox(); m.clear();
+            auto ap=[&](const void* p,size_t n){ if(n) m.append(static_cast<const char*>(p),n); };
+            Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
+            ap(&hh,sizeof(hh));
+            if(!ser_.empty() && ser_.size()==packets_.size()){ for(const auto& b:ser_) ap(b.data(),b.size()); }
+            else { std::vector<uint8_t> sb; sb.reserve(1u<<16); for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); ap(sb.data(),sb.size()); } }
+            const uint64_t audio_bytes=m.size();
+            const auto t=lxvoxel::metadata::trailer_bytes(audio_bytes,metadata_); ap(t.data(),t.size());
+            return audio_bytes;
+        }
         // Reuse one OS-output buffer per writing thread. Avoid a per-file
         // allocation and collapse small superframe fwrite() calls into
         // substantially fewer large buffered writes.

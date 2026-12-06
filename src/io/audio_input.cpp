@@ -10,6 +10,10 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -222,6 +226,17 @@ AudioInput read_audio_input(const std::filesystem::path& path) {
 #endif
     }
     AudioInput input;
+    if (path.native().size() == 1 && path.native()[0] == '-') {   // raw interleaved f32 stereo on stdin
+#if defined(_WIN32)
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        std::string all; std::vector<char> buf(size_t(1) << 20); size_t n;
+        while ((n = std::fread(buf.data(), 1, buf.size(), stdin)) > 0) all.append(buf.data(), n);
+        if (all.size() % (2 * sizeof(float)) != 0) throw std::runtime_error("raw float stdin has an incomplete stereo frame");
+        input.interleaved.resize(all.size() / sizeof(float));
+        if (!all.empty()) std::memcpy(input.interleaved.data(), all.data(), all.size());
+        return input;
+    }
     const auto path_u8 = path.u8string();
     const std::string utf8(path_u8.begin(), path_u8.end());
     input.interleaved = read_f32_file(utf8.c_str());

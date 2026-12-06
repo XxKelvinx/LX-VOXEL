@@ -22,7 +22,7 @@
 namespace lx_nsmdct {
 
 constexpr float PI = 3.14159265358979323846f;
-constexpr int OVERLAP = 160;   // v0.61: standard transition (was 128); must match dsp/core.hpp
+constexpr int OVERLAP = 128;   // standard transition; must match dsp/core.hpp
 constexpr int HALF_OVERLAP = OVERLAP/2;
 
 // Power-of-two complex FFT used by the DCT-IV core.
@@ -952,7 +952,7 @@ struct Frame {
     int ohl=HALF_OVERLAP, ohr=HALF_OVERLAP;   // v0.46: half-overlap at the left / right boundary
 };
 
-// Nonstationary low-overlap Fold-MDCT (standard transition OVERLAP = 160 samples since v0.61, 128 before).
+// Nonstationary low-overlap Fold-MDCT (standard transition OVERLAP = 128 samples).
 //
 // Each frame is a critically sampled sparse 2N Princen-Bradley MDCT:
 // PB window -> signed MDCT fold -> orthonormal N-point DCT-IV.

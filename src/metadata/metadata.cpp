@@ -191,8 +191,9 @@ void Metadata::set(Field field, std::string value) {
     else it->value = std::move(value);
 }
 
-uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadata) {
-    if (!file) throw std::runtime_error("null metadata output file");
+std::string& memory_vox() { static std::string buffer; return buffer; }
+
+std::vector<uint8_t> trailer_bytes(uint64_t audio_bytes, const Metadata& metadata) {
     if (metadata.text.size() > max_entries) throw std::runtime_error("too many metadata fields");
 
     BlockHeader block_header;
@@ -269,18 +270,37 @@ uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadat
     footer.metadata_offset = audio_bytes;
     footer.metadata_bytes = block.size();
     footer.crc32 = crc32(block.data(), block.size());
-    if (std::fwrite(block.data(), 1, block.size(), file) != block.size()
-        || std::fwrite(&footer, 1, sizeof(footer), file) != sizeof(footer))
+    append_pod(block, footer);
+    return block;
+}
+
+uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadata) {
+    if (!file) throw std::runtime_error("null metadata output file");
+    const auto trailer = trailer_bytes(audio_bytes, metadata);
+    if (std::fwrite(trailer.data(), 1, trailer.size(), file) != trailer.size())
         throw std::runtime_error("metadata trailer write failed");
-    return uint64_t(block.size()) + sizeof(footer);
+    return uint64_t(trailer.size());
 }
 
 Metadata read_vox(const std::filesystem::path& path,
                   uint64_t samples_per_channel,
                   uint32_t sample_rate) noexcept {
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return Metadata{};
+        return read_vox(input, samples_per_channel, sample_rate);
+    } catch (...) {
+        return Metadata{};
+    }
+}
+
+Metadata read_vox(std::istream& input,
+                  uint64_t samples_per_channel,
+                  uint32_t sample_rate) noexcept {
     Metadata metadata;
     try {
-        std::ifstream input(path, std::ios::binary | std::ios::ate);
+        input.clear();
+        input.seekg(0, std::ios::end);
         if (!input) return metadata;
         const std::streamoff end_position = input.tellg();
         if (end_position < 0) return metadata;

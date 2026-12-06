@@ -64,7 +64,7 @@ struct ErbLayout {
 
 // Low-overlap TDAC window. Only OVERLAP samples participate in the transition;
 // the transform itself uses the N/4 complex-FFT factorization below.
-constexpr int OVERLAP = 160; // v0.61: fixed 160-sample low-overlap transition = 3.333 ms at 48 kHz (was 128); must match MDCT/mdct.hpp.
+constexpr int OVERLAP = 128; // fixed 128-sample low-overlap transition = 2.667 ms at 48 kHz; must match MDCT/mdct.hpp.
 struct PBWindow {
     std::array<float, OVERLAP> w{};
     void init() {

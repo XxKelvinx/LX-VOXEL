@@ -6,6 +6,7 @@
 #include <cstdlib>
 
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 
 namespace lx_efx { Control& control(){ static Control c; return c; } }
@@ -35,7 +36,23 @@ int decode_stream(std::istream& input, DecodedAudio& decoded){
     return fn(input,decoded);
 }
 
+int decode_memory(const std::string& vox, DecodedAudio& decoded){
+    std::istringstream input(vox, std::ios::in | std::ios::binary);
+    const bool analysing=lx_efx::control().mode==lx_efx::ANALYSE;
+    if(!analysing){
+        const auto pre=metadata::read_vox(input,0,48000);
+        input.clear(); input.seekg(0,std::ios::beg);
+        if(!pre.ext_efx.empty()) lx_efx::begin_apply(pre.ext_efx); else { lx_efx::control().mode=lx_efx::OFF; ++lx_efx::control().gen; }
+    }
+    const int result=decode_stream(input,decoded);
+    if(!analysing) lx_efx::control().mode=lx_efx::OFF;
+    decoded.metadata=metadata::read_vox(input,decoded.samples_per_channel,decoded.sample_rate);
+    if(!analysing) apply_ps(decoded);
+    return result;
+}
+
 int decode_file(const std::filesystem::path& input_path, DecodedAudio& decoded){
+    if(input_path.native().size()==1 && input_path.native()[0]=='-') return decode_memory(metadata::memory_vox(),decoded);
     std::ifstream input(input_path,std::ios::binary);
     if(!input) throw std::runtime_error("cannot open input");
     // EFX low-rate extension lives in the trailer; it must be known before decoding.

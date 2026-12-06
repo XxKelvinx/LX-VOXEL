@@ -62,7 +62,7 @@ Optional FFTW statt `lxfft`: `-DLXSRC_FFTW` plus `-lfftw3`, mit `-DLXSRC_F32` in
 - `det`-Build mit AVX-512 und generischer x86-64-Build: bitgleich.
 
 ## In LX-VOXEL
-- **Aufruf:** `src/io/audio_input.cpp`. Media Foundation dekodiert FLAC in der Rate und Kanalzahl der Datei (8–384 kHz, mono oder stereo). Mono wird zuerst auf beide Kanäle kopiert; jede Rate außer 48 kHz bringt LXSRC mit den Standardeinstellungen (`cfg = NULL`) auf 48 kHz. Rohes `.f32` geht nicht durch LXSRC.
+- **Aufruf:** `src/io/audio_input.cpp`. Die eigenen Leser des Codecs (`flac_decoder.cpp`, `wav_aiff.cpp`, auf jeder Plattform gleich) dekodieren FLAC, WAV und AIFF in der Rate und Kanalzahl der Datei (8–384 kHz, mono oder stereo). Mono wird zuerst auf beide Kanäle kopiert; jede Rate außer 48 kHz bringt LXSRC mit den Standardeinstellungen (`cfg = NULL`) auf 48 kHz. Rohes `.f32` geht nicht durch LXSRC.
 - **32 Bit:** gebaut mit `-DLXSRC_F32`, also die eigene `lxfft` in float statt FFTW (laut Header ~135 dB, für den Codec genug). Die Drehfaktoren werden weiter in double berechnet und einmal gerundet. Die Messwerte oben gelten für den Double-Build.
 - **Flags** (GCC/Clang): `-O3 -ffp-contract=off -fcx-limited-range -std=gnu11`, kein fast-math. `-ffp-contract=off` verhindert FMA-Kontraktion wie im `det`-Build; `-fcx-limited-range` rechnet komplexe Multiplikationen ohne die Inf/NaN-Sonderbehandlung von C99. Die Bibliothek wird ohne die Zwangs-Includes des Codecs übersetzt.
 - **Threads:** statt OpenMP verteilt der Encoder die Blöcke mit `lxsrc_offline_blocks()` / `lxsrc_offline_range()` auf N−1 `std::thread`s (N = Hardware-Threads, mindestens ein Thread). Die Blöcke sind unabhängig; das Ergebnis ist bitgleich zu `lxsrc_offline()` und hängt nicht von der Threadzahl ab.

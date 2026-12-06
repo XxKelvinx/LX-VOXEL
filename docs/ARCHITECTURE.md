@@ -420,7 +420,7 @@ holding the offset and size of the block and a CRC-32. The footer is always writ
 is known. Entries: UTF-8 text fields 1-14 (title, artist, album, album artist, genre, date, track / track total,
 disc / disc total, composer, comment, copyright, encoder), cover art 0x100 (picture type, size, depth, MIME type,
 description, image bytes), INF 0x200, PS 0x201. The encoder copies FLAC Vorbis comments and PICTURE blocks unchanged
-(`--no-metadata` skips them; INF and PS are still written). A damaged trailer (bad footer, CRC mismatch or malformed
+and the text tags of WAV (`LIST/INFO`) and AIFF files (`--no-metadata` skips them; INF and PS are still written). A damaged trailer (bad footer, CRC mismatch or malformed
 block) is discarded as a whole and never invalidates the audio, but it drops INF, TNS and PS together with the tags:
 the file then decodes as core only. Tools that rewrite tags must keep entries 0x200 and 0x201.
 
@@ -558,7 +558,7 @@ was removed in v0.64.3.
   `--stereo` below 25 kbit/s. `--mono` and `--ps` apply at any rate.
 - **Mono input.** After reading (and converting) the input, the encoder compares the energy of L - R with that of
   L + R over the whole file. If the side energy is at most 1e-6 of the mid energy (60 dB below), which includes every
-  mono FLAC, and no mode option was given, it uses the mono core without PS at any rate.
+  mono file, and no mode option was given, it uses the mono core without PS at any rate.
 - **Mono core (flag 0x0800).** The encoder forms M = (L+R)/2 and codes every block as M/S with an empty S channel: the
   tiling geometry has a mono switch, so S costs no coefficients, there are no L/R step ratios, and INF runs for one
   channel only. The decoder copies L to R after INF.

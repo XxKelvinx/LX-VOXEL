@@ -837,6 +837,7 @@ static int main_impl(int argc,char**argv){
     int floor64=lxvoxel_profile::inf_floor_level64(); float floor_fmin=lxvoxel_profile::inf_floor_fmin_hz();   // v0.51 floor fill
     if(!inf_on) floor64=0;
     bool floor_long=lxvoxel_profile::inf_floor_long_only();
+    const int floor_ctx=lxvoxel_profile::inf_floor_ctx(), floor_empty64=lxvoxel_profile::inf_floor_empty64();   // v0.64.5
     if(inf_on){ float hz=lxvoxel_profile::inf_top_hz();
         top100=(hz>20000.f && hz<=23500.f)?int(hz/100.f+0.5f):0; }
     // One complete encode at the physical core target `enc_target`: core stream, extension pass, file on disk.
@@ -847,7 +848,7 @@ static int main_impl(int argc,char**argv){
     auto set_tail_fields=[&](vox_beta::Writer& w){
         if(inf_on && top100>0){ top_att0=top_att1=-1;
             if(lx_inf::top_ramp_for(lx_inf::control().topHi,lx_inf::control().topSrc,top_att0,top_att1)) w.set_top_extension(top100,top_att0,top_att1); }
-        if(floor64>0) w.set_floor_fill(floor64,int(floor_fmin/100.f+0.5f),floor_long);
+        if(floor64>0) w.set_floor_fill(floor64,int(floor_fmin/100.f+0.5f),floor_long,floor_ctx,floor_empty64);
     };
     // INF pass 2: decode the core stream in-process, derive the per-group energy indices from the
     // original spectra against the exact decoder state, range-code them and store them in the trailer.

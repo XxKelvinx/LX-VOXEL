@@ -4,6 +4,34 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64.5 (2026-12-06)
+
+- **Floor fill at every rate.** Up to 88 kbit/s single bands between 1.5 and 8 kHz could fall silent for about
+  100 ms at a time. The INF noise fill decides per group of bands (3 bands up to 40 kbit/s, 2 up to 72): when the
+  lines of one band already give the group the right energy, the group gets no noise and its other bands stay
+  empty. On one test song at 32 kbit/s the range 5.25 to 6.5 kHz was more than 10 dB too quiet 10 % of the time;
+  now 0 %.
+  - The decoder already had a floor fill for the rates above 88 kbit/s (noise far below the quantisation noise in
+    coefficients that decoded to zero). It now also runs up to 88 kbit/s: from 1.5 kHz, 1/16 band step, 1/8 step
+    in a band without any coefficient, and the channel balance is taken from 2 bands on each side so that an empty
+    band gets noise at all. No bits; the file sizes do not change.
+  - Hold against v0.64.4, LXP / MOS: 16 kbit/s +1.9 / +0.17, 24 +0.6 / +0.03, 32 +1.1 / +0.04, 48 +0.5 / +0.01,
+    64 +0.2 / 0, 80 +0.2 / 0. LXP is better on all 40 songs up to 48 kbit/s and on 38 at 64 and 80.
+  - Tried instead: finer INF groups at 32 kbit/s (2 or 1 band). They close the holes too but cost bits: LXP -0.6
+    and -1.5 on four songs.
+  - What it costs: on artificial tonal signals the noise between the partials is counted against it. A 220 Hz
+    sawtooth loses 2.3 / 1.9 / 0.8 LXP at 24 / 32 / 64 kbit/s with MOS unchanged, clicks over a tone lose 1.8 / 1.2
+    / 0.2 LXP and gain 0.04 / 0.09 / 0.01 MOS. Digital silence stays digital silence, and a hard-panned source
+    still gets no noise on the empty side.
+  - Above 88 kbit/s nothing changes: the same settings gained nothing at 96 and 128 kbit/s.
+- Bitstream minor 48. Decoders up to v0.64.4 refuse the new files. The v0.64.5 decoder still reads the files of
+  v0.64 to v0.64.4 (minor 47) and decodes them as before; the new header bits are zero there.
+- Checked: self-check decode (`--verify`) at 16 to 96 kbit/s, smoke test, the ARM64 Linux build under emulation
+  (encode, decode, and its decode against the x86 decode of the same file: within 5e-7).
+- Known and not new: single-sample clicks in digital silence make the encoder stop with "TCQ coordinate is off its
+  trellis grid" from 48 kbit/s (mono content) or from 72 to 128 kbit/s (stereo). v0.64.3 and v0.64.4 do the same;
+  v0.63 encodes these signals.
+
 ## v0.64.4 (2026-12-06)
 
 No change to the codec: the bitstream and the files are those of v0.64.3. This version is about getting audio in

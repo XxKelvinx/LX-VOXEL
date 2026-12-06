@@ -1,6 +1,6 @@
-# LX-VOXEL architecture (v0.64.4)
+# LX-VOXEL architecture (v0.64.5)
 
-This document describes how LX-VOXEL v0.64.4 works. It is written from the source code, not from older design notes.
+This document describes how LX-VOXEL v0.64.5 works. It is written from the source code, not from older design notes.
 Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`. Section 13 lists the
 main design decisions with the reasons and measurements behind them.
 
@@ -84,7 +84,7 @@ Decoder, per frame:
    -> top bands 40-47: SFC continuation, anti-collapse noise (AC) in empty bands
    -> INF trailer: TNS parameters, band energy correction (BEC), noise fill with temporal envelope (up to 88 kbit/s)
    -> mono core: R = L
-   -> floor fill (above 88 kbit/s) -> TNS synthesis -> mirror 20 -> 21 kHz
+   -> floor fill -> TNS synthesis -> mirror 20 -> 21 kHz
    -> inverse MDCT with overlap-add -> interleaved float PCM
 ```
 
@@ -268,7 +268,7 @@ Six tools deal with what the quantiser leaves empty or gets wrong in level. Who 
 | INF noise fill | holes inside partly coded groups, from 3 to 8 kHz up, up to 88 kbit/s | noise at the missing energy, following the original in time and stereo position | the BEC index, plus 4 slot levels per frame and channel |
 | AC (anti-collapse) | bands 40-47 in which nothing is coded | flat noise at a transmitted gain | one gain per band |
 | SFC (Spectral Form Continuation) | up to 4 of the bands 40-47 per frame, above 112 kbit/s | the decoder continues the spectrum instead of decoding coefficients | gain, mode, and AR(2) + tilt in prediction mode |
-| Floor fill | zeros from 9.5 kHz up, above 88 kbit/s | noise far below the quantisation noise | none |
+| Floor fill | zeros that are left after INF: from 1.5 kHz up to 88 kbit/s, from 9.5 kHz above | noise far below the quantisation noise | none |
 | Mirror | 20 to 21 kHz | copy of the band below 20 kHz | none (two header bytes) |
 
 ### INF trailer
@@ -325,13 +325,25 @@ with a dB-linear attenuation ramp. The encoder measures on the original, over th
 inner and outer halves of 20-21 kHz are than their mirror images and stores both attenuations in 0.5 dB steps in
 `reserved[2]`. If the original has nothing there (more than 30 dB below), the mirror stays off. Active whenever INF is.
 
-### Floor fill above 88 kbit/s (v0.51)
+### Floor fill (v0.51; at every rate since v0.64.5)
 
-Bit-free. Coefficients from 9.5 kHz up that decoded to zero get pseudo-noise of 1/16 band step (about 13 dB below the
-quantisation noise of a coded coefficient). Level and lower limit are stored in `reserved[3]`. Rules: only directly
-coded bands; not in silent bands (step code >= 448) or next to one in time (previous or next frame); not in frames
-without any coefficient; each channel weighted by its share of the decoded band energy, so a hard-panned source gets
-no noise on the empty side. Applied after INF and before TNS synthesis.
+Bit-free. Coefficients that are still zero after INF get pseudo-noise of 1/16 band step (about 13 dB below the
+quantisation noise of a coded coefficient). The settings are stored in `reserved[3]`:
+
+| | up to 88 kbit/s (v0.64.5) | above 88 kbit/s (v0.51) |
+|---|---|---|
+| lower limit | 1.5 kHz | 9.5 kHz |
+| level | 1/16 step | 1/16 step |
+| level in a band without any coefficient of that channel | 1/8 step | no noise |
+| channel balance taken from | the band and 2 bands on each side | the band itself |
+
+Rules at every rate: only directly coded bands; not in silent bands (step code >= 448) or next to one in time
+(previous or next frame); not in frames without any coefficient; each channel weighted by its share of the decoded
+energy of the bands named above, so a hard-panned source gets no noise on the empty side. Applied after INF and
+before TNS synthesis. The INF symbols do not depend on it (they are derived before it).
+
+Up to 88 kbit/s it is there because INF decides per group of 1 to 3 bands: a group whose energy is already right
+from the lines of one band gets no noise, and without the floor fill its other bands stay empty (section 13).
 
 ### Top bands: anti-collapse (AC) and SFC
 
@@ -377,7 +389,7 @@ Footer                "LXMF", 32 bytes at end of file
 |---|---|---|---|
 | 0 | u32 | magic | `"VOX\0"` |
 | 4 | u16 | major | 0 |
-| 6 | u16 | minor | 47 |
+| 6 | u16 | minor | 48 |
 | 8 | u32 | header_bytes | 56 |
 | 12 | u32 | sample_rate | 48000 |
 | 16 | u16 | channels | 2 (also for the mono core) |
@@ -390,7 +402,7 @@ Footer                "LXMF", 32 bytes at end of file
 | 40 | u32 | reserved[0] | 0 (formerly the size of a pitch payload; non-zero is rejected) |
 | 44 | u32 | reserved[1] | half-overlap of the long transition, 256 |
 | 48 | u32 | reserved[2] | mirror: top in 100 Hz (bits 0-7), attenuation at 20 kHz / at the top in 0.5 dB (bits 8-15 / 16-23) |
-| 52 | u32 | reserved[3] | floor fill: level in 1/64 step (bits 0-7), lower limit in 100 Hz (bits 8-15), bit 16 long blocks only |
+| 52 | u32 | reserved[3] | floor fill: level in 1/64 step (bits 0-7), lower limit in 100 Hz (bits 8-15), bit 16 long blocks only, bands on each side for the channel balance (bits 17-19), level in a band without any coefficient in 1/64 step, 0 = the level of bits 0-7 (bits 20-27) |
 
 | Flag bits | Meaning |
 |---|---|
@@ -426,12 +438,13 @@ the file then decodes as core only. Tools that rewrite tags must keep entries 0x
 
 ### Compatibility
 
-The decoder accepts only the current bitstream: major 0, minor 47 (since v0.64), flags exactly 0x0709 or 0x0F09,
+The decoder accepts major 0 with minor 48 (since v0.64.5) or 47 (v0.64 to v0.64.4; the two differ only in bits
+17 to 27 of `reserved[3]`, which are zero in minor 47), flags exactly 0x0709 or 0x0F09,
 `reserved[0]` = 0, an INF entry of version 2 or 4 with bit 7 set, and a PS entry of version 1. An INF entry of
 another version makes the file fail to open; a PS entry of version 2 (hybrid files of v0.59 to v0.64.2) is refused
 with an error. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected. Files
 of encoders before v0.64 fail the minor check and are refused; the older syntax variants and quantiser families are
-no longer decoded. Decoders before v0.64 refuse current files for the same reason. The format is still changing:
+no longer decoded. Decoders before v0.64.5 refuse current files for the same reason. The format is still changing:
 the minor goes up whenever old decoders could not read new files correctly.
 
 ## 9. CPU dispatch and threads
@@ -531,6 +544,8 @@ buffer.
 - The decoder keeps large arrays on the stack, and the encoder runs the decoder in-process. On Windows the default
   1 MiB stack is not enough: MinGW builds need `-Wl,--stack,268435456` (MSVC `/STACK:268435456`). The repository
   CMake file adds it for both tools. Without it the programs exit with code 127 and no message.
+- Single-sample clicks in digital silence make the encoder stop with "TCQ coordinate is off its trellis grid"
+  from 48 kbit/s (mono content) or from 72 to 128 kbit/s (stereo). No file is written. Seen in v0.64.3 to v0.64.5; v0.63 encodes these signals.
 - Rare encoder crash with 2 threads under load (0xC0000005), not seen with `LX_THREADS=1`. Workaround:
   `LX_THREADS=1` (bit-identical output, slower).
 - The encoder takes all tuning from the fixed profile table (`lxvoxel_release_env()` in `src/release_defaults.hpp`);
@@ -653,6 +668,19 @@ Both merges were tried in v0.64.3. INF filling the empty bands with an estimated
 noise (32 kbit/s +0.21 / +0.022, 48 to 80 kbit/s within 0.07 LXP). AC stays flat: the one envelope per frame and
 channel fits the INF bands better the fewer bands share it, and flat plus shaped noise together is more robust
 than one model for everything.
+
+**Floor fill below 88 kbit/s as well (v0.64.5).** INF sends one energy index per group of bands (3 bands up to
+40 kbit/s, 2 up to 72, 1 above) and fills the holes of a group only when the group as a whole lacks energy. When
+the lines of one band already carry the group, the index is 0 and the other bands of the group stay empty. On one
+test song at 32 kbit/s the range 5.25 to 6.5 kHz was more than 10 dB too quiet 10 % of the time, in stretches of
+about 100 ms. Finer groups close the holes but cost bits (2-band and 1-band groups at 32 kbit/s: LXP -0.6 and
+-1.5 on four songs). The floor fill costs none: noise of 1/16 step in every coefficient that is still zero from
+1.5 kHz, 1/8 step in a band without any coefficient. Hold against v0.64.4, LXP / MOS: 16 kbit/s +1.9 / +0.17,
+24 +0.6 / +0.03, 32 +1.1 / +0.04, 48 +0.5 / +0.01, 64 and 80 +0.2 / 0; LXP better on all 40 songs up to
+48 kbit/s. Other settings on 8 development songs: 3/32 or 1/8 step everywhere gain more MOS but lose LXP on
+single songs; a lower limit of 3 kHz gains 0.4 instead of 1.7 LXP at 16 kbit/s; 800 Hz or no limit add little to
+1.5 kHz and lose on one song at 32 kbit/s. The price is on artificial tonal signals, where the noise sits between
+the partials: a 220 Hz sawtooth loses 2.3 / 1.9 / 0.8 LXP at 24 / 32 / 64 kbit/s with MOS unchanged.
 
 **No noise in the holes above 88 kbit/s.** From 96 kbit/s the codec uses BEC and a floor fill of 1/16 band step
 from 9.5 kHz (about 13 dB below the quantisation noise, no bits). 1/8 step already cost 0.3 LXP on music and 2 on

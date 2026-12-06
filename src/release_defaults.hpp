@@ -73,12 +73,22 @@ inline float inf_max_db() noexcept { return (kbps()>40.f && kbps()<=88.f)?9.f:6.
 inline float inf_fillmin() noexcept { const float r=kbps(); return r<=40.f?3000.f:(r<=56.f?4500.f:(r<=72.f?5000.f:(r<=88.f?8000.f:30000.f))); }
 // v0.51: upper end of the blind extension above the coded range (20 kHz), 0 = off. Costs no bits: two header bytes.
 inline float inf_top_hz() noexcept { return 21000.f; }
-// v0.51: floor fill above 88 kbps (below, the INF noise fill already closes the holes): coefficients from 9.5 kHz that
+// v0.51: floor fill above 88 kbps: coefficients from 9.5 kHz that
 // decoded to zero get pseudo-noise of 1/16 band step, i.e. 13 dB below the quantisation noise of a coded coefficient
 // (1/8 step cost 0.3 LXP on music and 2 on clicks over a tone; 1/16 is neutral). Not next to digital silence in time,
 // see the decoder. No bits. Level in 1/64 step, lower limit in Hz.
-inline int inf_floor_level64() noexcept { return kbps()>88.f?4:0; }
-inline float inf_floor_fmin_hz() noexcept { return 9500.f; }
+// v0.64.5: floor fill at every rate. Up to 88 kbps the INF noise fill was meant to close the holes, but it decides
+// per group of 1 to 3 bands: a group whose energy is already right from the lines of one band gets no noise, and
+// its other bands stay empty (one test song at 32 kbps: 5.25..6.5 kHz more than 10 dB too quiet 10 % of the time,
+// in stretches of about 100 ms). Up to 88 kbps the floor fill therefore starts at 1.5 kHz, takes the channel
+// balance from 2 bands on each side (a band without any coefficient gets noise too) and uses 1/8 step there.
+// Hold 40 against v0.64.4, LXP / Zimtohrli MOS: 16 kbps +1.9 / +0.17, 24 +0.6 / +0.03, 32 +1.1 / +0.04,
+// 48 +0.5 / +0.01, 64 and 80 +0.2 / 0; LXP better on all 40 songs up to 48 kbps, on 38 at 64 and 80. No bits. Finer
+// INF groups instead cost 0.5 to 1.5 LXP at 32 kbps. Above 88 kbps nothing changes (the same settings there: no gain).
+inline int inf_floor_level64() noexcept { return 4; }
+inline float inf_floor_fmin_hz() noexcept { return kbps()>88.f?9500.f:1500.f; }
+inline int inf_floor_ctx() noexcept { return kbps()>88.f?0:2; }
+inline int inf_floor_empty64() noexcept { return kbps()>88.f?0:8; }
 inline bool inf_floor_long_only() noexcept { return false; }
 // v0.63, INF (Intelligent Noise Fill), time part: the fill noise follows
 // the temporal envelope of the original in 4 slots per block at every rate up to 88 kbps (was 41..88). Costs

@@ -12,8 +12,9 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.64.4. The file format still changes between versions, and a
-decoder reads only the files of its own format version (older files are rejected).
+It is still experimental. The current version is v0.64.5. The file format still changes between versions, and a
+decoder reads only the files of its own format version (the v0.64.5 decoder reads files from v0.64 on; older
+files are rejected).
 
 ## How it compares to Opus
 
@@ -25,6 +26,9 @@ one of the 320 files LX-VOXEL has fewer bits than Opus. Diff is LX minus Opus.
 ![LX-VOXEL against Opus: LXP and Zimtohrli MOS at 48 to 256 kbit/s, 40 songs](docs/img/lx_voxel_vs_opus.png)
 
 The same numbers as text, with confidence intervals, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+v0.64.5 moved the three lowest rows a little on the same songs (LXP +0.5 at 48 kbit/s, +0.2 at 64 and 80, MOS
+within 0.01); the table still shows v0.64.2.
 
 At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480 (measured
 with v0.48). The encoder runs at 130 to 210 times real time with AVX2 and at 117 to 163 times on CPUs that only
@@ -113,8 +117,8 @@ rates sound the way they do.
   the highs never collapse into holes. Above 112 kbit/s SFC (Spectral Form Continuation) can hand a top band to
   the decoder altogether, which continues the spectrum with an AR(2) predictor or with the structure of the band
   below. BEC (Band Energy Correction) keeps the energy of every coded band right.
-- **Extras:** a little TNS for sharp high-frequency hits, a bit-free mirror of the 20–21 kHz band, and gap filling
-  above 9.5 kHz at higher rates.
+- **Extras:** a little TNS for sharp high-frequency hits, a bit-free mirror of the 20–21 kHz band, and bit-free gap filling
+  far below the quantisation noise (from 1.5 kHz up to 88 kbit/s, from 9.5 kHz above).
 
 The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

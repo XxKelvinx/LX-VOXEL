@@ -78,7 +78,7 @@ namespace lxvoxel {
 #endif
 int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     vox_beta::Header vh{};if(!read_exact(f,&vh,sizeof(vh)))throw std::runtime_error("short VOX header");
-    if(vh.magic!=vox_beta::MAGIC || vh.major!=vox_beta::MAJOR || vh.minor!=vox_beta::MINOR ||
+    if(vh.magic!=vox_beta::MAGIC || vh.major!=vox_beta::MAJOR || (vh.minor!=vox_beta::MINOR && vh.minor!=47) ||
        vh.sample_rate!=vox_beta::SAMPLE_RATE || vh.channels!=vox_beta::CHANNELS || vh.erb_bands!=vox_beta::ERB_BANDS)
         throw std::runtime_error("unsupported VOX profile: decoder accepts current bitstream only");
     if(vh.header_bytes!=sizeof(vox_beta::Header)) throw std::runtime_error("unsupported VOX header size");
@@ -109,8 +109,9 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     const int top100=int(vh.reserved[2]&255u), top_att0=int((vh.reserved[2]>>8)&255u), top_att1=int((vh.reserved[2]>>16)&255u);
     const bool top_on=top100>200 && top100<=235;
     // v0.51: floor fill, see Writer::set_floor_fill.
-    constexpr int FLOOR_CTX=0;   // bands on each side that enter the channel balance of the floor fill
     const float floor_lvl=float(vh.reserved[3]&255u)*(1.0f/64.0f)*1.7320508f; const double floor_fmin=100.0*double((vh.reserved[3]>>8)&255u); const bool floor_long=(vh.reserved[3]&0x10000u)!=0;
+    // v0.64.5: neighbourhood of the channel balance and the level in a band without any coefficient (both 0 up to minor 47)
+    const int floor_ctx=int((vh.reserved[3]>>17)&7u); const float floor_empty=((vh.reserved[3]>>20)&255u)? float((vh.reserved[3]>>20)&255u)*(1.0f/64.0f)*1.7320508f : floor_lvl;
     if(vh.frame_count==0 || vh.total_samples_per_channel==0) throw std::runtime_error("empty VOX stream");
     // Each frame advances by one normative block of at most K_LONG and at
     // least K_MIN samples. These bounds prevent forged headers from causing
@@ -471,7 +472,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
             if(floor_frame){   // v0.51 floor fill: after INF (its symbols depend on the holes), before the TNS synthesis
                 uint32_t rs=0x51ED270Bu^uint32_t(fi*2654435761u);
                 const double hz=24000.0/double(k);
-                const int fctx=FLOOR_CTX;
+                const int fctx=floor_ctx;
                 double be[2][ERB_BANDS];   // decoded energy of each band and channel before the fill
                 for(int b=0;b<ERB_BANDS;++b){ double e0=0.0,e1=0.0; const int rlo=edge[b],rhi=std::min(int(edge[b+1]),int(coded));
                     for(int i=rlo;i<rhi;++i){ e0+=double(cL[size_t(i)])*cL[size_t(i)]; e1+=double(cR[size_t(i)])*cR[size_t(i)]; }
@@ -489,7 +490,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
                     double fe[2]={0.0,0.0};
                     for(int bb=std::max(0,b-fctx);bb<=std::min(ERB_BANDS-1,b+fctx);++bb){ fe[0]+=be[0][bb]; fe[1]+=be[1][bb]; }
                     for(int ch=0;ch<2;++ch){
-                        float* c=ch?cR.data():cL.data(); float lvl=floor_lvl*nf_delta[size_t(b)];
+                        float* c=ch?cR.data():cL.data(); float lvl=(be[ch][b]>0.0?floor_lvl:floor_empty)*nf_delta[size_t(b)];
                         lvl*=float(std::min(1.0,std::sqrt(2.0*fe[ch]/(fe[0]+fe[1]+1.0e-30)))); if(!(lvl>0.f)) continue;
                         for(int i=rlo;i<rhi;++i) if(c[i]==0.f){ rs=rs*1664525u+1013904223u; c[i]=lvl*((float(rs>>8)*(1.0f/8388608.0f))-1.0f); }
                     }

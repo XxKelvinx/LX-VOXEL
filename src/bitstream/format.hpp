@@ -15,7 +15,7 @@
 namespace vox_beta {
 constexpr uint32_t MAGIC = 0x00584f56u; // "VOX\0" little-endian
 constexpr uint16_t MAJOR = 0;
-constexpr uint16_t MINOR = 47; // v0.64 (TCQ of JPEG 2000 Part 2); TCQ + unary context coder on 2 interleaved rANS states
+constexpr uint16_t MINOR = 48; // v0.64.5 (floor fill up to 88 kbps; 47 = v0.64 to v0.64.4 still decodes); v0.64: TCQ of JPEG 2000 Part 2; TCQ + unary context coder on 2 interleaved rANS states
 // v0.41: band step codes live on a 1/2-octave grid (multiples of 8 in the
 // 1/16-octave delta table); only grid indices are entropy coded.
 constexpr int SCALE_GRID = 8;
@@ -146,10 +146,13 @@ public:
     // v0.51, Header::reserved[2] bits 0..7: upper end of the blind extension above the coded range in units of 100 Hz
     // (0 = none), bits 8..15 / 16..23: its attenuation at the coded edge / at that end in steps of 0.5 dB.
     // Header::reserved[3] bits 0..7: floor fill, level of the pseudo-noise put into coefficients that decoded to zero,
-    // in 1/64 of the band step (0 = none), bits 8..15: its lower frequency limit in units of 100 Hz.
-    // No header flag: older decoders ignore both fields and decode the file without extension and floor fill.
+    // in 1/64 of the band step (0 = none), bits 8..15: its lower frequency limit in units of 100 Hz, bit 16: long
+    // blocks only. v0.64.5: bits 17..19: bands on each side that enter the channel balance of the fill (0 = only the
+    // band itself, so a band without any coefficient gets none), bits 20..27: level in a band without any coefficient
+    // of that channel, in 1/64 of the band step (0 = the level of bits 0..7).
+    // No header flag. Up to minor 47 bits 17..27 are 0.
     void set_top_extension(int top100,int att0,int att1){hdr_.reserved[2]=(unsigned(top100)&255u)|((unsigned(att0)&255u)<<8)|((unsigned(att1)&255u)<<16);}
-    void set_floor_fill(int level64,int fmin100,bool long_only){hdr_.reserved[3]=(unsigned(level64)&255u)|((unsigned(fmin100)&255u)<<8)|(long_only?0x10000u:0u);}   // bit 16: long blocks only
+    void set_floor_fill(int level64,int fmin100,bool long_only,int ctx=0,int empty64=0){hdr_.reserved[3]=(unsigned(level64)&255u)|((unsigned(fmin100)&255u)<<8)|(long_only?0x10000u:0u)|((unsigned(ctx)&7u)<<17)|((unsigned(empty64)&255u)<<20);}
     bool var_overlap() const {return (hdr_.flags&0x0100u)!=0;}
     // v0.54, flag 0x0200: adaptive side information. SuperframePacket::side holds the range-coded side stream
     // (control fields, block sizes, intensity angles, SGC, SFC, AC gains and the sizes of the scale / LR / escape

@@ -15,9 +15,9 @@ with open(sys.argv[1], 'wb') as out:
         r = 0.15 * math.sin(2 * math.pi * 880 * n / 48000)
         out.write(struct.pack('ff', l, r))
 PYPCM
-"$ENC" "$DIR/source.f32" --kbps 160 "$DIR/reconstructed.f32" "$DIR/test.vox"
-"$DEC" "$DIR/test.vox" "$DIR/decoded.f32"
-test -s "$DIR/test.vox"
+"$ENC" "$DIR/source.f32" --kbps 160 "$DIR/reconstructed.f32" "$DIR/test.voxel"
+"$DEC" "$DIR/test.voxel" "$DIR/decoded.f32"
+test -s "$DIR/test.voxel"
 test -s "$DIR/decoded.f32"
 "$PY" - "$DIR/decoded.f32" <<'PYCHK'
 import math, struct, sys

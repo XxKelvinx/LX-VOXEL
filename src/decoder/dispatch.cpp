@@ -1,6 +1,6 @@
 #include "decoder/decoder_core.hpp"
 #include "dsp/cpu_dispatch.hpp"
-#include "ext/efx.hpp"
+#include "ext/inf.hpp"
 #include "ext/ps.hpp"
 
 #include <cstdlib>
@@ -9,7 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace lx_efx { Control& control(){ static Control c; return c; } }
+namespace lx_inf { Control& control(){ static Control c; return c; } }
 
 namespace lxvoxel {
 
@@ -38,14 +38,14 @@ int decode_stream(std::istream& input, DecodedAudio& decoded){
 
 int decode_memory(const std::string& vox, DecodedAudio& decoded){
     std::istringstream input(vox, std::ios::in | std::ios::binary);
-    const bool analysing=lx_efx::control().mode==lx_efx::ANALYSE;
+    const bool analysing=lx_inf::control().mode==lx_inf::ANALYSE;
     if(!analysing){
         const auto pre=metadata::read_vox(input,0,48000);
         input.clear(); input.seekg(0,std::ios::beg);
-        if(!pre.ext_efx.empty()) lx_efx::begin_apply(pre.ext_efx); else { lx_efx::control().mode=lx_efx::OFF; ++lx_efx::control().gen; }
+        if(!pre.ext_inf.empty()) lx_inf::begin_apply(pre.ext_inf); else { lx_inf::control().mode=lx_inf::OFF; ++lx_inf::control().gen; }
     }
     const int result=decode_stream(input,decoded);
-    if(!analysing) lx_efx::control().mode=lx_efx::OFF;
+    if(!analysing) lx_inf::control().mode=lx_inf::OFF;
     decoded.metadata=metadata::read_vox(input,decoded.samples_per_channel,decoded.sample_rate);
     if(!analysing) apply_ps(decoded);
     return result;
@@ -55,15 +55,15 @@ int decode_file(const std::filesystem::path& input_path, DecodedAudio& decoded){
     if(input_path.native().size()==1 && input_path.native()[0]=='-') return decode_memory(metadata::memory_vox(),decoded);
     std::ifstream input(input_path,std::ios::binary);
     if(!input) throw std::runtime_error("cannot open input");
-    // EFX low-rate extension lives in the trailer; it must be known before decoding.
+    // INF low-rate extension lives in the trailer; it must be known before decoding.
     // An encoder-side ANALYSE pass (in-process) is left untouched.
-    const bool analysing=lx_efx::control().mode==lx_efx::ANALYSE;
+    const bool analysing=lx_inf::control().mode==lx_inf::ANALYSE;
     if(!analysing){
         const auto pre=metadata::read_vox(input_path,0,48000);
-        if(!pre.ext_efx.empty()) lx_efx::begin_apply(pre.ext_efx); else { lx_efx::control().mode=lx_efx::OFF; ++lx_efx::control().gen; }
+        if(!pre.ext_inf.empty()) lx_inf::begin_apply(pre.ext_inf); else { lx_inf::control().mode=lx_inf::OFF; ++lx_inf::control().gen; }
     }
     const int result=decode_stream(input,decoded);
-    if(!analysing) lx_efx::control().mode=lx_efx::OFF;
+    if(!analysing) lx_inf::control().mode=lx_inf::OFF;
     decoded.metadata=metadata::read_vox(input_path,decoded.samples_per_channel,decoded.sample_rate);
     if(!analysing) apply_ps(decoded);
     return result;

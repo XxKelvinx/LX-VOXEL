@@ -1,6 +1,6 @@
-"""Where do the bits of a .vox file go? Sizes of the streams, read from the container (lxv/src/bitstream/format.hpp).
+"""Where do the bits of a .voxel file go? Sizes of the streams, read from the container (lxv/src/bitstream/format.hpp).
 
-    python -I bench/vox_layout.py FILE.vox [FILE.vox ...]
+    python -I bench/voxel_layout.py FILE.voxel [FILE.voxel ...]
 
 Per file: share of the file and kbit/s of
   kopf        file header (56 bytes)
@@ -13,7 +13,7 @@ Per file: share of the file and kbit/s of
   lr          L/R step ratios (rANS) and their escapes
   klasse      coefficient classes (rANS)
   betrag      coefficient magnitudes / TCQ indices (rANS)
-  anhang      everything after the audio part: EFX (level correction, noise-fill levels, TNS), metadata
+  anhang      everything after the audio part: INF trailer (band energy correction, noise-fill levels, TNS), metadata
 
 Files with adaptive side information (header flag 0x0200, lxv/src/ext/sidecoder.hpp) have one range-coded stream per
 superframe in place of steuer, block and sfc:

@@ -172,8 +172,8 @@ def synth(build, rates, only=None, encode=True):
         fl = flatness(ref)
         for r in rates:
             base = os.path.join(tmp, f"{name}_{r}")
-            subprocess.run([enc, os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".vox"], capture_output=True, check=True, timeout=600)
-            subprocess.run([dec, base + ".vox", base + ".f32"], capture_output=True, check=True, timeout=600)
+            subprocess.run([enc, os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".voxel"], capture_output=True, check=True, timeout=600)
+            subprocess.run([dec, base + ".voxel", base + ".f32"], capture_output=True, check=True, timeout=600)
             write_f32_as_wav(base + ".f32", base + "_lx.wav")
             os.remove(base + ".f32")
             lo, hi, req, real = None, None, float(r), 0.0
@@ -190,7 +190,7 @@ def synth(build, rates, only=None, encode=True):
                 req = min(500.0, req * r / real) if (lo is None or hi is None) else 0.5 * (lo + hi)
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", base + ".opus", "-ar", str(FS), "-ac", "2", "-c:a", "pcm_f32le", base + "_op.wav"], check=True)
             pairs += [(base + "_lx.wav", ref), (base + "_op.wav", ref)]
-            meta.append((name, r, fl, os.path.getsize(base + ".vox") * 8 / DUR / 1000, real))
+            meta.append((name, r, fl, os.path.getsize(base + ".voxel") * 8 / DUR / 1000, real))
     sc = score_pairs(pairs, "tonal")
     print("Stueck (Flachheit 4-12 kHz)        kbit/s  real LX / Opus |  LXP LX   Opus   Diff |  Zim-MOS LX   Opus    Diff")
     for i, (name, r, fl, kl, ko) in enumerate(meta):

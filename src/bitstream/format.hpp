@@ -160,7 +160,7 @@ public:
     // v0.54, flag 0x0400 (only together with 0x0200): the step codes and the L/R step ratios are part of the side
     // stream as well; scale_rans and lr_rans are empty.
     void set_side_steps(){hdr_.flags=uint16_t(hdr_.flags|0x0400u);}
-    // v0.57, flag 0x0800: mono core (mono + PS below 32 kbit/s, or --mono / --ps / a mono song; the v0.59 hybrid uses the stereo core). Every frame is M/S, the S channel carries no coordinates, EFX codes
+    // v0.57, flag 0x0800: mono core (mono + PS below 32 kbit/s, or --mono / --ps / a mono song). Every frame is M/S, the S channel carries no coordinates, INF codes
     // one channel; the decoder outputs L = R. Optional parametric stereo in the trailer (entry 0x201, ext/ps.hpp).
     void set_mono(){hdr_.flags=uint16_t(hdr_.flags|0x0800u);}
     bool mono() const {return (hdr_.flags&0x0800u)!=0;}
@@ -193,7 +193,7 @@ public:
         for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); bytes+=sb.size(); }
         return bytes;
     }
-    // v0.55: streaming of the audio bitstream to a sink while the encoder produces it (the in-process EFX analysis
+    // v0.55: streaming of the audio bitstream to a sink while the encoder produces it (the in-process INF analysis
     // decodes in a second thread). stream_begin() runs the callback (last header fields), then emits the header;
     // every add() emits its superframe; stream_end() marks the end. Same bytes as write().
     using Sink=std::function<void(const uint8_t*,size_t,bool)>;
@@ -211,7 +211,7 @@ public:
         packets_.push_back(std::move(p));
     }
     uint64_t write(const std::filesystem::path& path) const {
-        if(path.native().size()==1 && path.native()[0]=='-'){   // in-memory .vox (lxvoxel::metadata::memory_vox)
+        if(path.native().size()==1 && path.native()[0]=='-'){   // in-memory .voxel (lxvoxel::metadata::memory_vox)
             std::string& m=lxvoxel::metadata::memory_vox(); m.clear();
             auto ap=[&](const void* p,size_t n){ if(n) m.append(static_cast<const char*>(p),n); };
             Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
@@ -234,22 +234,22 @@ public:
 #else
         FILE* f=std::fopen(path.c_str(),"wb");
 #endif
-        if(!f)throw std::runtime_error("cannot open .vox for write");
+        if(!f)throw std::runtime_error("cannot open .voxel for write");
         if(std::setvbuf(f,output_buffer.get(),_IOFBF,OUTPUT_BUFFER_BYTES)!=0){
             std::fclose(f);
-            throw std::runtime_error("cannot buffer .vox output");
+            throw std::runtime_error("cannot buffer .voxel output");
         }
-        uint64_t bytes=0; auto wr=[&](const void* p,size_t n){if(n&&std::fwrite(p,1,n,f)!=n){std::fclose(f);throw std::runtime_error(".vox write failed");}bytes+=n;};
+        uint64_t bytes=0; auto wr=[&](const void* p,size_t n){if(n&&std::fwrite(p,1,n,f)!=n){std::fclose(f);throw std::runtime_error(".voxel write failed");}bytes+=n;};
         Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
         wr(&hh,sizeof(hh));
         std::vector<uint8_t> sb; sb.reserve(1u<<16);
         const bool cached=!ser_.empty() && ser_.size()==packets_.size();
         try{ if(cached){ for(const auto& b:ser_) wr(b.data(),b.size()); } else for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); wr(sb.data(),sb.size()); } }
-        catch(const std::runtime_error& e){ if(std::string(e.what())!=".vox write failed") std::fclose(f); throw; }
+        catch(const std::runtime_error& e){ if(std::string(e.what())!=".voxel write failed") std::fclose(f); throw; }
         const uint64_t audio_bytes=bytes;
         try { bytes+=lxvoxel::metadata::write_trailer(f,audio_bytes,metadata_); }
         catch(...){std::fclose(f);throw;}
-        if(std::fclose(f)!=0) throw std::runtime_error(".vox final flush/close failed");
+        if(std::fclose(f)!=0) throw std::runtime_error(".voxel final flush/close failed");
         // Rate control is defined on the encoded audio bitstream, not on cover
         // art or tags. Returning audio_bytes keeps R165 Fast-FBR calibration exact.
         return audio_bytes;

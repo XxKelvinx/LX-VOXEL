@@ -47,7 +47,7 @@ print(f"{'Lied':>4} {'Dauer':>7} | {'LX Wand':>8} {'x Echtz':>8} {'LX CPU':>7} |
 for i in songs:
     f32 = os.path.join(HERE, "tmp", "full", str(i), "ref.f32")
     dur = os.path.getsize(f32) / 8 / FS; dur_all += dur
-    lx = [run([os.path.join(WORK, build, "lxvoxel-enc.exe"), f32, "--kbps", str(rate), "-", os.path.join(odir, f"{i}.vox")], envx) for _ in range(runs)]
+    lx = [run([os.path.join(WORK, build, "lxvoxel-enc.exe"), f32, "--kbps", str(rate), "-", os.path.join(odir, f"{i}.voxel")], envx) for _ in range(runs)]
     op = [run(["ffmpeg", "-v", "error", "-y", "-threads", "1", "-f", "f32le", "-ar", str(FS), "-ac", "2", "-i", f32, "-c:a", "libopus",
                "-b:a", f"{rate}k", "-vbr", "on", "-compression_level", "10", "-frame_duration", "20", "-application", "audio",
                os.path.join(odir, f"{i}.opus")]) for _ in range(runs)]

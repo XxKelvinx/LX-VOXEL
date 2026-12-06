@@ -50,11 +50,11 @@ def one(job):
         k, v = kv.split("=", 1)
         env[k] = v
     base = os.path.join(tmp, f"{name}_{os.path.basename(d)}_{r}")
-    subprocess.run([enc, os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".vox"], capture_output=True, env=env, check=True)
-    subprocess.run([dec, base + ".vox", base + ".f32"], capture_output=True, check=True)   # decoder without the experiment settings
+    subprocess.run([enc, os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".voxel"], capture_output=True, env=env, check=True)
+    subprocess.run([dec, base + ".voxel", base + ".f32"], capture_output=True, check=True)   # decoder without the experiment settings
     write_f32_as_wav(base + ".f32", base + ".wav")
     os.remove(base + ".f32")
-    return base + ".wav", os.path.join(d, "ref.wav"), os.path.getsize(base + ".vox") * 8 / DUR / 1000
+    return base + ".wav", os.path.join(d, "ref.wav"), os.path.getsize(base + ".voxel") * 8 / DUR / 1000
 
 
 with ThreadPoolExecutor(WORKERS) as ex:

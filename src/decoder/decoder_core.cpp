@@ -18,7 +18,7 @@
 
 #include "bitstream/format.hpp"
 #include "decoder/decoder_core.hpp"
-#include "decoder/efx_fill.hpp"
+#include "decoder/inf_fill.hpp"
 #include "ext/tns.hpp"
 #include "quant/tile.hpp"
 #include "synthesis/sfc.hpp"
@@ -68,7 +68,7 @@ static inline int lr_scale_predict(const std::vector<int16_t>& s,size_t f,int b)
 
 struct DecSfcDecision { uint8_t mask=0; std::array<uint8_t,lx_sfc::SFC_BANDS> gain{},ar_k1{},ar_k2{},tilt{},mode{},ifc_on{},ifc_mode{},ifc_pos{},ifc_amp{}; };
 static bool read_exact(std::istream& f,void* p,size_t n){return bool(f.read((char*)p,std::streamsize(n)));}
-static inline void read_into(std::istream& f,std::vector<uint8_t>& v,size_t n){v.resize(n);if(n&&!read_exact(f,v.data(),n))throw std::runtime_error("truncated .vox");}
+static inline void read_into(std::istream& f,std::vector<uint8_t>& v,size_t n){v.resize(n);if(n&&!read_exact(f,v.data(),n))throw std::runtime_error("truncated .voxel");}
 
 } // namespace
 
@@ -89,10 +89,14 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     if((vh.flags & ~uint16_t(vox_beta::FLAG_MONO))!=vox_beta::FLAGS_V057)
         throw std::runtime_error("unsupported VOX stream: written by an encoder older than LX-VOXEL v0.56 or by an unknown one");
     if(vh.reserved[0]!=0u) throw std::runtime_error("unsupported VOX stream: pitch payload (encoder older than LX-VOXEL v0.56)");
-    // v0.57: flag 0x0800 = mono core. Every frame is M/S and S carries no coordinates (lx_tile::Geom::mono); EFX codes
+    // v0.57: flag 0x0800 = mono core. Every frame is M/S and S carries no coordinates (lx_tile::Geom::mono); INF codes
     // one channel and R is a copy of L after it. Parametric stereo, if any, is applied after the decode (ext/ps.hpp).
     const bool mono_core=(vh.flags & vox_beta::FLAG_MONO)!=0;
     lx_fill::state().nch=mono_core?1:2;
+    // v0.64.3 fix: the own noise stream of the right channel starts every stream at the same value. It kept running
+    // from one decode to the next in the same process: a second file decoded through the library got other noise than
+    // from the command line, and in the encoder --verify failed with the stereo core up to 88 kbit/s.
+    lx_fill::state().ro=0x1234567u;
     lx_side::State side_state; lx_side::Dec side_dec; std::vector<uint8_t> side_payload;
     lx_side::Cfg side_cfg; side_cfg.var_ovl=true; side_cfg.is_suffix=false; side_cfg.ang_codes=IS_CODES; side_cfg.ang_bits=IS_BITS;
     side_cfg.gain_bits=int(lx_side::GAIN_CODE_BITS); side_cfg.ar_bits=lx_sfc::SFC_AR_BITS; side_cfg.tilt_bits=lx_sfc::SFC_TILT_BITS;
@@ -101,7 +105,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     const int ovl_long=int(vh.reserved[1]);
     if(ovl_long<=lx_nsmdct::HALF_OVERLAP || ovl_long>K_LONG/2 || (ovl_long&1)) throw std::runtime_error("bad VOX overlap length");
     bool ovl_prev_long=false;
-    // v0.51: blind extension above the coded range, see Writer::set_top_extension and lx_efx::top_bin.
+    // v0.51: blind extension above the coded range, see Writer::set_top_extension and lx_inf::top_bin.
     const int top100=int(vh.reserved[2]&255u), top_att0=int((vh.reserved[2]>>8)&255u), top_att1=int((vh.reserved[2]>>16)&255u);
     const bool top_on=top100>200 && top100<=235;
     // v0.51: floor fill, see Writer::set_floor_fill.
@@ -140,7 +144,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     decoded.sample_rate = vh.sample_rate;
     decoded.channels = vh.channels;
     decoded.samples_per_channel = vh.total_samples_per_channel;
-    if(!(lx_efx::control().mode==lx_efx::ANALYSE && lx_efx::control().spectra_only)) decoded.pcm.assign(size_t(vh.total_samples_per_channel)*2u,0.0f);
+    if(!(lx_inf::control().mode==lx_inf::ANALYSE && lx_inf::control().spectra_only)) decoded.pcm.assign(size_t(vh.total_samples_per_channel)*2u,0.0f);
     else decoded.pcm.clear();
     size_t globalFrame=0,pos=0;
     // v0.13: decoder-synchronous consecutive SFC exposure, measured in
@@ -148,7 +152,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
     std::array<double,lx_sfc::SFC_BANDS> sfc_diffuse_exposure{};
     alignas(64) std::array<int32_t,K_LONG> qa{}, qb{};
     // v0.56: holes of the frame from the integer quantiser output (1 hole, 0 coefficient, 2 not known here = the
-    // float test X==0). EFX uses them for files with lx_efx::Params::robust: with FMA the float spectrum of an M/S
+    // float test X==0). INF uses them for files with lx_inf::Params::robust: with FMA the float spectrum of an M/S
     // band can hold rounding residues where the integers cancel, so X==0 differed between the ISA paths.
     alignas(64) std::array<uint8_t,K_LONG> zh_l{}, zh_r{};
     std::array<float,IS_ANGLE_LEVELS> is_ct{}, is_st{};
@@ -216,6 +220,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
         const uint8_t* psr=sraw.data();const uint8_t* esr=psr+sraw.size();
         const uint8_t* plrr=lrraw.data();const uint8_t* elrr=plrr+lrraw.size();
         lx_tcq::Decoder tile_dec(mag.data(),mag.size());
+        bool tile_fed=false;   // encoder analysis: the coordinates came from the quant loop (lx_inf::Control::qfeed)
         // Scale surface is decoded first, exactly as in the encoder grammar.
         for(unsigned lf=0;lf<nframes;++lf){
             size_t fi=globalFrame+lf;
@@ -280,12 +285,16 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
             const int k=block_samples(bs);
             const auto& edge=edges_for(bs);const int coded=edge[ERB_BANDS];
             std::fill(zh_l.begin(),zh_l.begin()+k,uint8_t(2)); std::fill(zh_r.begin(),zh_r.begin()+k,uint8_t(2));
-            std::array<float,ERB_BANDS> nf_delta{};   // per-band dequantisation step of directly coded bands (EFX, floor fill)
+            std::array<float,ERB_BANDS> nf_delta{};   // per-band dequantisation step of directly coded bands (INF, floor fill)
             std::array<int,ERB_BANDS> nf_code{};      // step code of the band (floor fill skips bands at the coarsest steps)
             {
                 lx_tile::Geom g{edge.data(),k,istart_dec,sfd.mask,uint8_t(0),lx_tile::cut_bins(k)};
                 g.mono=mono_core;
-                lx_tile::decode_frame(tile_dec,tile_model,tile_hist,g,tile_q[0],tile_q[1]);
+                const lx_inf::Control& xq=lx_inf::control();
+                if(xq.mode==lx_inf::ANALYSE && xq.qfeed_on){
+                    if(fi>=xq.qfeed.size() || xq.qfeed[fi].nA<0) throw std::runtime_error("INF analysis: coordinates of a frame are missing");
+                    xq.qfeed[fi].get(tile_q[0].data(),tile_q[1].data(),k); tile_fed=true;
+                } else lx_tile::decode_frame(tile_dec,tile_model,tile_hist,g,tile_q[0],tile_q[1]);
             }
             for(int b=0;b<ERB_BANDS;++b){
                 if(b==lx_sfc::SFC_FIRST_BAND && ms){
@@ -453,13 +462,13 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
                 }
             }
             lx_fill::state().process(cL.data(),cR.data(),k,coded,edge.data(),ERB_BANDS,nf_delta.data(),fi,zh_l.data(),zh_r.data());
-            if(mono_core) std::copy(cL.begin(),cL.begin()+k,cR.begin());   // v0.57: R = L (EFX filled L only)
-            const bool synth=!(lx_efx::control().mode==lx_efx::ANALYSE && lx_efx::control().spectra_only);
+            if(mono_core) std::copy(cL.begin(),cL.begin()+k,cR.begin());   // v0.57: R = L (INF filled L only)
+            const bool synth=!(lx_inf::control().mode==lx_inf::ANALYSE && lx_inf::control().spectra_only);
             std::fill(cL.begin()+coded,cL.begin()+k,0.f);std::fill(cR.begin()+coded,cR.begin()+k,0.f);
             {
             bool floor_frame=floor_lvl>0.f && (!floor_long || k==K_LONG);
             if(floor_frame){ bool any=false; for(int i=0;i<int(coded) && !any;++i) any=(cL[size_t(i)]!=0.f || cR[size_t(i)]!=0.f); floor_frame=any; }   // a frame without any coefficient stays digital silence
-            if(floor_frame){   // v0.51 floor fill: after EFX (its symbols depend on the holes), before the TNS synthesis
+            if(floor_frame){   // v0.51 floor fill: after INF (its symbols depend on the holes), before the TNS synthesis
                 uint32_t rs=0x51ED270Bu^uint32_t(fi*2654435761u);
                 const double hz=24000.0/double(k);
                 const int fctx=FLOOR_CTX;
@@ -492,7 +501,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
                     lx_tns::synth_v2(cL.data(),cR.data(),edge,lx_tns::lo_band(),coded,T,lx_tns::order_for(k));
             }
             if(top_on){   // mirror image of the top of the coded range, level falling linearly in dB
-                const int n=lx_efx::top_bin(int(k),top100)-int(coded);
+                const int n=lx_inf::top_bin(int(k),top100)-int(coded);
                 if(n>0 && int(coded)-n>=0){ const double st=-0.5*double(top_att1-top_att0)/(20.0*double(n));
                     const float rr=float(std::pow(10.0,st)); float g=float(std::pow(10.0,0.5*st-0.5*double(top_att0)/20.0));
                     for(int j=0;j<n;++j){ cL[size_t(coded+j)]=g*cL[size_t(coded-1-j)]; cR[size_t(coded+j)]=g*cR[size_t(coded-1-j)]; g*=rr; } } }
@@ -522,7 +531,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
             pos+=size_t(k);
         }
         if(!side_dec.done())throw std::runtime_error("side stream length mismatch");
-        if(!tile_dec.done())throw std::runtime_error("coefficient stream length mismatch");
+        if(!tile_fed && !tile_dec.done())throw std::runtime_error("coefficient stream length mismatch");
         globalFrame+=nframes;
     }
     return 0;

@@ -1,7 +1,7 @@
 #pragma once
 // TNS (v0.47): frequency-domain LPC over the high ERB bands, one filter per region shared by both channels or one
-// per channel. The parameters travel in the EFX trailer (ext/efx.hpp); the encoder fills the configuration from
-// the rate profile, the decoder from the EFX header.
+// per channel. The parameters travel in the INF trailer (ext/inf.hpp); the encoder fills the configuration from
+// the rate profile, the decoder from the INF header.
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -10,7 +10,7 @@
 namespace lx_tns {
 constexpr int PMAX=8;
 // v0.47: one process-wide configuration instead of environment variables. The encoder fills it from the rate
-// profile; the decoder takes lo / order / res / splits from the EFX header of the stream (decoder/efx_fill.hpp).
+// profile; the decoder takes lo / order / res / splits from the INF header of the stream (decoder/inf_fill.hpp).
 // lo = first ERB band of the TNS range (>= 48: off); split[] = first bands of the further regions (at most 4 regions).
 // v2: 1 = one filter for both channels, 2 = one per channel allowed. lagwin: lag window matched to the auditory time
 // step. coef_bits / flag_bits: side-information cost assumed by the encoder's on/off decision (a filter is used when
@@ -41,7 +41,7 @@ inline std::vector<int> splits(){ return std::vector<int>(config().split,config(
 namespace lx_tns {
 // ---- v2: per-region RD mode {off, shared, per-channel}; record layout fixed 17 bytes ----
 struct P2 { uint8_t mode[4]{}; int8_t idx[4][2][4]{}; };  // mode: 0 off,1 shared,2 perch ; idx[g][c][m]
-// v0.47: parameters of all frames of the encode in progress (encoder, same order as the captured EFX originals)
+// v0.47: parameters of all frames of the encode in progress (encoder, same order as the captured INF originals)
 // and those of the frame being decoded (set by lx_fill::State::process, read by the decoder before synthesis).
 inline std::vector<P2>& captured(){ static std::vector<P2> v; return v; }
 inline P2& current(){ static P2 p; return p; }

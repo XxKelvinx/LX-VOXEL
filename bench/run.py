@@ -4,7 +4,7 @@
                                [--base OTHER_TAG] [--keep]
     python -I bench/run.py --report TAG [--base OTHER_TAG] [--set dev]
 
-The bit rate of an LX-VOXEL file is the size of the whole .vox file (header, side information, extension trailer);
+The bit rate of an LX-VOXEL file is the size of the whole .voxel file (header, side information, extension trailer);
 that of an Opus file counts only the Opus packets (see prepare.py). Results: bench/results/TAG.csv.
 """
 import argparse
@@ -101,15 +101,15 @@ def main():
         (s, k, r), o = job
         base = os.path.join(tmp, f"{s}_{k:03d}_{r}")
         f32 = os.path.join(DATA, s, f"{k:03d}", args.input)
-        ok, m = run([enc, f32, "--kbps", str(r), *args.opt, "-", base + ".vox"], env)
+        ok, m = run([enc, f32, "--kbps", str(r), *args.opt, "-", base + ".voxel"], env)
         if ok:
-            ok, m = run([dec, base + ".vox", base + ".f32"])          # the decoder never sees the experiment settings
+            ok, m = run([dec, base + ".voxel", base + ".f32"])          # the decoder never sees the experiment settings
         row = dict(set=s, song=k, name=o["name"], rate=r, real_kbps=float("nan"), frames=0, test="",
                    ref=os.path.join(DATA, s, f"{k:03d}", "ref.wav"), err="")   # opus.csv still holds the old workspace path
         if not ok:
             row["err"] = m.replace("\n", " ")[-200:] or "Abbruch ohne Meldung"
             return row
-        row["real_kbps"] = os.path.getsize(base + ".vox") * 8 / DUR / 1000
+        row["real_kbps"] = os.path.getsize(base + ".voxel") * 8 / DUR / 1000
         row["frames"] = write_f32_as_wav(base + ".f32", base + ".wav")
         os.remove(base + ".f32")
         row["test"] = base + ".wav"

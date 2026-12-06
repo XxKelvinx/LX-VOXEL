@@ -126,6 +126,30 @@ public:
     uint32_t bypass_bits(unsigned k){ uint32_t v=0; for(unsigned i=0;i<k;++i) v=(v<<1)|bypass(); return v; }
     bool done() const { return pos==n && x[0]==detail::RL && x[1]==detail::RL; }
     size_t consumed() const { return pos; }
+    // v0.64.2 speed: the coder state of one frame in locals. The members above are loaded and stored by every event
+    // (x[lane] is indexed by a variable, so it lives in memory); here a is the state of the next event and b the
+    // other one, and the two swap after each event. Same arithmetic, same byte order, same errors.
+    struct Local {
+        uint32_t a=0,b=0; const uint8_t* cur=nullptr; const uint8_t* end=nullptr; unsigned odd=0;
+        unsigned get(uint16_t p0){
+            using namespace detail;
+            uint32_t s=a;
+            const uint32_t r=s&(TOT-1);
+            const unsigned bit=r>=p0;
+            const uint32_t f=bit?(TOT-p0):p0, c=bit?p0:0u;
+            s=f*(s>>PREC)+r-c;
+            while(s<RL){ if(cur==end) throw std::runtime_error("TCQ coder underflow"); s=(s<<8)|*cur++; }
+            a=b; b=s; odd^=1u;
+            return bit;
+        }
+        unsigned bypass(){ return get(uint16_t(detail::TOT/2)); }
+        uint32_t bypass_bits(unsigned k){ uint32_t v=0; for(unsigned i=0;i<k;++i) v=(v<<1)|bypass(); return v; }
+    };
+    Local open() const { Local l; l.a=x[lane]; l.b=x[lane^1u]; l.cur=p+pos; l.end=p+n; return l; }
+    void close(const Local& l){
+        pos=size_t(l.cur-p);
+        if(l.odd){ x[lane^1u]=l.a; x[lane]=l.b; lane^=1u; } else { x[lane]=l.a; x[lane^1u]=l.b; }
+    }
 };
 
 // ---------------------------------------------------------------- adaptive bit
@@ -164,7 +188,7 @@ static inline void put_eg0(Encoder& e,uint32_t u){
     for(unsigned i=0;i<k;++i) e.bypass(0); e.bypass(1);
     e.bypass_bits(v&((1u<<k)-1u),k);
 }
-static inline uint32_t get_eg0(Decoder& d){
+template<class D> static inline uint32_t get_eg0(D& d){
     unsigned k=0; while(!d.bypass()){ if(++k>30) throw std::runtime_error("TCQ coder EG overflow"); }
     const uint32_t low=d.bypass_bits(k); return ((1u<<k)|low)-1u;
 }
@@ -178,7 +202,7 @@ static inline void put_unary(Encoder& e,Bit* ctx,uint32_t t){
     }
     put_eg0(e,t-uint32_t(Model::NBIN));
 }
-static inline uint32_t get_unary(Decoder& d,Bit* ctx){
+template<class D> static inline uint32_t get_unary(D& d,Bit* ctx){
     for(int j=0;j<Model::NBIN;++j){
         const unsigned bit=d.get(ctx[j].p0()); ctx[j].update(bit);
         if(!bit) return uint32_t(j);
@@ -246,8 +270,12 @@ inline float tcq_laplace_slope(float meanabs){
 //   [TCQ_SGN, +12)     bits of the sign, [2*context + negative]
 //   [TCQ_FT, TCQ_TAB)  the rows again as [temporal*NG + group][A0|A1][column][8 neighbourhood slots] for the search
 static inline int tcq_slot(int nb){ return Model::NNB-1-nb; }   // slot of a neighbourhood bucket in the 8-slot rows
+//   [TCQ_ZS, +NT*NG)   per context: the cheapest zero in the slot of an all-zero neighbourhood (both union quantisers)
+//   [TCQ_ZA, +NT*NG)   per context: the cheapest zero in any slot
+//   [TCQ_NZ, +NT*NG)   per context: the cheapest non-zero column in any slot (without tail and sign bits)
 constexpr int TCQ_ROWS=2*Model::NNB*Model::NT*Model::NG, TCQ_W=Model::NBIN+1, TCQ_SGN=TCQ_ROWS*TCQ_W, TCQ_FT=TCQ_SGN+16,
-              TCQ_TAB=TCQ_FT+Model::NT*Model::NG*2*TCQ_W*8;
+              TCQ_ZS=TCQ_FT+Model::NT*Model::NG*2*TCQ_W*8, TCQ_ZA=TCQ_ZS+Model::NT*Model::NG, TCQ_NZ=TCQ_ZA+Model::NT*Model::NG,
+              TCQ_TAB=TCQ_NZ+Model::NT*Model::NG;
 inline void tcq_rate_table(const Model& md,float* tab){
     constexpr int NB=Model::NBIN;
     for(int q=0;q<2;++q) for(int nb=0;nb<Model::NNB;++nb) for(int t=0;t<Model::NT;++t) for(int g=0;g<Model::NG;++g){
@@ -262,6 +290,13 @@ inline void tcq_rate_table(const Model& md,float* tab){
     for(int rb=0;rb<Model::NT*Model::NG;++rb) for(int q=0;q<2;++q) for(int j=0;j<TCQ_W;++j){
         float* f=tab+TCQ_FT+((rb*2+q)*TCQ_W+j)*8;
         for(int sl=0;sl<8;++sl) f[sl]=sl<Model::NNB?tab[((q*Model::NNB+tcq_slot(sl))*Model::NT*Model::NG+rb)*TCQ_W+j]:0.f;
+    }
+    for(int rb=0;rb<Model::NT*Model::NG;++rb){   // minima for the zero-tail test of the search
+        float za=std::numeric_limits<float>::infinity(), nz=za;
+        for(int q=0;q<2;++q){ const float* f=tab+TCQ_FT+((rb*2+q)*TCQ_W)*8;
+            for(int sl=0;sl<Model::NNB;++sl){ za=std::min(za,f[sl]); for(int j=1;j<TCQ_W;++j) nz=std::min(nz,f[j*8+sl]); } }
+        const int s0=tcq_slot(0);
+        tab[TCQ_ZS+rb]=std::min(tab[TCQ_FT+((rb*2)*TCQ_W)*8+s0],tab[TCQ_FT+((rb*2+1)*TCQ_W)*8+s0]); tab[TCQ_ZA+rb]=za; tab[TCQ_NZ+rb]=nz;
     }
 }
 static inline const float* tcq_ft(const float* tab,int rb,int set,int j){ return tab+TCQ_FT+(((rb*2+set)*TCQ_W)+j)*8; }
@@ -320,6 +355,68 @@ static inline void j2k_cands(float u,float lp,float et,const float* x,TcqCand& c
         }
         c.v[a][1]=0; c.j[a][1]=0; c.D[a][1]=u*u;
     }
+}
+
+// Zero tail (v0.64.3). Most of a segment at low rates is a run of small coefficients at its end, and the search
+// returns zeros for it. The vector searches cut that run short without changing the result:
+//   - the tail is the run of |u| < 0.5 at the end of the segment, entered two coefficients late and at a multiple of 8;
+//   - a lane is "pure" there when its neighbourhood is all zero. If a pure lane takes the zero of every tail
+//     coefficient, its cost is the cost at the entry plus the zero costs in the all-zero slot, added one by one in
+//     float exactly as the recursion would add them. These eight chains are computed (one add and one permutation
+//     per coefficient instead of the whole recursion step);
+//   - every other path through the tail has a non-zero level in it or starts in a lane that is not pure. Its cost
+//     is at least  cmin + sum(zs) + pmin  (cmin = cheapest lane at the entry, zs = cheapest zero of the coefficient
+//     in the all-zero slot, pmin = the least a non-zero level costs more than that, the dearer zeros of the two
+//     coefficients after it included), or  cimp + sum(zs) - d0 - d1  for a start in a lane that is not pure.
+// If the cheapest chain is below both bounds by more than the rounding of the additions, the recursion would end
+// in that chain: every survivor it could lose to costs more. The output is then zeros in the tail and the back
+// trace from the lane the chain started in. Otherwise the recursion simply continues. Float additions are
+// monotonic, so the comparison of the real numbers with a margin for the rounding decides the float comparisons
+// of the recursion. LXVOXEL_TCQ_TAILCHECK runs the full search next to every cut and compares.
+#if !defined(LXVOXEL_TCQ_TAIL_MIN)
+#define LXVOXEL_TCQ_TAIL_MIN 32   // shortest tail that is cut; a value above TCQ_MAXN turns the cut off
+#endif
+constexpr int TCQ_TAIL_MIN=LXVOXEL_TCQ_TAIL_MIN;
+constexpr uint8_t TCQ_EVEN_PARENT[8]={0,2,5,7,1,3,4,6};   // state before an even index (Table D.5)
+struct TcqTail { float z0[TCQ_MAXN+8], z1[TCQ_MAXN+8], lp[TCQ_MAXN+8]; double P=0, pmin=0, d0=0, d1=0; };
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+struct TcqTailStat { unsigned long long tried=0, cut=0, coef=0, total=0, bad=0;
+    ~TcqTailStat(){ std::fprintf(stderr,"TCQTAIL tried=%llu cut=%llu coefficients_cut=%llu of %llu mismatches=%llu\n",tried,cut,coef,total,bad); } };
+inline TcqTailStat& tcq_tail_stat(){ static TcqTailStat s; return s; }
+inline thread_local bool g_tcq_notail=false;
+#endif
+// first coefficient of the tail, or n if there is none worth cutting; r = first coefficient the recursion computes
+static inline int tcq_tail_from(const float* y,int n,int r){
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+    if(g_tcq_notail) return n;
+    tcq_tail_stat().total+=uint64_t(n-r);
+#endif
+    int k=n; while(k>0 && std::fabs(y[k-1])<0.5f) --k;
+    const int s=std::max(r,(k+9)&~7);
+    return n-s>=TCQ_TAIL_MIN?s:n;
+}
+// zero costs of the tail coefficients in the all-zero slot (same arithmetic as the recursion) and the bounds
+static inline void tcq_tail_pre(const float* y,int b,int n,const float* tab,const uint8_t* grp,const uint8_t* tmp,float lam,const float* price,TcqTail& t){
+    const int s0=tcq_slot(0); double P=0.0, pm=1.0e300, d1=0.0, d2=0.0;
+    if(price) for(int i=b;i<n;++i) t.lp[i-b]=lam*price[i]; else for(int i=b;i<n;++i) t.lp[i-b]=lam;   // as the recursion: lambda times the price, in float
+    for(int i=n-1;i>=b;--i){
+        const int rb=int(tmp[i])*Model::NG+int(grp[i]); const float u=y[i], u2=u*u, lp=t.lp[i-b];
+        t.z0[i-b]=tcq_fmadd(lp,tcq_ft(tab,rb,0,0)[s0],u2); t.z1[i-b]=tcq_fmadd(lp,tcq_ft(tab,rb,1,0)[s0],u2);
+        const double ld=double(lp), uu=double(u)*double(u), zs=ld*double(tab[TCQ_ZS+rb])+uu, a=1.0-std::fabs(double(u)), nz=a*a+ld*double(tab[TCQ_NZ+rb]);
+        pm=std::min(pm,nz-zs-d1-d2); P+=zs;
+        d2=d1; d1=ld*(double(tab[TCQ_ZS+rb])-double(tab[TCQ_ZA+rb]));
+    }
+    t.P=P; t.pmin=pm; t.d0=d1; t.d1=d2;
+}
+// cf: chain costs after the tail by state (pure lanes only, the others infinite); c0: lane costs at the entry by state;
+// pure: bit s = state s is pure. True: the search ends in the chain of state `st` (state after the tail).
+static inline bool tcq_tail_wins(const float* cf,const float* c0,unsigned pure,const TcqTail& t,int L,int& st){
+    st=0; for(int s=1;s<8;++s) st=cf[s]<cf[st]?s:st;
+    const double c=double(cf[st]); if(!(c<1.0e30)) return false;
+    double call=1.0e300, cimp=1.0e300;
+    for(int s=0;s<8;++s){ const double v=double(c0[s]); if(!(v<1.0e30)) continue; call=std::min(call,v); if(!((pure>>s)&1u)) cimp=std::min(cimp,v); }
+    const double B=call+t.P+t.pmin, marg=(std::max(B,c)+1.0)*double(L+16)*2.4e-7;   // 4 x the worst rounding of L float additions
+    return c+marg<B && c+marg<cimp+t.P-t.d0-t.d1;
 }
 
 // Entropy-constrained TCQ: Viterbi over the eight states minimising  e^2 + lambda * R,  R = exact code length of
@@ -383,6 +480,8 @@ struct TcqTrace {
     alignas(32) int32_t a1[N+1][8];      // word (as sA) of the level before coefficient i on the path of each lane
     alignas(32) float cost[N/8+2][8];    // path cost before every 8th coefficient
     uint8_t wb[N+8];                     // per lane: the odd branch won
+    int filled=0;                        // the forward trace of the last run is valid up to here (a cut tail ends it early)
+    TcqTail tail;
 };
 struct TcqIn { const float* y; const float* price; const float* eta; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; int n; __m256 xz[2]; };
 static inline __m256 tcq_fmadd8(__m256 a,__m256 b,__m256 c){
@@ -484,27 +583,44 @@ inline const TcqParents& tcq_parents(){ static const TcqParents p; return p; }
 // Slot of the next coefficient from s = sum of two magnitudes clamped to 16: one byte shuffle. The table holds
 // NNB-1-bucket for s <= 15; s >= 16 sets bit 7 of the index byte and gives slot 0 (the last bucket). The upper bytes
 // of the words (kind of the candidate) get bit 7 as well and give 0.
-inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& w,int start=0,const float* price=nullptr){
+// One run of the search (one segment of one channel). eta: see g_tcq_eta.
+struct TcqJob { const float* y; int n; int32_t* out; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; TcqTrace* w; int start; const float* price; const float* eta; };
+// The runs of a segment (its two channels) on the same rate table, one after the other. Stepping two runs
+// alternately in one loop was measured in v0.64.3 and is 3..5 % slower: the recursion is bound by throughput, not
+// by the length of its dependency chain.
+inline void tcq_quantize_jobs(const float* tab,const TcqJob* jobs,int nj){
     static_assert(Model::NNB==6 && Model::NT*Model::NG*2*TCQ_W<512,"slot table, packed rows");
-    TcqIn in{y,price,g_tcq_eta,grp,tmp,pos,lam,n,{}};
+    struct Run { TcqIn in; TcqTrace* w; int32_t* out; int n, r, stop; };
+    struct Reg { __m256 cost; __m256i a1, idx; };
+    __m256 xz[2];
     { const float* x=tab+TCQ_SGN;   // sign costs by 2*min(|index|,3) + negative; |index| = 0 costs nothing
-      for(int a=0;a<2;++a) in.xz[a]=_mm256_setr_ps(0.f,0.f,x[6*a],x[6*a+1],x[6*a+2],x[6*a+3],x[6*a+4],x[6*a+5]); }
+      for(int a=0;a<2;++a) xz[a]=_mm256_setr_ps(0.f,0.f,x[6*a],x[6*a+1],x[6*a+2],x[6*a+3],x[6*a+4],x[6*a+5]); }
     const float* const ft=tab+TCQ_FT;
     const __m256i PE=_mm256_setr_epi32(0,2,5,7,1,3,4,6), PO=_mm256_setr_epi32(1,3,4,6,0,2,5,7);
     const __m256i LUT=_mm256_broadcastsi128_si256(_mm_setr_epi8(5,4,3,3,2,2,2,2,1,1,1,1,1,1,1,1)), C=_mm256_set1_epi32(int(0x80808070u));
-    __m256 cost=_mm256_blend_ps(_mm256_set1_ps(std::numeric_limits<float>::infinity()),_mm256_setzero_ps(),1);
-    __m256i a1=_mm256_setzero_si256();
-    alignas(32) int32_t t[8];
-    for(int l=0;l<8;++l) t[l]=tcq_slot(0);
-    const int r=start>0?(start&~7):0;
-    if(r>0){
-        cost=_mm256_load_ps(w.cost[r>>3]); a1=_mm256_load_si256((const __m256i*)w.a1[r]);
-        if(r<n) for(int l=0;l<8;++l){ const int p=((w.wb[r-1]>>l)&1)?J2K_PO[l]:J2K_PE[l];
-            t[l]=tcq_slot(nb_bucket((pos[r]>0)*(w.a1[r][l]&255)+(pos[r]>1)*(w.a1[r-1][p]&255))); }
-    }
-    __m256i idx=_mm256_load_si256((const __m256i*)t);
-    for(int b=r;b<n && b<r+16;b+=8) tcq_stage1_all(w,in,b);
-    for(int i=r;i<n;++i){
+    const uint64_t* PW=tcq_parents().t;
+    // start of a run: fresh, or resumed from the trace of the run before
+    // Vector values go in and out of the lambdas by reference to a local Reg only: MinGW on Win64 does not align the
+    // hidden stack copies of 32 byte values that are passed or returned by value (GCC bug 54412).
+    const auto prepare=[&](const TcqJob& j,Run& q,Reg& g){
+        TcqTrace& w=*j.w; const int n=j.n; const uint8_t* const pos=j.pos;
+        q.in=TcqIn{j.y,j.price,j.eta,j.grp,j.tmp,j.pos,j.lam,n,{xz[0],xz[1]}}; q.w=j.w; q.out=j.out; q.n=n;
+        g.cost=_mm256_blend_ps(_mm256_set1_ps(std::numeric_limits<float>::infinity()),_mm256_setzero_ps(),1); g.a1=_mm256_setzero_si256();
+        alignas(32) int32_t t[8];
+        for(int l=0;l<8;++l) t[l]=tcq_slot(0);
+        const int r=j.start>0?(std::min(j.start,w.filled)&~7):0;
+        if(r>0){
+            g.cost=_mm256_load_ps(w.cost[r>>3]); g.a1=_mm256_load_si256((const __m256i*)w.a1[r]);
+            if(r<n) for(int l=0;l<8;++l){ const int p=((w.wb[r-1]>>l)&1)?J2K_PO[l]:J2K_PE[l];
+                t[l]=tcq_slot(nb_bucket((pos[r]>0)*(w.a1[r][l]&255)+(pos[r]>1)*(w.a1[r-1][p]&255))); }
+        }
+        g.idx=_mm256_load_si256((const __m256i*)t);
+        for(int b=r;b<n && b<r+16;b+=8) tcq_stage1_all(w,q.in,b);
+        q.r=r; q.stop=j.eta?n:tcq_tail_from(j.y,n,r);
+    };
+    // one coefficient of a run
+    const auto step=[&](Run& q,__m256& cost,__m256i& a1,__m256i& idx,const int i) __attribute__((always_inline)) {
+        TcqTrace& w=*q.w; const TcqIn& in=q.in; const int n=q.n;
         if((i&1)==0){
             const int b=(i&~7)+16;
             if(b<n) switch((i&7)>>1){
@@ -539,15 +655,58 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
         cost=_mm256_min_ps(B,A);
         idx=_mm256_blendv_epi8(ibE,ibO,wi); a1=_mm256_blendv_epi8(aEp,aOp,wi);
         w.wb[i]=uint8_t(_mm256_movemask_ps(wm));
+    };
+    const auto back=[&](Run& q,int m,unsigned st){   // levels of [0, m) on the path that ends in lane st before coefficient m
+        TcqTrace& w=*q.w; int32_t* const out=q.out; uint64_t s8=uint64_t(st)*8u;
+        for(int i=m-1;i>=0;--i){
+            const uint32_t word=uint32_t(w.a1[i+1][s8>>3]); const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;
+            out[i]=w.sV[((p8>>4)&1u)*2+(word>>8)][i]&-int32_t((word&255u)!=0u); s8=p8;
+        }
+    };
+    // the recursion stands before coefficient `stop`: try to cut the zero tail
+    const auto tail=[&](Run& q,const TcqJob& j,const Reg& g)->bool{
+        const __m256 cost=g.cost; const __m256i a1=g.a1, idx=g.idx;
+        TcqTrace& w=*q.w; const int n=q.n, stop=q.stop; int32_t* const out=q.out;
+        _mm256_store_si256((__m256i*)w.a1[stop],a1); _mm256_store_ps(w.cost[stop>>3],cost);
+        TcqTail& tl=w.tail; tcq_tail_pre(j.y,stop,n,tab,j.grp,j.tmp,j.lam,j.price,tl);
+        const __m256 pure=_mm256_castsi256_ps(_mm256_cmpeq_epi32(idx,_mm256_set1_epi32(tcq_slot(0))));
+        __m256 ct=_mm256_blendv_ps(_mm256_set1_ps(std::numeric_limits<float>::infinity()),cost,pure);
+        const int L=n-stop;
+        for(int t=0;t<L;++t) ct=_mm256_permutevar8x32_ps(_mm256_add_ps(ct,_mm256_blend_ps(_mm256_broadcast_ss(tl.z0+t),_mm256_broadcast_ss(tl.z1+t),0xCC)),PE);
+        alignas(32) float cf[8], c0[8]; _mm256_store_ps(cf,ct); _mm256_store_ps(c0,cost);
+        int st;
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+        ++tcq_tail_stat().tried;
+#endif
+        if(!tcq_tail_wins(cf,c0,unsigned(_mm256_movemask_ps(pure)),tl,L,st)) return false;
+        for(int t=L%7;t>0;--t) st=TCQ_EVEN_PARENT[st];   // the lane the chain started in (lane = state)
+        for(int i=stop;i<n;++i) out[i]=0;
+        back(q,stop,unsigned(st)); w.filled=stop;
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+        { std::unique_ptr<TcqTrace> chkp(new TcqTrace); int32_t ref[TCQ_MAXN]; TcqJob c=j; c.out=ref; c.w=chkp.get(); c.start=0;
+          g_tcq_notail=true; tcq_quantize_jobs(tab,&c,1); g_tcq_notail=false;
+          ++tcq_tail_stat().cut; tcq_tail_stat().coef+=uint64_t(L); if(std::memcmp(ref,out,sizeof(int32_t)*size_t(n))!=0){ ++tcq_tail_stat().bad; std::memcpy(out,ref,sizeof(int32_t)*size_t(n)); } }
+#endif
+        return true;
+    };
+    const auto finish=[&](Run& q,const Reg& g){
+        const __m256 cost=g.cost; const __m256i a1=g.a1;
+        TcqTrace& w=*q.w; const int n=q.n;
+        _mm256_store_si256((__m256i*)w.a1[n],a1); if((n&7)==0) _mm256_store_ps(w.cost[n>>3],cost);
+        alignas(32) float cf[8]; _mm256_store_ps(cf,cost);
+        unsigned st=0; for(unsigned s=1;s<8;++s) st=cf[s]<cf[st]?s:st;
+        back(q,n,st); w.filled=n;
+    };
+    for(int q=0;q<nj;++q){
+        Run A; Reg g; prepare(jobs[q],A,g); __m256 c=g.cost; __m256i a=g.a1, x=g.idx;
+        for(int i=A.r;i<A.stop;++i) step(A,c,a,x,i);
+        if(A.stop<A.n){ g.cost=c; g.a1=a; g.idx=x; if(tail(A,jobs[q],g)) continue; for(int i=A.stop;i<A.n;++i) step(A,c,a,x,i); }
+        g.cost=c; g.a1=a; finish(A,g);
     }
-    _mm256_store_si256((__m256i*)w.a1[n],a1); if((n&7)==0) _mm256_store_ps(w.cost[n>>3],cost);
-    alignas(32) float cf[8]; _mm256_store_ps(cf,cost);
-    unsigned st=0; for(unsigned s=1;s<8;++s) st=cf[s]<cf[st]?s:st;
-    const uint64_t* PW=tcq_parents().t; uint64_t s8=uint64_t(st)*8u;
-    for(int i=n-1;i>=0;--i){
-        const uint32_t word=uint32_t(w.a1[i+1][s8>>3]); const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;
-        out[i]=w.sV[((p8>>4)&1u)*2+(word>>8)][i]&-int32_t((word&255u)!=0u); s8=p8;
-    }
+}
+inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& w,int start=0,const float* price=nullptr){
+    const TcqJob j{y,n,out,grp,tmp,pos,lam,&w,start,price,g_tcq_eta};
+    tcq_quantize_jobs(tab,&j,1);
 }
 #elif (defined(__SSE4_1__) || defined(LXVOXEL_TCQ_NEON)) && !defined(LXVOXEL_TCQ_SCALAR)
 // Vector search with 4 lanes per vector (SSE4.1 or AArch64 NEON), same result as the scalar search bit for bit. The plan is the one of the
@@ -720,6 +879,8 @@ struct TcqTrace {
     alignas(16) int32_t a1[N+1][8];      // level word before coefficient i on the path of each lane
     alignas(16) float cost[N/8+2][8];    // path cost before every 8th coefficient
     uint8_t wb[N+8];                     // per lane: the odd branch won
+    int filled=0;                        // the forward trace of the last run is valid up to here (a cut tail ends it early)
+    TcqTail tail;
 };
 struct TcqIn { const float* y; const float* price; const float* eta; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; int n; };
 static inline q4::F tcq_tail4(q4::I m){   // bits of the escape tail: m >= NBIN ? 2*floor(log2(m-NBIN+1))+1 : 0
@@ -808,7 +969,7 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
     I aX=i_zero(), aY=i_zero();
     alignas(16) int32_t t[8];
     for(int l=0;l<8;++l) t[l]=tcq_slot(0);
-    const int r=start>0?(start&~7):0;
+    const int r=start>0?(std::min(start,w.filled)&~7):0;
     if(r>0){
         cX=f_load(w.cost[r>>3]); cY=f_load(w.cost[r>>3]+4); aX=i_load(w.a1[r]); aY=i_load(w.a1[r]+4);
         if(r<n) for(int l=0;l<8;++l){ const int p=((w.wb[r-1]>>l)&1)?Q4_PO[l]:Q4_PE[l];
@@ -816,7 +977,46 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
     }
     I sX=i_add(b_rep(i_sll(i_load(t),2)),OFS), sY=i_add(b_rep(i_sll(i_load(t+4),2)),OFS);
     for(int b=r;b<n && b<r+8;b+=4) tcq_stage1(w,in,xs,b);
-    for(int i=r;i<n;++i){
+    constexpr uint8_t SL[8]={0,1,4,5,2,3,6,7};   // lane of state s (and state of lane s)
+    const uint64_t* PW=tcq_parents().t;
+    const auto back=[&](int m,unsigned ln){   // levels of [0, m) on the path that ends in lane ln before coefficient m
+        uint64_t s8=uint64_t(ln)*8u;
+        for(int i=m-1;i>=0;--i){
+            const unsigned l=unsigned(s8>>3), odd=(unsigned(w.wb[i])>>l)&1u; const uint32_t word=uint32_t(w.a1[i+1][l]);
+            const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;                 // parent lane; lanes 4..7 use A1
+            out[i]=w.sV[((p8>>5)&1u)*2+odd][i]&-int32_t(word!=0u); s8=p8;
+        }
+    };
+    const int stop=in.eta?n:tcq_tail_from(y,n,r);
+    const I sPure=i_add(b_rep(i_sll(i_set1(tcq_slot(0)),2)),OFS);
+    for(int part=0;part<2;++part){
+    if(part){   // the recursion stands before coefficient `stop`: try to cut the zero tail
+        i_store(w.a1[stop],aX); i_store(w.a1[stop]+4,aY); f_store(w.cost[stop>>3],cX); f_store(w.cost[stop>>3]+4,cY);
+        TcqTail& tl=w.tail; tcq_tail_pre(y,stop,n,tab,grp,tmp,lam,price,tl);
+        const I pX=i_eq(sX,sPure), pY=i_eq(sY,sPure); const F inf=f_set1(INF);
+        F tX=f_sel(pX,cX,inf), tY=f_sel(pY,cY,inf);
+        const int L=n-stop;
+        for(int t=0;t<L;++t){ const F AX=f_add(tX,f_dup(tl.z0+t)), AY=f_add(tY,f_dup(tl.z1+t)); tX=f_zip_lo(AX,AY); tY=f_swap(f_zip_hi(AX,AY)); }
+        alignas(16) float lf[8], l0[8], cf[8], c0[8]; f_store(lf,tX); f_store(lf+4,tY); f_store(l0,cX); f_store(l0+4,cY);
+        const unsigned pl=unsigned(i_mask8(pX,pY)); unsigned pure=0;
+        for(int s=0;s<8;++s){ cf[s]=lf[SL[s]]; c0[s]=l0[SL[s]]; pure|=((pl>>SL[s])&1u)<<s; }
+        int st;
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+        ++tcq_tail_stat().tried;
+#endif
+        if(tcq_tail_wins(cf,c0,pure,tl,L,st)){
+            for(int t=L%7;t>0;--t) st=TCQ_EVEN_PARENT[st];   // the state the chain started in
+            for(int i=stop;i<n;++i) out[i]=0;
+            back(stop,unsigned(SL[st])); w.filled=stop;
+#if defined(LXVOXEL_TCQ_TAILCHECK)
+            { std::unique_ptr<TcqTrace> chkp(new TcqTrace); TcqTrace& chk=*chkp; int32_t ref[TCQ_MAXN]; g_tcq_notail=true; tcq_quantize(y,n,ref,tab,grp,tmp,pos,lam,chk,0,price); g_tcq_notail=false;
+              ++tcq_tail_stat().cut; tcq_tail_stat().coef+=uint64_t(L); if(std::memcmp(ref,out,sizeof(int32_t)*size_t(n))!=0){ ++tcq_tail_stat().bad; std::memcpy(out,ref,sizeof(int32_t)*size_t(n)); } }
+#endif
+            return;
+        }
+    }
+    const int i1=part?n:stop;
+    for(int i=part?stop:r;i<i1;++i){
         if((i&3)==0){
             if(i+8<n) tcq_stage1(w,in,xs,i+8);
             if((i&7)==0){ f_store(w.cost[i>>3],cX); f_store(w.cost[i>>3]+4,cY); }
@@ -849,21 +1049,25 @@ inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,cons
         aX=i_sel(dX,wO,wpX); aY=i_sel(dY,wO,wpY);
         w.wb[i]=uint8_t(i_mask8(dX,dY));
     }
+    if(stop==n) break;
+    }
     i_store(w.a1[n],aX); i_store(w.a1[n]+4,aY); if((n&7)==0){ f_store(w.cost[n>>3],cX); f_store(w.cost[n>>3]+4,cY); }
     alignas(16) float cf[8]; f_store(cf,cX); f_store(cf+4,cY);
-    constexpr uint8_t SL[8]={0,1,4,5,2,3,6,7};   // lane of state s; ties go to the lowest state as in the scalar search
-    unsigned ln=0; for(int s=1;s<8;++s) ln=cf[SL[s]]<cf[ln]?SL[s]:ln;
-    const uint64_t* PW=tcq_parents().t; uint64_t s8=uint64_t(ln)*8u;
-    for(int i=n-1;i>=0;--i){
-        const unsigned l=unsigned(s8>>3), odd=(unsigned(w.wb[i])>>l)&1u; const uint32_t word=uint32_t(w.a1[i+1][l]);
-        const uint64_t p8=(PW[w.wb[i]]>>s8)&0x38u;                 // parent lane; lanes 4..7 use A1
-        out[i]=w.sV[((p8>>5)&1u)*2+odd][i]&-int32_t(word!=0u); s8=p8;
-    }
+    unsigned ln=0; for(int s=1;s<8;++s) ln=cf[SL[s]]<cf[ln]?SL[s]:ln;   // ties go to the lowest state as in the scalar search
+    back(n,ln); w.filled=n;
 }
 #else
 struct TcqTrace : TcqTraceScalar {};
 inline void tcq_quantize(const float* y,int n,int32_t* out,const float* tab,const uint8_t* grp,const uint8_t* tmp,const uint8_t* pos,float lam,TcqTrace& tr,int start=0,const float* price=nullptr){
     (void)start; tcq_quantize_scalar(y,n,out,tab,grp,tmp,pos,lam,tr,price);
+}
+#endif
+#if !defined(__AVX2__) || defined(LXVOXEL_TCQ_SCALAR)
+// Builds without the AVX2 search: the runs one after the other.
+struct TcqJob { const float* y; int n; int32_t* out; const uint8_t* grp; const uint8_t* tmp; const uint8_t* pos; float lam; TcqTrace* w; int start; const float* price; const float* eta; };
+inline void tcq_quantize_jobs(const float* tab,const TcqJob* jobs,int nj){
+    for(int k=0;k<nj;++k){ const TcqJob& j=jobs[k]; const float* const keep=g_tcq_eta; g_tcq_eta=j.eta;
+        tcq_quantize(j.y,j.n,j.out,tab,j.grp,j.tmp,j.pos,j.lam,*j.w,j.start,j.price); g_tcq_eta=keep; }
 }
 #endif
 
@@ -889,8 +1093,12 @@ inline bool encode_tcq(Encoder& e,Model& md,int m,const int32_t* q,const uint8_t
     return true;
 }
 // T.801 D.4.1, full dequantisation with r = 0: the level of the index in the union quantiser of the state.
-inline void decode_tcq(Decoder& d,Model& md,int m,int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch,int& st){
+// The coder state is copied into a local for the tile: the stores to q (int32_t) could alias the uint32_t states
+// behind a reference, and the compiler would reload them after every coefficient.
+inline void decode_tcq(Decoder::Local& dl,Model& md,int m,int32_t* q,const uint8_t* grp,const uint8_t* tmp,int ch,int& st){
     const int N=1<<m;
+    struct Sync { Decoder::Local& o; Decoder::Local d; explicit Sync(Decoder::Local& r):o(r),d(r){} ~Sync(){ o=d; } } sync(dl);
+    Decoder::Local& d=sync.d;
     if(m>0){ Bit& zb=zero_ctx(md,m,tmp[0],grp[0],ch); const unsigned nz=d.get(zb.p0()); zb.update(nz);
         if(!nz){ std::memset(q,0,sizeof(int32_t)*size_t(N)); for(int i=0;i<N;++i) st=J2K_NEXT[st][0]; return; } }
     for(int i=0;i<N;++i){
@@ -1012,6 +1220,7 @@ template<class QArr>
         lx_tcq::Bit& f=md.esc[size_t(b-HF0)]; const unsigned bit=d.get(f.p0()); f.update(bit);
         g.esc_mask|=uint8_t(bit<<(b-HF0));
     }
+    lx_tcq::Decoder::Local dl=d.open();
     std::fill(qa.begin(),qa.begin()+g.k,0); std::fill(qb.begin(),qb.begin()+g.k,0);
     alignas(64) int16_t bins[KMAX]; alignas(64) uint8_t band[KMAX],grp[KMAX],tmp[KMAX];
     alignas(64) int32_t v[64];
@@ -1024,12 +1233,13 @@ template<class QArr>
             int tst=0;
             for(int p=0;p<n;){
                 const int m=next_m(n-p), N=1<<m;
-                lx_tcq::decode_tcq(d,md,m,v,grp+p,tmp+p,ch,tst);
+                lx_tcq::decode_tcq(dl,md,m,v,grp+p,tmp+p,ch,tst);
                 for(int t=0;t<N;++t) q[size_t(bins[p+t])]=v[t];
                 p+=N;
             }
         }
     }
+    d.close(dl);
     for(int ch=0;ch<2;++ch){
         const auto& q=ch?qb:qa;
         for(int i=0;i<g.k;++i) h.q[size_t(ch)][size_t(i)]=q[size_t(i)];

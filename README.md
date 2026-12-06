@@ -12,33 +12,37 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.64.1. The file format still changes between versions, and a
+It is still experimental. The current version is v0.64.3. The file format still changes between versions, and a
 decoder reads only the files of its own format version (older files are rejected).
 
 ## How it compares to Opus
 
-Hold set (40 songs), LX-VOXEL against Opus, measured with v0.54. I have not re-run the full table since. Each
-version up to v0.64 moved LX-VOXEL by less than half an LXP point at these rates, mostly upwards (see the
-[changelog](CHANGELOG.md)). Diff is LX minus Opus.
+Hold set (40 songs), LX-VOXEL v0.64.2 against Opus, both codecs measured in one run on 2026-12-06. The bitrates are
+matched per file, Opus VBR against LX-VOXEL FBR: the Opus rate is re-adjusted until its packets alone carry at least
+the nominal rate, and LX-VOXEL with `--exact-fbr` lands just below it (1 to 3 passes for the exact size, 2.5 on average). On every
+one of the 320 files LX-VOXEL has fewer bits than Opus. Diff is LX minus Opus.
 
 | kbit/s | Opus LXP | LX LXP | Diff | Opus Zimtohrli | LX Zimtohrli | Diff | Songs where LX wins (LXP / Zimtohrli) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 48 | 70.88 | 76.23 | **+5.35** | 4.488 | 4.599 | **+0.112** | 40 / 39 |
-| 64 | 76.71 | 81.73 | **+5.02** | 4.659 | 4.746 | **+0.088** | 40 / 40 |
-| 96 | 85.74 | 89.61 | **+3.88** | 4.835 | 4.893 | **+0.058** | 40 / 40 |
-| 128 | 91.01 | 93.90 | **+2.90** | 4.906 | 4.949 | **+0.043** | 39 / 40 |
-| 192 | 94.67 | 96.97 | **+2.30** | 4.957 | 4.986 | **+0.029** | 39 / 40 |
-| 256 | 96.18 | 98.73 | **+2.56** | 4.977 | 4.994 | **+0.016** | 40 / 40 |
+| 48 | 70.88 | 77.36 | **+6.48** | 4.488 | 4.625 | **+0.137** | 40 / 40 |
+| 64 | 76.71 | 82.60 | **+5.90** | 4.659 | 4.760 | **+0.101** | 40 / 40 |
+| 80 | 81.83 | 87.49 | **+5.66** | 4.768 | 4.852 | **+0.084** | 40 / 40 |
+| 96 | 85.74 | 89.32 | **+3.59** | 4.835 | 4.901 | **+0.065** | 39 / 40 |
+| 128 | 91.01 | 94.09 | **+3.08** | 4.906 | 4.951 | **+0.045** | 39 / 40 |
+| 160 | 93.55 | 95.78 | **+2.23** | 4.938 | 4.974 | **+0.036** | 39 / 40 |
+| 192 | 94.67 | 97.04 | **+2.38** | 4.957 | 4.985 | **+0.028** | 39 / 40 |
+| 256 | 96.18 | 98.81 | **+2.63** | 4.977 | 4.994 | **+0.016** | 39 / 40 |
 
 At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480 (measured
-with v0.48). The encoder runs at 53 to 73 times real time with AVX2 and at 42 to 51 times on CPUs that only have
-SSE4.1 (v0.64.1, exact-rate default, one thread, Core Ultra 7 270K Plus).
+with v0.48). The encoder runs at 130 to 210 times real time with AVX2 and at 117 to 163 times on CPUs that only
+have SSE4.1 (one pass, the default, v0.64.3; with `--exact-fbr` about a third to a half of that). The decoder runs at 370 to 1100
+times real time with AVX2 and at 360 to 940 times with SSE4.1 (v0.64.2, one thread, Core Ultra 7 270K Plus).
 
 A few things you should know about these numbers:
 
 - They come from 40 songs (20-second excerpts) that I kept aside and never tuned on. 24 other songs were used for tuning.
 - Opus is libopus through ffmpeg 8.1, VBR, complexity 10, 20 ms frames. I re-adjust its rate per file until the Opus
-  packets alone carry at least the nominal bitrate. LX-VOXEL is measured on the size of the whole `.vox` file, so if
+  packets alone carry at least the nominal bitrate. LX-VOXEL is measured on the size of the whole `.voxel` file, so if
   anything LX is the one that gets slightly fewer bits.
 - LXP is my own perceptual model (0–100). Zimtohrli is Google's perceptual metric (MOS 1–5). Both compare against the
   original, and tuning against metrics is not the same thing as sounding better.
@@ -74,19 +78,15 @@ does not go below 36 kbit/s stereo and has no low-rate speech tools; other xHE-A
 
 LX-VOXEL goes down to 16 kbit/s:
 
-- **16–21 kbit/s:** mono core plus parametric stereo (PS). Only the mid channel is coded, and a small parametric
+- **16–31 kbit/s:** mono core plus parametric stereo (PS). Only the mid channel is coded, and a small parametric
   stereo layer (about 1–2 kbit/s) adds the stereo image back: a smoothed level and correlation curve in 20 bands.
-- **22–31 kbit/s:** the encoder picks per song between mono + PS and the **hybrid**: real stereo below 2.1 kHz, where
-  it is cheap and carries a lot of the stage, and parametric stereo above (only 0.6–0.8 kbit/s, because PS skips the
-  bands the core already has). Wide songs get the hybrid. The width threshold is −8 dB side-to-mid energy at 22 kbit/s
-  and falls to −14 dB from 26 kbit/s, so at 28 kbit/s almost every stereo song gets the hybrid.
 - **From 32 kbit/s:** the normal stereo core.
 - **Under 16 kbit/s** the encoder refuses.
 
 Why not the stereo core below 32: at these rates I care more about artefacts than about the stage, and full stereo
-spends too many bits on the side channel. The hybrid keeps the stage where it matters most and leaves the rest to PS.
-You can force a mode with `--ps`, `--hybrid` (from 20 kbit/s), `--stereo` (from 25 kbit/s) or `--mono`. How the
-switch points were found is in the [changelog](CHANGELOG.md) (v0.59).
+spends too many bits on the side channel. You can force a mode with `--ps`, `--stereo` (from 25 kbit/s) or `--mono`.
+From v0.59 to v0.64.2 there was a third mode at 22–31 kbit/s, the hybrid (stereo core below 2.1 kHz, PS above);
+v0.64.3 removed it, see the [changelog](CHANGELOG.md).
 
 Up to 88 kbit/s the highs that the codec cannot afford to code are filled with noise that follows the original in
 level, in time (4 slots per block) and in stereo position (INF, since v0.63). That is most of what makes the low
@@ -107,8 +107,8 @@ rates sound the way they do.
   quantisation (Barnes–Wall, Dn, very large vectors), and a lot of what I learned there ended up in the trellis version.
 - **Entropy coding** uses rANS for the coefficients and an adaptive binary range coder for all the side information.
 - **Stereo** picks L/R or M/S per block (intensity stereo is in the format but off since v0.61: it measured worse).
-- **Extras:** per-band level correction and a noise fill that follows the original in level, time and stereo
-  position (INF, Intelligent Noise Fill; `EFX` in the code), a little TNS for sharp high-frequency hits, a
+- **Extras:** a band energy correction (BEC) and a noise fill that follows the original in level, time and stereo
+  position (INF, Intelligent Noise Fill), a little TNS for sharp high-frequency hits, a
   bit-free mirror of the 20–21 kHz band, and gap filling above 9.5 kHz at higher rates.
 
 The long version, including the file format, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -149,22 +149,25 @@ every decoder reads all of them.
 ## Using it
 
 ```
-lxvoxel-enc song.flac --kbps 96 -o song.vox
-lxvoxel-dec song.vox song.f32
+lxvoxel-enc song.flac --kbps 96 -o song.voxel
+lxvoxel-dec song.voxel song.f32
 ```
 
 - Input is FLAC (Windows only for now, through Media Foundation) or raw 48 kHz stereo float32 (`.f32`, interleaved).
   FLAC can have any sample rate from 8 to 384 kHz, mono or stereo. It is converted to 48 kHz stereo with LXSRC, my
   own resampler ([src/io/lxsrc](src/io/lxsrc)), which takes about 30 ms for a four-minute song.
-  FLAC tags and cover art are copied into the `.vox` file.
+  FLAC tags and cover art are copied into the `.voxel` file.
 - The decoder writes raw 48 kHz stereo float32. To listen to it:
   `ffmpeg -f f32le -ar 48000 -ac 2 -i song.f32 song.wav`
 - `--kbps` is the rate of the whole file, everything included, as a whole number from 16 up.
-- Stereo mode: `--ps` (mono core + parametric stereo), `--hybrid` (stereo below 2.1 kHz + PS above, from 20 kbit/s),
-  `--stereo` (the stereo core, default from 32, allowed from 25) or `--mono`. Without an option the encoder picks PS
-  or the hybrid below 32 kbit/s by itself. A mono song (left = right) gets the mono core automatically.
-- `--kbps` is hit from below: the file ends up within 0.3 % under the target. For that the encoder runs its
-  pass 1 to 3 times (53 to 73 times real time with AVX2). `--fbr` adds whole-track probes on top and is slower.
+- Stereo mode: `--ps` (mono core + parametric stereo; `--mono --ps` is the same), `--stereo` (the stereo core, default from 32, allowed from
+  25) or `--mono`. Without an option the encoder uses PS below 32 kbit/s. A mono song (left = right) gets the mono
+  core automatically.
+- `--kbps` is the target size. By default the encoder makes one pass and lands near it: within 2 to 4 % on
+  average, single songs up to 15 % below at high rates (music that does not need the bits) or 20 % above at
+  16 kbit/s.
+- `--exact-fbr` repeats the pass (1 to 3 times, 2.5 on average) until the file is within 0.3 % of the target, nearly
+  always just below (in 10 of 320 test encodes up to 0.04 % above). It takes about 2.5 times as long.
 - `--verify` decodes the finished file once more and checks it against the encoder's own decode.
 
 ## Status and known issues

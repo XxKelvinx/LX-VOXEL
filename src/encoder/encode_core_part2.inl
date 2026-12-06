@@ -353,7 +353,7 @@
             (void)moved; (void)xsum;
         }
     }
-    // v0.54: adaptive side information (ext/sidecoder.hpp, header flags 0x0200 and 0x0400) in every .vox. Models and
+    // v0.54: adaptive side information (ext/sidecoder.hpp, header flags 0x0200 and 0x0400) in every .voxel. Models and
     // predictors run over the whole file. Without an output file (recon only) the rate model keeps the side-bit
     // estimates of the older raw syntax, as before.
     if(vox){ vox->set_side_ac(); vox->set_side_steps(); }
@@ -621,7 +621,7 @@
     alignas(64) std::array<int32_t,K_LONG> qA{},qB{};
 
     // Step codes: median-2D prediction, low byte. Without an output file they go through these rANS models (rate
-    // estimate); a .vox carries them in the adaptive side stream (v0.54, flag 0x0400).
+    // estimate); a .voxel carries them in the adaptive side stream (v0.54, flag 0x0400).
     lx_rans4_fast::Model<256> scale_lo_model, lr_scale_model;
     {std::array<uint32_t,256> h{};h.fill(1);scale_lo_model.build_encoder_only(h);lr_scale_model.build_encoder_only(h);}
     std::array<uint64_t,256> scale_hist_mem{}, lr_scale_hist_mem{};
@@ -665,7 +665,8 @@
     std::unique_ptr<lx_tcq::TcqTrace[]> tcq_tr(new lx_tcq::TcqTrace[4]);   // [0]/[3] LF ch0/ch1, [1]/[2] HF ch0/ch1
     std::unique_ptr<TcqHfCache[]> tcq_hf(new TcqHfCache[2]);
     lx_side::State side_state;
-    if(vox) vox->stream_begin(uint32_t(plan.size()));   // v0.55: in-process EFX decode runs alongside
+    { lx_inf::Control& xc=lx_inf::control(); if(xc.qfeed_on) xc.qfeed.assign(plan.size(),lx_inf::Control::QFrame{}); }
+    if(vox) vox->stream_begin(uint32_t(plan.size()));   // v0.55: in-process INF decode runs alongside
     for(size_t sf=0;sf<nsf;++sf){
         const size_t beg=sf*MODEL_SUPERFRAME,end=std::min(plan.size(),beg+MODEL_SUPERFRAME);
         // Normative step grid: round the FEAR/FBR step code to the nearest
@@ -890,19 +891,19 @@
                 }
                 lx_tcq::TcqTrace& t0=tcq_tr[hf?1:0]; lx_tcq::TcqTrace& t1=tcq_tr[hf?2:3];
                 {
-                    const auto solve=[&](Ch& c,lx_tcq::TcqTrace& trace){
+                    // Both channels go to the search as one call: the vector search steps the two runs alternately.
+                    lx_tcq::TcqJob jobs[2]; int nj=0;
+                    const auto add=[&](Ch& c,lx_tcq::TcqTrace& trace){
                         if(c.n<=0) return;
                         if(c.dead && (fear_tcq_mode==0 || fear_tcq_mode==6)){   // dead bands present: trellis with the penalty
                             if(!fear_tcq_mode) for(int t=0;t<c.n;++t) c.price[t]=1.f;
-                            lx_tcq::g_tcq_eta=c.pen;
-                            lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,0,c.price);
-                            lx_tcq::g_tcq_eta=nullptr;
+                            jobs[nj++]=lx_tcq::TcqJob{c.y,c.n,c.v,c.g,c.t,c.p,lam,&trace,0,c.price,c.pen};
                             return;
                         }
-                        if(!fear_tcq_mode) lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start);
-                        else lx_tcq::tcq_quantize(c.y,c.n,c.v,tcq_tab.data(),c.g,c.t,c.p,lam,trace,c.start,c.price);   // mode 6: per-coefficient rate price
+                        jobs[nj++]=lx_tcq::TcqJob{c.y,c.n,c.v,c.g,c.t,c.p,lam,&trace,c.start,fear_tcq_mode?c.price:nullptr,nullptr};   // mode 6: per-coefficient rate price
                     };
-                    solve(cs[0],t0); solve(cs[1],t1);
+                    add(cs[0],t0); add(cs[1],t1);
+                    lx_tcq::tcq_quantize_jobs(tcq_tab.data(),jobs,nj);
                 }
                 for(int ch=0;ch<2;++ch){ int32_t* q=ch?qB.data():qA.data(); const Ch& c=cs[ch]; for(int t=0;t<c.n;++t) q[c.bins[t]]=c.v[t]; }
             };
@@ -1706,6 +1707,7 @@
                 std::fill(qA.begin()+int(fr.coded_bins),qA.begin()+int(fr.k),0); std::fill(qB.begin()+int(fr.coded_bins),qB.begin()+int(fr.k),0);
                 if(!lx_tile::encode_frame(tile_enc,tile_model,tile_hist,tile_geom,qA,qB))
                     throw std::runtime_error("TCQ coordinate is off its trellis grid");
+                { lx_inf::Control& xc=lx_inf::control(); if(xc.qfeed_on && fi<xc.qfeed.size()) xc.qfeed[fi].set(qA.data(),qB.data(),int(fr.k)); }
                 ++tile_frames;
             }
             const size_t nib=size_t(ERB_BANDS-int(is_start[fi]));

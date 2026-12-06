@@ -27,9 +27,14 @@ Version history and per-version effects: [CHANGELOG.md](../CHANGELOG.md).
 
 ### LX-VOXEL
 
-- The rate counts the whole `.vox` file: header, side information and the EFX trailer.
-- The encoder hits the nominal rate from below. In the comparison LX-VOXEL therefore has 0.2 to 1.2 kbit/s less
-  than Opus at each step (for example 47.96 against 48.18 kbit/s at 48, 255.70 against 256.71 at 256).
+- The rate counts the whole `.voxel` file: header, side information and the INF trailer.
+- The encoder runs with `--exact-fbr` (the default mode up to v0.64.1): the FBR allocation over the whole file,
+  then the coding pass is repeated with only the common scale moved until the size fits (v0.64.2 run: 3 files with
+  1 pass, 155 files with 2 passes, 162 files with 3 passes, 2.5 on average). The one-pass default of v0.64.2 is not
+  used for the tables, because it does not hit the size exactly.
+- It aims at the nominal rate from below. In the v0.64.2 run LX-VOXEL has fewer bits than Opus on every one of the
+  320 files, by 0.02 to 2.83 kbit/s (on average 47.95 against 48.18 kbit/s at 48 and 255.63 against 256.71 at 256).
+  10 of the 320 files are above the nominal rate, by at most 0.04 %.
 - The decoder runs without any experimental switches.
 
 ### Metrics
@@ -50,40 +55,32 @@ about a single song need several time-shifted versions of it.
 
 ## Main result: hold set against Opus
 
-Version: **v0.54** (`bench/results/verify_v054.txt`). v0.54 is the most recent version with hold measurements up to
-256 kbit/s. It was measured at 48, 64, 96, 128, 192 and 256 kbit/s. The rows for **80 and 160 kbit/s are from
-v0.52** (`bench/results/v052_hold.csv`), the last version measured at all eight rates. v0.54 scored higher than
-v0.52 in LXP at every rate where both were measured and equal or higher in Zimtohrli, so these two rows probably
-understate the current state.
+Version: **v0.64.2**, measured on 2026-12-06 (`bench/results/hold_v0642.csv`, script `bench/forschung/hold_v0641.py`).
+Both codecs were scored in the same run: LX-VOXEL was encoded and decoded fresh, Opus was decoded from the stored
+rate-matched files. The Opus scores reproduce the earlier runs to the last digit.
 
 Diff = LX-VOXEL minus Opus, ± standard error over 40 songs. "Songs better" = songs where LX-VOXEL scores higher
 (LXP / Zimtohrli), out of 40.
 
 | kbit/s | Opus LXP | LX LXP | LXP diff | Opus MOS | LX MOS | MOS diff | Songs better (LXP / MOS) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 48 | 70.88 | 76.23 | +5.35 ± 0.22 | 4.488 | 4.599 | +0.112 ± 0.011 | 40 / 39 |
-| 64 | 76.71 | 81.73 | +5.02 ± 0.18 | 4.659 | 4.746 | +0.088 ± 0.006 | 40 / 40 |
-| 80 (v0.52) | 81.83 | 85.92 | +4.09 ± 0.19 | 4.768 | 4.837 | +0.070 ± 0.005 | 40 / 40 |
-| 96 | 85.74 | 89.61 | +3.88 ± 0.23 | 4.835 | 4.893 | +0.058 ± 0.004 | 40 / 40 |
-| 128 | 91.01 | 93.90 | +2.90 ± 0.22 | 4.906 | 4.949 | +0.043 ± 0.002 | 39 / 40 |
-| 160 (v0.52) | 93.55 | 95.63 | +2.08 ± 0.19 | 4.938 | 4.975 | +0.036 ± 0.001 | 38 / 40 |
-| 192 | 94.67 | 96.97 | +2.30 ± 0.21 | 4.957 | 4.986 | +0.029 ± 0.001 | 39 / 40 |
-| 256 | 96.18 | 98.73 | +2.56 ± 0.14 | 4.977 | 4.994 | +0.016 ± 0.001 | 40 / 40 |
+| 48 | 70.88 | 77.36 | +6.48 ± 0.22 | 4.488 | 4.625 | +0.137 ± 0.011 | 40 / 40 |
+| 64 | 76.71 | 82.60 | +5.90 ± 0.21 | 4.659 | 4.760 | +0.101 ± 0.007 | 40 / 40 |
+| 80 | 81.83 | 87.49 | +5.66 ± 0.20 | 4.768 | 4.852 | +0.084 ± 0.005 | 40 / 40 |
+| 96 | 85.74 | 89.32 | +3.59 ± 0.29 | 4.835 | 4.901 | +0.065 ± 0.004 | 39 / 40 |
+| 128 | 91.01 | 94.09 | +3.08 ± 0.23 | 4.906 | 4.951 | +0.045 ± 0.002 | 39 / 40 |
+| 160 | 93.55 | 95.78 | +2.23 ± 0.19 | 4.938 | 4.974 | +0.036 ± 0.001 | 39 / 40 |
+| 192 | 94.67 | 97.04 | +2.38 ± 0.20 | 4.957 | 4.985 | +0.028 ± 0.001 | 39 / 40 |
+| 256 | 96.18 | 98.81 | +2.63 ± 0.13 | 4.977 | 4.994 | +0.016 ± 0.001 | 39 / 40 |
 
-Worst single song (LXP diff) for v0.54: +2.81 / +3.29 / +1.14 / −0.14 / −0.20 / +0.09 at 48 / 64 / 96 / 128 / 192 /
-256 kbit/s.
+Worst single song (LXP diff): +3.50 / +3.52 / +2.92 / −0.18 / −0.01 / −0.66 / −0.47 / −0.01 at 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s.
 
-**Current version (v0.56).** v0.55 and v0.56 changed encoder speed and decoder robustness, not the coding tools. The
-v0.56 build was measured on the hold set at 48–128 kbit/s (`bench/results/verify_v056x.txt`, `v056x_hold.csv`):
-
-| kbit/s | LX LXP | LXP diff vs Opus | LX MOS | MOS diff vs Opus | Songs better (LXP / MOS) |
-|---:|---:|---:|---:|---:|---:|
-| 48 | 76.24 | +5.36 ± 0.22 | 4.601 | +0.113 ± 0.011 | 40 / 39 |
-| 64 | 81.72 | +5.02 ± 0.18 | 4.746 | +0.088 ± 0.006 | 40 / 40 |
-| 96 | 89.59 | +3.86 ± 0.23 | 4.893 | +0.058 ± 0.004 | 40 / 40 |
-| 128 | 93.91 | +2.91 ± 0.22 | 4.949 | +0.043 ± 0.002 | 39 / 40 |
-
-Against v0.55 the difference is +0.00 / −0.00 / −0.00 / −0.01 LXP and 0 MOS.
+**Earlier versions.** v0.54 was the last version before this one with a full hold run: LXP diff +5.35 / +5.02 /
++3.88 / +2.90 / +2.30 / +2.56 and MOS diff +0.112 / +0.088 / +0.058 / +0.043 / +0.029 / +0.016 at 48 / 64 / 96 / 128 /
+192 / 256 kbit/s (80 and 160 were last measured with v0.52: +4.09 / +2.08 LXP, +0.070 / +0.036 MOS). Against that,
+v0.64.2 is higher in LXP at every rate except 96 kbit/s (+3.59 against +3.88); in MOS it is higher up to 128 kbit/s
+and within 0.001 of the old values from 160. The per-version steps are in the
+[changelog](../CHANGELOG.md).
 
 ## High rates: against ULX-VOXEL
 
@@ -161,6 +158,79 @@ The whole-song set is small (six songs). Other kinds of intro, such as speech or
 
 ## Speed
 
+### v0.64.3
+
+Encoder, one pass, one thread pinned to a performance core, 240 s of music (12 hold songs), times real time. The
+files are byte for byte those of v0.64.2, except at 24 kbit/s, where v0.64.2 chose the hybrid for most songs.
+
+| kbit/s | AVX2 v0.64.2 | AVX2 v0.64.3 | SSE4.1 v0.64.2 | SSE4.1 v0.64.3 |
+|---:|---:|---:|---:|---:|
+| 16 | 203 | 210 | 155 | 163 |
+| 24 | 147 | 205 | | |
+| 32 | 179 | 190 | 135 | 148 |
+| 48 | 155 | 170 | | |
+| 64 | 148 | 164 | 119 | 128 |
+| 96 | 146 | 166 | 119 | 136 |
+| 128 | 129 | 152 | | |
+| 160 | 123 | 145 | 107 | 124 |
+| 256 | 108 | 138 | 96 | 117 |
+| 320 | 102 | 130 | | |
+
+Where the gain comes from: the analysis decode no longer runs the entropy decoder (+4 % at 16 kbit/s to +25 % at
+256), and the trellis search cuts zero tails (-21 % search time at 16 kbit/s, -18 % at 32, -8 % at 64). The decoder
+is unchanged.
+
+### v0.64.2
+
+Intel Core Ultra 7 270K Plus, one thread pinned to a performance core, times real time.
+
+Encoder, 6 hold songs of 20 s:
+
+| kbit/s | AVX2, one pass (default) | AVX2, `--exact-fbr` | SSE4.1, one pass | SSE4.1, `--exact-fbr` |
+|---:|---:|---:|---:|---:|
+| 16 | 185 | 57 | 145 | 45 |
+| 32 | 164 | 77 | 130 | 59 |
+| 64 | 143 | 62 | 115 | 49 |
+| 96 | 140 | 54 | 114 | 43 |
+| 160 | 123 | 55 | 101 | 44 |
+| 256 | 108 | 59 | 92 | 46 |
+
+Decoder, 240 s of music, output discarded:
+
+| kbit/s | AVX2 | SSE4.1 |
+|---:|---:|---:|
+| 16 | 536 | 495 |
+| 24 | 485 | 452 |
+| 32 | 1108 | 942 |
+| 48 | 844 | 752 |
+| 64 | 782 | 697 |
+| 96 | 633 | 573 |
+| 128 | 547 | 510 |
+| 160 | 488 | 460 |
+| 256 | 398 | 382 |
+| 320 | 370 | 359 |
+
+- 16 and 24 kbit/s are slower than 32 because of the parametric stereo upmix (about 70 % of the decoding time there).
+- v0.64.1 decoded at 846 / 605 / 388 (AVX2) and 554 / 535 / 370 (SSE4.1) times real time at 32 / 96 / 256 kbit/s.
+- Timing noise is about 2 %.
+
+One pass against the target, 40 hold songs (deviation of the file size in %):
+
+| kbit/s | Mean | Median | Lowest | Highest | Mean absolute |
+|---:|---:|---:|---:|---:|---:|
+| 16 | +4.08 | +5.20 | -8.29 | +19.57 | 5.71 |
+| 24 | +1.36 | +1.05 | -8.43 | +8.30 | 3.22 |
+| 32 | +1.54 | +1.35 | -8.56 | +15.55 | 3.61 |
+| 48 | +0.15 | -0.18 | -7.08 | +9.11 | 2.65 |
+| 64 | -0.32 | -0.17 | -4.79 | +5.28 | 1.97 |
+| 96 | -1.07 | -0.70 | -8.49 | +3.85 | 2.20 |
+| 128 | -1.48 | -0.49 | -11.22 | +2.43 | 2.80 |
+| 160 | -2.42 | -1.28 | -12.13 | +1.62 | 3.07 |
+| 256 | -1.89 | -0.71 | -14.98 | +1.48 | 2.25 |
+| 320 | -0.96 | -0.23 | -12.85 | +2.61 | 1.77 |
+
+### v0.55 (older measurement)
+
 Measured on an Intel Core Ultra 7 270K Plus with the AVX2 build of v0.55, six whole songs, one after another
 (`bench/tempo_vs_opus.py`, `bench/speed_check.py`). Times are wall-clock, best of several runs.
 
@@ -169,15 +239,14 @@ Measured on an Intel Core Ultra 7 270K Plus with the AVX2 build of v0.55, six wh
 | Opus via ffmpeg (complexity 10) | about 191× |
 | LX-VOXEL, single pass, 2 threads | about 189× (CPU time 140×) |
 | LX-VOXEL, single pass, 1 thread | about 129× |
-| LX-VOXEL, exact rate (default), 48 / 96 / 128 kbit/s | 66.6 / 77.5 / 68.3× |
+| LX-VOXEL, exact rate (the default then), 48 / 96 / 128 kbit/s | 66.6 / 77.5 / 68.3× |
 
-- **Exact rate** is what the release encoder always does: it repeats the pass until the whole file lands in
+- **Exact rate** is what the release encoder always did up to v0.64.1 (now `--exact-fbr`): it repeats the pass until the whole file lands in
   [nominal − 0.3 %, nominal]. With v0.55 this takes 2.3–2.7 passes on average. Before v0.55 it took 2.7–3.3 passes and
   ran at 24.8 / 30.6 / 27.7× realtime.
-- **Single pass** (`LX_EXACT_RATE=0`) exists only in the research build. Its first pass starts from a calibrated
+- **Single pass** (`LX_EXACT_RATE=0`) existed only in the research build at that time. Its first pass starts from a calibrated
   offset per rate and lands within ±0.4 % of the nominal rate on average (single songs ±3 %).
 - Both thread counts produce bit-identical files.
-- Decoder speed has not been measured.
 
 ## Below 48 kbit/s
 
@@ -308,7 +377,19 @@ Hold set (40 songs), 128 everywhere (`LX_OVL=0`) against the release overlap:
 48 / 96 / 160 kbit/s. Synthetic attacks after silence at 64 kbit/s, error in the 15 ms before the attack relative to
 the attack level: LX -56.7 dB, with 384-blocks -57.6 dB, Opus -49.0 dB. No pre-echo audible in LX.
 
-### v0.59: hybrid and automatic choice
+### v0.64.3: hybrid removed
+
+10 hold songs, old automatic choice (hybrid on the wide songs) against mono + PS for every song, and the stereo
+core, LXP / Zimtohrli MOS (`bench/results/hybrid_raus_v0643.json`):
+
+| kbit/s | v0.64.2 automatic (songs with hybrid) | v0.64.3 mono + PS | stereo core (`--stereo`) |
+|---:|---:|---:|---:|
+| 22 | 57.07 / 3.578 (2 of 10) | 56.60 / 3.556 | |
+| 24 | 58.79 / 3.663 (6) | 57.10 / 3.608 | |
+| 28 | 60.43 / 3.855 (7) | 57.87 / 3.740 | 65.39 / 4.000 |
+| 31 | 61.33 / 3.949 (7) | 58.43 / 3.800 | 66.89 / 4.121 |
+
+### v0.59: hybrid and automatic choice (removed in v0.64.3)
 
 Hold set (40 songs), mono + PS against the hybrid on every song (LXP / Zimtohrli MOS, songs where the hybrid is ahead):
 

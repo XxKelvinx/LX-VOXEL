@@ -661,22 +661,22 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
 
         // research port of TNS v2 (unified v2, out-of-band side file LX_TNS_SIDE): frequency-domain LPC over the
         // HF region applied to the spectrum before analysis/quantisation; the decoder applies the inverse IIR.
-        if(lx_efx::control().capture && lx_efx::control().top100>0){   // v0.51: level above the coded range against its mirror image below
-            lx_efx::Control& xc=lx_efx::control(); const int cb=int(fr.coded_bins), n=lx_efx::top_bin(int(fr.k),xc.top100)-cb;
+        if(lx_inf::control().capture && lx_inf::control().top100>0){   // v0.51: level above the coded range against its mirror image below
+            lx_inf::Control& xc=lx_inf::control(); const int cb=int(fr.coded_bins), n=lx_inf::top_bin(int(fr.k),xc.top100)-cb;
             if(n>0 && cb-n>=0){ const float* a=cL.data()+coff; const float* b=cR.data()+coff; double eh=0.0,es=0.0;
                 for(int j=0;j<n;++j){ eh+=double(a[cb+j])*a[cb+j]+double(b[cb+j])*b[cb+j]; es+=double(a[cb-1-j])*a[cb-1-j]+double(b[cb-1-j])*b[cb-1-j];
                     if(j==n/2-1 || j==n-1){ const int h=(j==n-1)?1:0; xc.topHi[h]+=eh; xc.topSrc[h]+=es; eh=0.0; es=0.0; } } } }
         bool tns_on_frame=false;
         lx_tns::P2 tns_frame{};
-        if(lx_tns::lo_band()<ERB_BANDS && lx_tns::v2() && lx_efx::control().capture){
+        if(lx_tns::lo_band()<ERB_BANDS && lx_tns::v2() && lx_inf::control().capture){
             const auto& tedge=edges_for(fr.block);
             lx_tns::blockK()=int(fr.k); lx_tns::frame_novelty()=frame_nov; lx_tns::frame_periodicity()=frame_per;
             const auto P2=lx_tns::analyse_v2(cL.data()+coff,cR.data()+coff,tedge,lx_tns::lo_band(),int(fr.coded_bins),lx_tns::order_for(int(fr.k)));
             tns_frame=P2; tns_on_frame=((P2.mode[0]|P2.mode[1]|P2.mode[2]|P2.mode[3])&15)!=0;
         }
         float*l=cL.data()+coff,*r=cR.data()+coff;
-        {   // EFX pass 2 needs the original L/R MDCT spectra of every frame
-            lx_efx::Control& xc=lx_efx::control(); if(xc.capture){ xc.origL.emplace_back(l,l+fr.k); xc.origR.emplace_back(r,r+fr.k); lx_tns::captured().push_back(tns_frame); }
+        {   // INF pass 2 needs the original L/R MDCT spectra of every frame
+            lx_inf::Control& xc=lx_inf::control(); if(xc.capture){ xc.origL.emplace_back(l,l+fr.k); xc.origR.emplace_back(r,r+fr.k); lx_tns::captured().push_back(tns_frame); }
         }
         std::array<float,ERB_BANDS> enL{},enR{},cross{},l1LR{},l1MS{},slL{},slR{},nvL{},nvR{},rawL{},rawR{},imL{},imR{},maskERB{},relMaskERB{};
         std::array<float,ERB_BANDS> fear4_pressure{}, fear4_tonal{};
@@ -1025,14 +1025,14 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
                 if(stationary){ lng[i]=1; ++n_long; }
             }
             if(n_long){
-                lx_efx::Control& xc=lx_efx::control();
+                lx_inf::Control& xc=lx_inf::control();
                 std::vector<size_t> work; work.reserve(2*n_long);
                 for(size_t i=0;i<plan.size();++i){
                     const int ohl=(i>0 && lng[i-1])?OHL:OVL/2, ohr=lng[i]?OHL:OVL/2;
                     plan[i].ohl=uint16_t(ohl); plan[i].ohr=uint16_t(ohr);
                     if(ohl!=OVL/2 || ohr!=OVL/2) work.push_back(i);
                 }
-                // v0.55: every frame is independent here (own coefficients, own TNS/EFX slot; the TNS frame state is
+                // v0.55: every frame is independent here (own coefficients, own TNS/INF slot; the TNS frame state is
                 // thread_local), so the list is split in two halves, the second on a helper thread with its own MDCT.
                 const auto redo=[&](DCT4Ortho<1024>& d,size_t w0,size_t w1){
                     std::vector<float> bufL(size_t(K_LONG)+2u*size_t(OHL)),bufR(bufL.size());
@@ -2247,7 +2247,7 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
         }
     }
     {
-        if(lxvoxel_profile::mono() || lxvoxel_profile::hybrid()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
+        if(lxvoxel_profile::mono()) for(auto& m:modes) m=uint8_t(StereoMode::MS);   // v0.57 mono core: M/S only
     }
 
 

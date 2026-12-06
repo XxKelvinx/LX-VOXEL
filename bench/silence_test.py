@@ -51,10 +51,10 @@ def one(job):
     b, name, r = job
     d = os.path.join(d0, name)
     base = os.path.join(tmp, f"{os.path.basename(b)}_{name}_{r}")
-    p = subprocess.run([os.path.join(WORK, b, "lxvoxel-enc.exe"), os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".vox"], capture_output=True, text=True, timeout=900)
+    p = subprocess.run([os.path.join(WORK, b, "lxvoxel-enc.exe"), os.path.join(d, "ref.f32"), "--kbps", str(r), "-", base + ".voxel"], capture_output=True, text=True, timeout=900)
     if p.returncode != 0:
         return None
-    p = subprocess.run([os.path.join(WORK, b, "lxvoxel-dec.exe"), base + ".vox", base + ".f32"], capture_output=True, text=True, timeout=900)
+    p = subprocess.run([os.path.join(WORK, b, "lxvoxel-dec.exe"), base + ".voxel", base + ".f32"], capture_output=True, text=True, timeout=900)
     if p.returncode != 0:
         return None
     ref = np.fromfile(os.path.join(d, "ref.f32"), np.float32).reshape(-1, 2).astype(np.float64)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.64.1 LANGUAGES C CXX)
+project(LX_VOXEL VERSION 0.64.3 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -172,7 +172,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_options(lxvoxel-enc PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 lxvoxel_apply_portable_optimizations(lxvoxel-enc)
-# The encoder decodes its own core stream for EFX analysis; decode_stream keeps large arrays on the stack.
+# The encoder decodes its own core stream for INF analysis; decode_stream keeps large arrays on the stack.
 # Windows gives a thread 1 MiB by default, so both command-line tools reserve 256 MiB (virtual, not committed).
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_options(lxvoxel-enc PRIVATE -Wl,--stack,268435456)

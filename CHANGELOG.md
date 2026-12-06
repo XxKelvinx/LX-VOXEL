@@ -4,6 +4,106 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64.3 (2026-12-06)
+
+- **The hybrid stereo mode is removed.** From v0.59 to v0.64.2 wide songs at 22 to 31 kbit/s got a stereo core
+  below 2.1 kHz with parametric stereo above it. Below 32 kbit/s the encoder now codes the mono core with plain
+  parametric stereo for every song. `--hybrid` is refused with a message; `--ps`, `--stereo` (from 25 kbit/s) and
+  `--mono` are unchanged. The decoder refuses hybrid files (PS payload version 2) with a message that names the
+  versions; the bitstream minor stays 47, because every other file is unchanged (16 to 21 kbit/s and from 32 the
+  encoder writes the same files as before).
+  - What it costs, 10 hold songs, old automatic choice -> mono + PS, LXP / MOS (songs that had the hybrid):
+    22 kbit/s 57.07 / 3.578 -> 56.60 / 3.556 (2 of 10), 24 58.79 / 3.663 -> 57.10 / 3.608 (6), 28 60.43 / 3.855 ->
+    57.87 / 3.740 (7), 31 61.33 / 3.949 -> 58.43 / 3.800 (7). The stereo core (`--stereo`) on the same songs:
+    28 kbit/s 65.39 / 4.000, 31 66.89 / 4.121. The default below 32 stays PS (listening decision of v0.58).
+  - The encoder is 39 % faster at 24 kbit/s as a side effect (one channel instead of two).
+- **Faster encoder, same files.** One pass, one thread, 240 s of music, times real time, v0.64.2 -> v0.64.3:
+  AVX2 16 kbit/s 203 -> 210, 32 179 -> 190, 48 155 -> 170, 64 148 -> 164, 96 146 -> 166, 128 129 -> 152,
+  160 123 -> 145, 256 108 -> 138, 320 102 -> 130; SSE4.1 16 kbit/s 155 -> 163, 32 135 -> 148, 64 119 -> 128,
+  96 119 -> 136, 160 107 -> 124, 256 96 -> 117. The files of one pass are byte for byte those of v0.64.2
+  (240 files compared on the final code: 16 to 320 kbit/s, AVX2 and SSE4.1, 1 and 2 threads).
+  - The encoder decodes its own stream once to measure the noise fill (INF analysis). That decode read the
+    coefficients back through the entropy decoder. It now gets them from the encoder directly; at 256 kbit/s the
+    entropy decode alone was an eighth of the encode time.
+  - Trellis search: when the rest of a segment is below half a step (the usual case in the highs at low rates and
+    above the cut-off at high rates), the search stops and proves that the all-zero tail wins. The proof compares
+    the exact cost of the zero paths, computed with the same float operations as the full search, against a lower
+    bound for every other path; if it does not hold, the search runs on as before. A check build compared about
+    170,000 cut segments (AVX2) and 90,000 (SSE4.1 and NEON source) with the full search: no difference. Share of
+    coefficients skipped: 58 % at 16 and 24 kbit/s, 39 % at 32, 19 % at 48, 13 % at 64, 5 % at 96 and 128, 11 % at
+    256. Time in the search: -21 % at 16, -18 % at 32, -8 % at 64 kbit/s.
+  - The search is now about a tenth of the encode time (16 to 21 cycles per coefficient with AVX2). Stepping the
+    two channels alternately in one loop was tried and is 3 to 5 % slower: the recursion is bound by throughput.
+- **`--fbr` is removed.** It ran up to two whole-track probes before the exact loop. It lands in the same size
+  window as `--exact-fbr` and measures the same (10 hold songs, `--exact-fbr` / `--fbr`, LXP: 24 kbit/s
+  57.10 / 56.84, 48 77.34 / 77.18, 96 89.02 / 89.07, 160 95.94 / 96.01; MOS within 0.014), but takes 1.5 to 2.5
+  times as long (AVX2, times real time: 68 / 49 at 16 kbit/s, 102 / 38 at 32, 59 / 40 at 96, 74 / 43 at 256). The
+  encoder refuses the switch with a message. The rate control is now: one pass (default) or `--exact-fbr`. The old
+  alias `--fast-fbr` of the default is gone as well.
+- `--mono --ps` in any order means the same as `--ps` (mono core with parametric stereo); before, the later switch
+  won. `--stereo` together with `--mono` or `--ps` is an error.
+- **The file extension is `.voxel`.** Only the name changed: the encoder writes `INPUT.voxel` by default, the
+  format is the same, and the decoder reads a file under any name, so files with the older, shorter extension still
+  decode if they have the same format version. Docs and scripts use `.voxel` throughout, older changelog entries
+  included.
+- **One name for the noise system: INF.** The low-rate extension (trailer entry 0x200) is called INF, Intelligent
+  Noise Fill, everywhere now: namespace `lx_inf`, `src/ext/inf.hpp`, `src/decoder/inf_fill.hpp`, the statistics
+  fields `inf_frames`, `inf_symbols`, `inf_kbps`, and in this changelog, older entries included. The part of it that
+  scales a coded band to the energy of the original has its own name, **BEC, Band Energy Correction**. Names only:
+  the encoder writes the same files.
+- Decoder output against v0.64.2 on the same file: identical from 96 kbit/s; up to 88 kbit/s single samples differ at
+  float rounding level (at most 3e-7 of full scale), because the noise fill was compiled anew.
+- Fix: `--verify` failed with the stereo core from 28 to 88 kbit/s ("INF self-check failed", since v0.63). The
+  noise stream of the right channel kept running from one decode to the next in the same process; it now starts
+  every stream at the same value. The files were always decodable. Side effect: `--exact-fbr` files up to
+  88 kbit/s differ slightly from v0.64.2 when more than one pass was needed (the analysis of the later passes sees
+  the reset stream).
+
+## v0.64.2 (2026-12-06)
+
+- **One pass is now the default, `--exact-fbr` hits the rate.** Up to v0.64.1 the encoder always repeated its pass
+  until the file was within 0.3 % of the target (1 to 3 passes, 2.5 on average). The default is now a single pass:
+  it starts from a calibrated offset of the common scale and takes the size that comes out. The offset has one
+  table per core (mono core with PS, hybrid, stereo core), fitted on the 24 development excerpts. `--exact-fbr` is
+  the old behaviour. `--fbr` (whole-track probes plus the exact loop) is unchanged; `--fast-fbr` is still accepted
+  and means the default.
+  - How close one pass lands, 40 hold songs, mean deviation from the target / mean of the absolute deviation:
+    16 kbit/s +4.1 % / 5.7 %, 24 +1.4 / 3.2, 32 +1.5 / 3.6, 48 +0.2 / 2.7, 64 -0.3 / 2.0, 96 -1.1 / 2.2,
+    128 -1.5 / 2.8, 160 -2.4 / 3.1, 256 -1.9 / 2.3, 320 -1.0 / 1.8. Single songs are between -15 % (256 kbit/s) and
+    +20 % (16 kbit/s). `--exact-fbr` on the same songs: -0.00 to -0.16 % on average.
+  - Encoder speed, one thread, 6 hold songs, times real time, one pass / `--exact-fbr`: AVX2 16 kbit/s 185 / 57,
+    32 164 / 77, 64 143 / 62, 96 140 / 54, 160 123 / 55, 256 108 / 59; SSE4.1 145 / 45, 130 / 59, 115 / 49,
+    114 / 43, 101 / 44, 92 / 46 (Core Ultra 7 270K Plus, performance core).
+  - The benchmarks keep using exact files (`--exact-fbr`), so the tables compare at the same size as before.
+- **Faster decoder.** One thread, 240 s of music, times real time, v0.64.1 -> v0.64.2: AVX2 32 kbit/s 846 -> 1108,
+  96 605 -> 633, 256 388 -> 398; SSE4.1 32 kbit/s 554 -> 942, 96 535 -> 573, 256 370 -> 382. All rates with
+  v0.64.2, AVX2 / SSE4.1: 16 kbit/s 536 / 495, 24 485 / 452, 32 1108 / 942, 48 844 / 752, 64 782 / 697,
+  96 633 / 573, 128 547 / 510, 160 488 / 460, 256 398 / 382, 320 370 / 359.
+  - The noise fill (INF) was the largest single cost at low rates: 41 % of the decoding time at 32 kbit/s. The
+    time-shaped fill (up to 88 kbit/s) ran a DCT-IV as a full matrix product per band group (40 to 210 coefficients
+    wide). It now uses a fast DCT-IV of the next power of two (one complex FFT of half the size) and keeps the first
+    coefficients. The noise is drawn 4 or 8 values at a time (the same generator, the same numbers), the hole scan
+    and the energy sums are vectorised, and the level steps come from tables instead of `pow`. The fill is now
+    15 % of the decoding time at 32 kbit/s (12 to 17 % from 16 to 96 kbit/s, 6 % at 256); the noise itself is
+    about 6 %, the rest is reading the level symbols and per-group bookkeeping.
+  - The entropy decoder keeps its two coder states in registers for the length of a frame (about 2 % at high
+    rates, same output).
+  - At 16 and 24 kbit/s about 70 % of the decoding time is the parametric stereo upmix; that part is unchanged.
+- **The fill noise up to 88 kbit/s is a different draw.** Level, time envelope and stereo correlation are the same,
+  the single noise samples are not, because the fast transform has another length than the group. Old decoder
+  against new decoder on the same files, 40 hold songs, 16 to 80 kbit/s: LXP differs by -0.03 to +0.01 on average
+  (single songs up to 0.25), Zimtohrli MOS by at most 0.007. From 96 kbit/s the output is the same to -153 dB.
+  Not judged by ear yet. Because the encoder measures on its own decode, files up to 88 kbit/s differ slightly from
+  v0.64.1 files; from 96 kbit/s `--exact-fbr` writes the same bytes as v0.64.1.
+- No bitstream change (minor 47): v0.64 and v0.64.1 files decode, and older decoders of the 0.64 line read the new
+  files.
+- Hold vs Opus re-measured with this version (`--exact-fbr`, 40 songs, all eight rates): LXP +6.48 / +5.90 / +5.66 /
+  +3.59 / +3.08 / +2.23 / +2.38 / +2.63, MOS +0.137 / +0.101 / +0.084 / +0.065 / +0.045 / +0.036 / +0.028 / +0.016.
+  From 96 kbit/s the numbers are those of v0.64.1; below, the new noise draw moves them by at most 0.02 LXP and
+  0.001 MOS.
+- ARM: the AArch64 build with the new decoder code passes its checks under qemu again (NEON search equal to the
+  scalar one, ARM decoder within 1.1e-6 of the x86 decoder). The fill uses the scalar path there.
+
 ## v0.64.1 (2026-12-06)
 
 - **Trellis search for CPUs without AVX2 and for ARM.** v0.64 had a vector search for AVX2 only; on the SSE4.1 path
@@ -27,6 +127,10 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
   not byte-identical, GCC contracts multiply-adds on AArch64), and the ARM decoder is within 1.1e-6 of the x86
   decoder on files of either encoder. The C++ sources also compile with clang 19 for arm64-pc-windows-msvc.
 - CMake: `LXVOXEL_SINGLE_THREAD` now also applies to the ARM encoder object (it was honoured on x86 only).
+- Hold vs Opus re-measured with this version, all eight rates, both codecs in one run (40 songs; LX-VOXEL has fewer
+  bits than Opus on every file): LXP +6.49 / +5.89 / +5.67 / +3.59 / +3.08 / +2.23 / +2.38 / +2.63, MOS +0.137 / +0.102 / +0.085 / +0.065 / +0.045 / +0.036 / +0.028 / +0.016.
+  LX-VOXEL is ahead on 39 or 40 of the 40 songs in both metrics at every rate. README and docs/BENCHMARKS.md carry
+  the new table; the previous one was from v0.54.
 
 ## v0.64 (2026-12-06)
 
@@ -53,7 +157,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 ## v0.63 (2026-12-06)
 
-- **INF, Intelligent Noise Fill.** The noise system (called EFX in the code) now shapes the fill in time and in
+- **INF, Intelligent Noise Fill.** The noise system now shapes the fill in time and in
   stereo position at every rate up to 88 kbit/s. What the codec cannot afford to code in the highs is replaced by
   noise; up to v0.62 that noise had the right level per band and, below 41 kbit/s, nothing else.
   - Time: the fill follows the temporal envelope of the original in 4 slots per block at every rate up to
@@ -70,7 +174,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
     moving bits from bass and mids into 4.5 to 13 kHz (1 to 2 dB less error up there, LXP -0.8 to -1.2, and worse
     by ear than the shaped fill alone).
 - Bitstream changed: bitstream minor 46. Older decoders reject the files; v0.63 decoders do not read older files.
-  The EFX trailer version 4 now also carries the time slots without TNS (below 41 kbit/s).
+  The INF trailer version 4 now also carries the time slots without TNS (below 41 kbit/s).
 - Fix: clicks in digital silence crashed the encoder from 192 kbit/s (access violation). The scale stages after the
   rate solution could make single bands so fine that the trellis input left the int32 range. The common scale is
   now bounded from the final step codes and the trellis input is clamped.
@@ -87,9 +191,9 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 - Standard window transition 128 samples (2.7 ms), the long transitions 512 and, for very tonal files, 1024.
 - Bitstream changed: bitstream minor 45. Older decoders reject the files; v0.62 decoders do not read older files.
-- Pipes: `-` as input or output. `lxvoxel-enc - --kbps N -o -` reads raw f32 stereo from stdin and writes the .vox
+- Pipes: `-` as input or output. `lxvoxel-enc - --kbps N -o -` reads raw f32 stereo from stdin and writes the .voxel
   to stdout (statistics go to stderr); the encoder keeps the file in memory for its internal re-decodes too.
-  `lxvoxel-dec - -` reads the .vox from stdin and writes f32 to stdout. Benchmarks need no temporary files. The
+  `lxvoxel-dec - -` reads the .voxel from stdin and writes f32 to stdout. Benchmarks need no temporary files. The
   file path writes exactly the same bytes as before.
 
 ## v0.61 (2026-12-05)
@@ -161,7 +265,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 ## v0.57 (2026-12-05)
 
 - New mode below 26 kbit/s: **mono core**. The encoder codes M = (L+R)/2 only (header flag 0x0800: all blocks M/S, the
-  S channel carries no coefficients, EFX for one channel). The decoder outputs L = R.
+  S channel carries no coefficients, INF for one channel). The decoder outputs L = R.
 - From 24 kbit/s the mono core gets **parametric stereo** (metadata entry 0x201, `src/ext/ps.hpp`): STFT 1024/512,
   20 ERB bands, per band a level ratio (2.5 dB steps) and a correlation (8 steps) every 43 ms, smoothed with a
   triangular window and hysteresis, time-delta coded with an adaptive range coder (about 0.8 kbit/s). Upmix keeps
@@ -178,12 +282,12 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 ## v0.56 (2026-12-04)
 
 - Fixed a decode mismatch between CPU paths. A file encoded on the AVX2 path and decoded on the SSE4.1 path (or the
-  reverse) could decode to noise (one test file at 48 kbit/s: SNR −23.8 dB). Cause: EFX counted holes as `X == 0` on
+  reverse) could decode to noise (one test file at 48 kbit/s: SNR −23.8 dB). Cause: INF counted holes as `X == 0` on
   the float spectrum; the AVX2 build fuses the M/S reconstruction into an FMA and can leave a tiny rounding rest
-  instead of 0, so the EFX range decoder went out of sync.
-- EFX now takes the hole mask from the integer quantiser output and does its frequency test in integers.
-- Bitstream: new files set a flag in the EFX version byte (`| 0x80`). Old files decode bit-identically to v0.55.
-  Old decoders reject only the EFX trailer of new files and still decode the core.
+  instead of 0, so the INF range decoder went out of sync.
+- INF now takes the hole mask from the integer quantiser output and does its frequency test in integers.
+- Bitstream: new files set a flag in the INF version byte (`| 0x80`). Old files decode bit-identically to v0.55.
+  Old decoders reject only the INF trailer of new files and still decode the core.
 - Cross test, each file decoded on both paths: 381 hold/dev files at 48–256 kbit/s, six whole songs at 48–256 kbit/s,
   and 249 of 250 stress files (silence, tonal, wide stereo, shifted). Largest SNR difference 0.0000 dB (v0.55 build:
   up to 47.7 dB).
@@ -195,7 +299,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 ## v0.55 (2026-12-04)
 
-- Encoder speed. The EFX analysis decode runs in a second thread through a pipe while the encoder quantises. The
+- Encoder speed. The INF analysis decode runs in a second thread through a pipe while the encoder quantises. The
   re-transform for long overlaps runs on two threads. AVX2 path built with -O3 and isolated COMDAT copies so the linker
   keeps the AVX2 code. Fewer log/exp calls in hot loops.
 - Rate loop: the first pass starts from a calibrated fine offset per rate (table in the encoder,
@@ -207,7 +311,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 ## v0.54 (2026-12-04)
 
-- All side information except the coefficients and the EFX trailer now goes through an adaptive binary range coder
+- All side information except the coefficients and the INF trailer now goes through an adaptive binary range coder
   (one stream per superframe, models run over the whole file): control fields, block sizes, intensity-stereo angles,
   levels of parametric bands, SGC/SFC/IFC fields, step codes and L/R ratios. Superframe header 4 instead of 13 bytes.
 - Bitstream changed (header flags `0x0200` and `0x0400`). The decoder reads all older files. Older decoders reject new
@@ -285,7 +389,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 ## v0.48 (2026-12-01)
 
-- High-rate profile: above 144 kbit/s bands above 16.6 kHz are coded directly and EFX uses 0.5 dB steps; above
+- High-rate profile: above 144 kbit/s bands above 16.6 kHz are coded directly and INF uses 0.5 dB steps; above
   244 kbit/s no rate term in the trellis, more weight on 16.6–20 kHz, and TNS, long overlap and the stereo threshold
   apply there as well.
 - Fixed a bug present since v0.44: the encoder left values above the coded range, so encoder and decoder went out of
@@ -301,7 +405,7 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 - TNS (prediction over frequency) shapes quantisation and fill noise in time. Two ranges (4.9–9.4 kHz and above
   9.4 kHz), order 2. Active at 41–244 kbit/s. Added because fast high-frequency attacks sounded smeared.
-- Bitstream changed: TNS parameters in the EFX stream (EFX version 4), about 0.2 kbit/s. A v0.46 decoder reads such
+- Bitstream changed: TNS parameters in the INF stream (INF version 4), about 0.2 kbit/s. A v0.46 decoder reads such
   files without an error but decodes them wrongly. A v0.44 decoder cannot decode v0.47 files.
 - vs v0.46 on hold: LXP +0.5 to +1.4, MOS +0.047 at 48 and +0.037 at 64 kbit/s.
 - Hold vs Opus: LXP +2.9 / +3.7 / +3.6 / +2.8 / +2.3 / +1.8 / +1.7 / +0.6, MOS +0.048 / +0.071 / +0.067 / +0.054 /
@@ -319,13 +423,13 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 ## v0.45 (2026-11-30)
 
-- Exact file rate: the encoder repeats the pass until core plus EFX trailer land in [nominal − 0.3 %, nominal]. Before,
+- Exact file rate: the encoder repeats the pass until core plus INF trailer land in [nominal − 0.3 %, nominal]. Before,
   48 kbit/s files were really 50.2 kbit/s, and at high rates 1–1.5 % stayed unused.
-- EFX (per-band level correction) at all rates instead of only up to 80 kbit/s; from 96 kbit/s level correction only,
+- INF (with the band energy correction, BEC) at all rates instead of only up to 80 kbit/s; from 96 kbit/s BEC only,
   no noise. Temporal envelope for the noise fill (4 segments per block) up to 88 kbit/s.
 - Profile changes at 41–88 kbit/s (rate term in the trellis, low-frequency tilt from 250 Hz, transient threshold 1) and
   96–244 kbit/s; L/R stereo only with clear evidence.
-- Bitstream changed: EFX trailer versions 2 and 3. The decoder still reads version 1.
+- Bitstream changed: INF trailer versions 2 and 3. The decoder still reads version 1.
 - Hold vs Opus (v0.45c): LXP +2.4 / +2.7 / +2.2 / +1.6 / +1.3 / +0.9 / +1.0 / +0.6, MOS −0.015 / +0.024 / +0.031 /
   +0.033 / +0.033 / +0.030 / +0.025 / +0.016.
 
@@ -333,6 +437,6 @@ Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrl
 
 - Starting point: `LX_VOXEL_v044_lowrate_src.zip` (BW64-native).
 - At an honest rate it was 1 to 4.5 LXP behind Opus at 96–160 kbit/s and 0.02 to 0.14 MOS behind at 48–80 kbit/s.
-- It overshot the rate at 48 kbit/s by 4.6 %, because the EFX trailer was not counted.
+- It overshot the rate at 48 kbit/s by 4.6 %, because the INF trailer was not counted.
 - Hold vs Opus at 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s: LXP +2.18 (at 50.1 kbit/s) / +1.59 (at 65.2) /
   +0.52 / −3.62 / −3.24 / −0.96 / +0.30 / +0.62.

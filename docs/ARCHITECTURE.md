@@ -11,7 +11,7 @@ across the complete file and repeats the encode until the file hits the requeste
 
 | Path | Content |
 |---|---|
-| `src/encoder/main.cpp` | CLI entry, stereo mode, mono and width detection, PS analysis, rate loop, EFX pass, Writer setup |
+| `src/encoder/main.cpp` | CLI entry, stereo mode, mono and width detection, PS analysis, rate loop, INF pass, Writer setup |
 | `src/encoder/encode_core_part1.inl` | block planning, MDCT, FEAR analysis, variable overlap, stereo decisions, global allocation |
 | `src/encoder/encode_core_part2.inl` | intensity stereo, step codes, quantisation, entropy coding per superframe |
 | `src/release_defaults.hpp` | rate profile and stereo-mode thresholds (`lxvoxel_release_env()`); force-included into every translation unit |
@@ -23,12 +23,12 @@ across the complete file and repeats the encode until the file hits the requeste
 | `src/quant/tile.hpp` | TCQ, tiling geometry of the directly coded coefficients (with the mono switch), coefficient coder |
 | `src/rANS/rans.hpp` | 4-lane static rANS; encoder only, its step-code streams are empty in the current syntax (flag 0x0400) |
 | `src/ext/sidecoder.hpp` | adaptive binary range coder for side information |
-| `src/ext/efx.hpp`, `src/decoder/efx_fill.hpp` | EFX trailer: format, gain correction, noise fill, TNS parameters |
+| `src/ext/inf.hpp`, `src/decoder/inf_fill.hpp` | INF trailer: format, noise fill (INF), band energy correction (BEC), TNS parameters |
 | `src/ext/tns.hpp` | TNS analysis and synthesis |
-| `src/ext/ps.hpp` | parametric stereo: analysis, coding, upmix; side low-pass for the hybrid |
-| `src/synthesis/sfc.hpp` | SFC spectral continuation, anti-collapse gains |
+| `src/ext/ps.hpp` | parametric stereo: analysis, coding, upmix |
+| `src/synthesis/sfc.hpp` | SFC (Spectral Form Continuation), anti-collapse gains |
 | `src/decoder/decoder_core.cpp` | the decoder (compiled once per ISA) |
-| `src/decoder/dispatch.cpp` | ISA selection, EFX setup from the trailer, PS upmix (`decode_file`) |
+| `src/decoder/dispatch.cpp` | ISA selection, INF setup from the trailer, PS upmix (`decode_file`) |
 | `src/dsp/` | DSP kernels, CPU detection (`cpu_dispatch.hpp`), large-page allocation on Linux (`huge_alloc.cpp`) |
 | `src/bitstream/format.hpp`, `src/metadata/` | file header, superframe framing, metadata trailer |
 | `src/api/lxvoxel_c.cpp`, `include/lxvoxel/` | C API of the decoder library, version numbers |
@@ -44,7 +44,6 @@ Encoder:
    |
    v
  mono core (mono + PS below 32 kbit/s, --mono / --ps, or mono input): PS analysis on L/R (if PS), then L = R = (L+R)/2
- hybrid (wide songs at 22-31 kbit/s, or --hybrid): PS analysis from band 10, side low-pass at 2.1 kHz, forced M/S
    |
    v
  block planning, frame by frame (look-ahead 1024 + 128 samples): 1024 / 768 / 512 samples
@@ -66,10 +65,10 @@ Encoder:
  per superframe (32 frames): 8-state TCQ trellis -> adaptive binary rANS (coefficients)
    |                         side information -> adaptive binary range coder
    v
- .vox writer --(in-memory pipe)--> in-process decoder (second thread) --> EFX analysis against the
-   |                                                                      original spectra -> EFX trailer
+ .voxel writer --(in-memory pipe)--> in-process decoder (second thread) --> INF analysis against the
+   |                                                                      original spectra -> INF trailer
    v
- exact-rate loop: repeat with a corrected common scale until core + EFX + PS is within [-0.3 %, 0] of the target
+ exact-rate loop: repeat with a corrected common scale until core + INF + PS is within [-0.3 %, 0] of the target
 ```
 
 Decoder, per frame:
@@ -77,7 +76,7 @@ Decoder, per frame:
 ```
  side stream + step codes -> TCQ indices from the coefficient stream -> dequantise (step, M/S or L/R)
    -> intensity stereo -> SFC / anti-collapse noise in empty top bands
-   -> EFX: TNS parameters, per-group gain correction, noise fill with temporal envelope (INF, up to 88 kbit/s)
+   -> INF trailer: TNS parameters, band energy correction (BEC), noise fill with temporal envelope (up to 88 kbit/s)
    -> mono core: R = L
    -> floor fill (above 88 kbit/s) -> TNS synthesis -> mirror 20 -> 21 kHz
    -> inverse MDCT with overlap-add -> interleaved float PCM
@@ -162,16 +161,18 @@ averaged over +-12 frames, is below 0.9 of the track mean (sparse, quiet passage
 finer steps, up to one octave (`LX_TEQ_*`). Finally codes are rounded to the transmitted grid of 1/2 octave
 (multiples of 8, range 0..480). Code 448 and above marks a silent band.
 
-**Exact file rate.** The target is the size of core stream plus EFX and PS trailer entries; tags and cover art are
-not counted. The EFX share is first estimated from a table (1 to 10.5 kbit/s depending on the rate); the PS share is
+**File rate.** The target is the size of core stream plus INF and PS trailer entries; tags and cover art are
+not counted. The INF share is first estimated from a table (1 to 10.5 kbit/s depending on the rate); the PS share is
 known exactly before the encode. The core target is reduced by both. The first pass starts with a calibrated offset
-of the common scale (table for 32..512 kbit/s in `main.cpp`). If the file rate is outside `[0.997, 1.0] x target`,
+of the common scale (two tables in `main.cpp`: mono core 16..256, stereo core 32..512 kbit/s,
+fitted on the development excerpts). Since v0.64.2 that one pass is the default encode; it lands within 2 to 4 % of
+the target on average. With `--exact-fbr`: if the file rate is outside `[0.997, 1.0] x target`,
 the common scale (`g_rate_fine_oct`, a continuous shift of `base_delta` in the header) is moved by secant steps with
 bisection, up to 12 passes, aiming at 0.9985. The step codes stay the same between passes. Transparent material that
 cannot use more bits stops the loop early. There is no per-superframe rate feedback (off since v0.52).
 
-CLI modes: `--fast-fbr` (default, described above) and `--fbr` (up to two additional whole-track probes before the
-final encode).
+CLI modes: one pass (default) and `--exact-fbr` (the loop described above). v0.64.3 removed `--fbr` (up to two
+additional whole-track probes before the exact loop) and the old alias `--fast-fbr` of the default.
 
 ## 4. Quantisation
 
@@ -191,7 +192,14 @@ ISO/IEC 15444-2, Annex D; value 4 in the quantiser field of the header flags). U
   (SSE4.1, or NEON on AArch64; one source over a small set of vector operations) keeps the eight states in two
   vectors ordered by union quantiser and reads the cost rows at the neighbourhood slot of every state with byte
   shuffles (40 cycles per coefficient with SSE4.1; the scalar search, which 32-bit ARM uses, needs 169). All
-  searches give the same result on one build. lambda = (ln 2 / 6) x multiplier; the multiplier
+  searches give the same result on one build. Since v0.64.3 the vector searches cut a zero tail: if every
+  remaining input of the segment is below half a step, the search computes the cost of the eight all-zero paths
+  from here to the end with the float operations of the full search, and a lower bound for every path that leaves
+  them (cheapest state now + cheapest zeros + cheapest non-zero symbol of any context, and the cheapest path into
+  a state that only reaches the zero slot later). If the best zero path is below the bound by more than the
+  rounding margin, the tail is zero and the trace-back starts at the cut; otherwise the search continues. The
+  result is the one of the full search (16 to 21 cycles per coefficient with AVX2 in the encoder; 58 % of the
+  coefficients are skipped at 16 kbit/s, 5 % at 96). lambda = (ln 2 / 6) x multiplier; the multiplier
   is 0 at or below 40 kbit/s, 0.5 in M/S frames and 0 in L/R frames at 41-80, 1 at 81-244, 0 above 244. Below
   81 kbit/s a per-band price from the Laplace slope is added.
 - TCQ reconstruction points are used as decoded (reconstruction parameter r = 0); there is no decoder-side gain
@@ -242,24 +250,29 @@ persist over the whole file.
 
 ## 7. Extensions
 
-### EFX trailer
+### INF trailer
 
-EFX is a binary entry (type 0x200) in the metadata trailer. It is produced in a second pass: the encoder decodes its
+INF (Intelligent Noise Fill) is a binary entry (type 0x200) in the metadata trailer. It carries the noise fill, the
+band energy correction (BEC) and the TNS parameters. It is produced in a second pass: the encoder decodes its
 own core stream in-process, compares the decoded spectra with the original ones and range-codes corrections (adaptive
 frequency models, context from the previous index in time, the group below and the share of holes in the group). In
-the mono core EFX codes one channel.
+the mono core INF codes one channel.
 
-- **Gain correction:** per frame, channel and group of directly coded bands one index in `[-K, K]`, `K = max / q`.
-  The decoder scales the group energy by `10^(idx q / 10)`.
+- **BEC, Band Energy Correction:** per frame, channel and group of directly coded bands one index in `[-K, K]`,
+  `K = max / q`. The decoder scales the group energy by `10^(idx q / 10)`. Above 88 kbit/s there is no noise in
+  the holes, only BEC.
 - **Noise fill:** for idx > 0 above `fillmin`, the missing energy goes into the holes (coefficients quantised to zero)
-  as noise. Level, time course and stereo position of this fill together are called INF (Intelligent Noise Fill,
-  v0.63). Up to 88 kbit/s the fill has a temporal envelope of 4 slots per block (a DCT-IV over the group's
-  coefficients gives its time course), 3 dB steps; up to v0.62 only from 41 kbit/s. The noise of the two channels
+  as noise instead of scaling the group. Level, time course and stereo position of this fill are INF proper (v0.63). Up to 88 kbit/s the fill has a temporal envelope of 4 slots per block (a DCT-IV over the group's
+  coefficients gives its time course), 3 dB steps; up to v0.62 only from 41 kbit/s. The analysis in the encoder
+  uses the exact DCT-IV of the group width. The synthesis (decoder, and the encoder's own decode) draws the noise
+  in time, weights it with the slot levels and transforms it with a fast DCT-IV of the next power of two (one
+  complex FFT of half that size), keeping the first coefficients of the group width (v0.64.2; before, a full matrix
+  DCT-IV of the group width). The noise of the two channels
   is as correlated as the decoded coefficients of the band: per frame the decoder takes the cross-correlation of
   the decoded L and R coefficients band by band (sums that decay by one half per band, so a band with nothing coded
   leans on the ones below), seeds one noise stream per frame and group for both channels and mixes the right
   channel as `rho * shared + sqrt(1 - rho^2) * own`. No bits.
-- **TNS parameters** travel in the same stream (EFX version 4); no EFX means no TNS. Version 4 with
+- **TNS parameters** travel in the same stream (INF version 4); no INF means no TNS. Version 4 with
   `tns_lo >= 48` carries the time slots without TNS (below 41 kbit/s).
 - **Holes from the integers (v0.56, bit 7 of the version byte, required):** symbol presence and contexts depend on
   the holes. They come from the integer quantiser output and the fill frequency test is integer arithmetic, so every
@@ -289,7 +302,7 @@ about 0.2 kbit/s.
 Bit-free. The decoder copies the top of the coded range upwards (bin `20 kHz + x` = bin `20 kHz - x`) up to 21 kHz,
 with a dB-linear attenuation ramp. The encoder measures on the original, over the whole file, how much quieter the
 inner and outer halves of 20-21 kHz are than their mirror images and stores both attenuations in 0.5 dB steps in
-`reserved[2]`. If the original has nothing there (more than 30 dB below), the mirror stays off. Active whenever EFX is.
+`reserved[2]`. If the original has nothing there (more than 30 dB below), the mirror stays off. Active whenever INF is.
 
 ### Floor fill above 88 kbit/s (v0.51)
 
@@ -297,13 +310,13 @@ Bit-free. Coefficients from 9.5 kHz up that decoded to zero get pseudo-noise of 
 quantisation noise of a coded coefficient). Level and lower limit are stored in `reserved[3]`. Rules: only directly
 coded bands; not in silent bands (step code >= 448) or next to one in time (previous or next frame); not in frames
 without any coefficient; each channel weighted by its share of the decoded band energy, so a hard-panned source gets
-no noise on the empty side. Applied after EFX and before TNS synthesis.
+no noise on the empty side. Applied after INF and before TNS synthesis.
 
 ### Top bands: anti-collapse and SFC
 
 Bands 40-47 that decode to all zeros receive deterministic noise at a transmitted gain ("anti-collapse"). Up to
 144 kbit/s the bins above 16.59 kHz are never coded directly and rely on this; above 144 kbit/s they are coded like
-all other bins. Above 112 kbit/s SFC can replace a top band by a decoder-side continuation: an AR(2) model fitted by
+all other bins. Above 112 kbit/s SFC (Spectral Form Continuation) can replace a top band by a decoder-side continuation: an AR(2) model fitted by
 Burg's method to the decoded spectral context, or folding from the band below, scaled to a transmitted gain.
 
 ## 8. File format
@@ -343,7 +356,7 @@ Footer                "LXMF", 32 bytes at end of file
 | 0x0100 | variable overlap (v0.46), always set |
 | 0x0200 | adaptive side information (v0.54), always set |
 | 0x0400 | step codes and L/R ratios in the side stream (v0.54), always set |
-| 0x0800 | mono core (v0.57; default 16-31 kbit/s, `--mono`, `--ps`, or mono input): all blocks M/S, S carries no coefficients, EFX for one channel |
+| 0x0800 | mono core (v0.57; default 16-31 kbit/s, `--mono`, `--ps`, or mono input): all blocks M/S, S carries no coefficients, INF for one channel |
 | 0xF000 | must be zero |
 
 A stereo-core file carries flags 0x0709, a mono-core file 0x0F09. The decoder accepts no other value.
@@ -363,21 +376,21 @@ The trailer is a block `"LXMD"` (version 1, entry count) with typed entries, fol
 holding the offset and size of the block and a CRC-32. The footer is always written, so the size of the audio part
 is known. Entries: UTF-8 text fields 1-14 (title, artist, album, album artist, genre, date, track / track total,
 disc / disc total, composer, comment, copyright, encoder), cover art 0x100 (picture type, size, depth, MIME type,
-description, image bytes), EFX 0x200, PS 0x201. The encoder copies FLAC Vorbis comments and PICTURE blocks unchanged
-(`--no-metadata` skips them; EFX and PS are still written). A damaged trailer (bad footer, CRC mismatch or malformed
-block) is discarded as a whole and never invalidates the audio, but it drops EFX, TNS and PS together with the tags:
+description, image bytes), INF 0x200, PS 0x201. The encoder copies FLAC Vorbis comments and PICTURE blocks unchanged
+(`--no-metadata` skips them; INF and PS are still written). A damaged trailer (bad footer, CRC mismatch or malformed
+block) is discarded as a whole and never invalidates the audio, but it drops INF, TNS and PS together with the tags:
 the file then decodes as core only. Tools that rewrite tags must keep entries 0x200 and 0x201.
 
 ### Compatibility
 
 The decoder accepts only the current bitstream: major 0, minor 43, flags exactly 0x0709 or 0x0F09, `reserved[0]` = 0,
-and an EFX entry of version 2 or 4 with bit 7 set (v0.56 and later). An EFX entry of another version makes the file
+and an INF entry of version 2 or 4 with bit 7 set (v0.56 and later). An INF entry of another version makes the file
 fail to open. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected. Files of
 encoders before v0.56 fail these checks and are refused; the older syntax variants and quantiser families are no
 longer decoded.
 
 Older decoders behave as follows: a decoder before v0.57 rejects mono-core files (flag 0x0800); v0.55 and older
-reject the EFX entry of these files and decode the core without EFX and TNS.
+reject the INF entry of these files and decode the core without INF and TNS.
 
 ## 9. CPU dispatch and threads
 
@@ -390,11 +403,14 @@ FMA-contracted output stays bit-identical to it.
 
 The two encoder paths are not guaranteed to produce identical files (different optimisation levels, FMA
 contraction). For decoding, what matters is that the entropy decoders never depend on float values: the core streams
-are parsed with integer state only, and the EFX trailer is too (holes from the integers, section 7). A file written
+are parsed with integer state only, and the INF trailer is too (holes from the integers, section 7). A file written
 on one path therefore decodes without desynchronisation on another. Decoded PCM may still differ between paths at
 float-rounding level.
 
-Threads: `LX_THREADS` (1 or 2, default 2) is read in release builds. With 2, the EFX analysis decode runs in a second
+The INF analysis decode does not run the entropy decoder (v0.64.3): the encoder hands the trellis output of every
+frame to it directly (`lx_inf::Control::qfeed`), everything else of the decode is the normal decoder code.
+
+Threads: `LX_THREADS` (1 or 2, default 2) is read in release builds. With 2, the INF analysis decode runs in a second
 thread on the superframes as they are written, and the long-overlap re-transform is split in two. The CMake option
 `LXVOXEL_SINGLE_THREAD` (default ON) removes the persistent MDCT and FEAR worker threads. Output is identical for 1
 and 2 threads. The LXSRC resampler in front of the encoder uses its own threads (section 10). `--verify` decodes the
@@ -410,13 +426,13 @@ finished file once more and compares it with the encoder's own decode.
   (`lxfft`). The codec builds it in 32-bit precision (`LXSRC_F32`, about 135 dB). The blocks are independent and are
   spread over N-1 `std::thread`s (N = hardware threads, at least one thread) through `lxsrc_offline_range()`; the
   result does not depend on the thread count. Output length is `floor(N_in x 48000 / fs_in)` frames.
-- Output: `.vox`; the decoder CLI writes raw interleaved 48 kHz stereo float32. The encoder can also write its own
+- Output: `.voxel`; the decoder CLI writes raw interleaved 48 kHz stereo float32. The encoder can also write its own
   reconstruction (`--recon FILE`).
 
 ```
-lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.vox | -o OUTPUT.vox] [--mono|--ps|--hybrid|--stereo] [--no-metadata] [--verify]
-lxvoxel-enc INPUT.f32  --kbps RATE [--fast-fbr|--fbr] [RECON.f32|-] [OUTPUT.vox]
-lxvoxel-dec INPUT.vox OUTPUT.f32
+lxvoxel-enc INPUT.flac --kbps RATE [OUTPUT.voxel | -o OUTPUT.voxel] [--mono|--ps|--stereo] [--no-metadata] [--verify]
+lxvoxel-enc INPUT.f32  --kbps RATE [--exact-fbr] [RECON.f32|-] [OUTPUT.voxel]
+lxvoxel-dec INPUT.voxel OUTPUT.f32
 lxvoxel-enc --cpu-info        lxvoxel-dec --cpu-info
 ```
 
@@ -454,48 +470,40 @@ buffer.
 - The encoder takes all tuning from the fixed profile table (`lxvoxel_release_env()` in `src/release_defaults.hpp`);
   no environment variable overrides it. The only environment variables read are `LX_THREADS` (does not change the
   output) and `LXVOXEL_FORCE_BASELINE` (selects the SSE4.1 path, whose files may differ, section 9).
-- `lxvoxel_decoder_get_average_bitrate` counts only the audio part before the trailer, so it excludes EFX and PS,
+- `lxvoxel_decoder_get_average_bitrate` counts only the audio part before the trailer, so it excludes INF and PS,
   while the encoder's target rate includes them.
 - The profile was tuned against two full-reference metrics (LXP and Zimtohrli) and informal listening, not a formal
   listening test.
 
-## 12. Stereo modes: mono core, hybrid and parametric stereo
+## 12. Stereo modes: mono core and parametric stereo
 
-Below 32 kbit/s full stereo is too expensive, so the encoder codes a mono core with parametric stereo, or the hybrid
-(real stereo below 2.1 kHz, PS above). Thresholds in `src/release_defaults.hpp`: `min_kbps()` = 16,
-`ps_min_kbps()` = 16, `hybrid_allowed_kbps()` = 20, `hybrid_min_kbps()` = 22, `stereo_min_kbps()` = 25,
-`mono_max_kbps()` = 32.
+Below 32 kbit/s full stereo is too expensive, so the encoder codes a mono core with parametric stereo. Thresholds
+in `src/release_defaults.hpp`: `min_kbps()` = 16, `ps_min_kbps()` = 16, `stereo_min_kbps()` = 25,
+`mono_max_kbps()` = 32. The hybrid of v0.59 to v0.64.2 (stereo core below 2.1 kHz, PS above, PS payload version 2)
+was removed in v0.64.3.
 
 | Mode | Chosen by | Core | Trailer |
 |---|---|---|---|
-| mono core + PS | default at 16-21 kbit/s, narrow songs at 22-31, or `--ps` | mono (flag 0x0800) | EFX + PS v1 |
-| hybrid | wide songs at 22-31 kbit/s, or `--hybrid` (20 kbit/s or more) | stereo, all M/S, S below 2.1 kHz | EFX + PS v2 |
-| stereo core | default from 32 kbit/s, or `--stereo` (25 kbit/s or more) | stereo | EFX |
-| mono core | `--mono`, or mono input without a mode option | mono (flag 0x0800) | EFX |
+| mono core + PS | default at 16-31 kbit/s, or `--ps` (also `--mono --ps`) | mono (flag 0x0800) | INF + PS v1 |
+| stereo core | default from 32 kbit/s, or `--stereo` (25 kbit/s or more) | stereo | INF |
+| mono core | `--mono` without `--ps`, or mono input without a mode option | mono (flag 0x0800) | INF |
 
-- **Rates.** `--kbps` takes whole numbers only; the encoder refuses rates below 16 kbit/s, `--hybrid` below 20 and
+- **Rates.** `--kbps` takes whole numbers only; the encoder refuses rates below 16 kbit/s and
   `--stereo` below 25 kbit/s. `--mono` and `--ps` apply at any rate.
-- **Automatic choice at 22-31 kbit/s.** The encoder measures the width W = 10 log10(E_S / E_M) over the whole file
-  (`width_db()`). It takes the hybrid if W >= `hybrid_width_db(kbps)`: -8 dB at 22 kbit/s, falling by 1.5 dB per
-  kbit/s to -14 dB at 26 and above. The rule comes from the hold set, where the advantage of the hybrid grows with W.
-- **Hybrid.** PS analysis runs on the original L/R from band 10 (`hybrid_ps_band()`, bin 45 = 2109 Hz). Then
-  `lowpass_side` zeroes the side signal above bin 45 in a sqrt-Hann STFT (1024/512), and the stereo core codes every
-  block as M/S. The decoder applies PS from band 10 and passes the decoded L/R through below it.
 - **Mono input.** After reading (and converting) the input, the encoder compares the energy of L - R with that of
   L + R over the whole file. If the side energy is at most 1e-6 of the mid energy (60 dB below), which includes every
   mono FLAC, and no mode option was given, it uses the mono core without PS at any rate.
 - **Mono core (flag 0x0800).** The encoder forms M = (L+R)/2 and codes every block as M/S with an empty S channel: the
-  tiling geometry has a mono switch, so S costs no coefficients, there are no L/R step ratios, and EFX runs for one
-  channel only. The decoder copies L to R after EFX.
+  tiling geometry has a mono switch, so S costs no coefficients, there are no L/R step ratios, and INF runs for one
+  channel only. The decoder copies L to R after INF.
 - **Parametric stereo (metadata entry 0x201, `src/ext/ps.hpp`).**
   - Analysis on the original L/R before the downmix: STFT with 1024-sample sine windows and hop 512, 20 ERB bands.
   - Parameters per band: level ratio (2.5 dB steps, +-30 dB) and correlation (8 steps), every 4 hops (43 ms).
   - Smoothing: triangular time window, hysteresis of 0.25 steps.
   - Coding: time deltas through an adaptive binary range coder. The size is known before the core encode and is
-    subtracted from the core target. Payload version 1 codes all 20 bands; version 2 (hybrid) skips the bands below
-    `first`, which the stereo core carries.
+    subtracted from the core target. Payload version 1 codes all 20 bands.
   - Upmix after the whole core decode (`apply_ps` in `src/decoder/dispatch.cpp`, called by `decode_file` and thus by
     the C API): L = aM + bD, R = (2-a)M - bD, so L + R = 2M stays exact. D is M three hops earlier with a fixed phase
     sequence, never louder than M. The decoder interpolates the parameters linearly between parameter frames.
-- **Compatibility.** Decoders before v0.57 reject mono-core files. Decoders before v0.59 reject PS payload version 2
-  and so drop the trailer of hybrid files (the core still decodes, without the stereo image above 2.1 kHz).
+- **Compatibility.** Decoders before v0.57 reject mono-core files. Decoders from v0.64.3 refuse PS payload version 2
+  (hybrid files of v0.59 to v0.64.2) with an error.

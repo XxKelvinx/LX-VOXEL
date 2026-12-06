@@ -52,7 +52,7 @@ typedef struct lxvoxel_cover_art {
     uint32_t height;
 } lxvoxel_cover_art;
 
-/* Opens and decodes a .vox file into an in-process pull decoder.
+/* Opens and decodes a .voxel file into an in-process pull decoder.
    v0.1.0 compatibility API: decoding is currently eager; callers can pull PCM
    in small chunks and never create an intermediate raw PCM file. */
 LXVOXEL_API lxvoxel_decoder* lxvoxel_decoder_open_file(const char* path);

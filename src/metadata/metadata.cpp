@@ -197,7 +197,7 @@ std::vector<uint8_t> trailer_bytes(uint64_t audio_bytes, const Metadata& metadat
     if (metadata.text.size() > max_entries) throw std::runtime_error("too many metadata fields");
 
     BlockHeader block_header;
-    block_header.entry_count = uint32_t(metadata.text.size()) + (metadata.has_cover ? 1U : 0U) + (metadata.ext_efx.empty() ? 0U : 1U) + (metadata.ext_ps.empty() ? 0U : 1U);
+    block_header.entry_count = uint32_t(metadata.text.size()) + (metadata.has_cover ? 1U : 0U) + (metadata.ext_inf.empty() ? 0U : 1U) + (metadata.ext_ps.empty() ? 0U : 1U);
     std::vector<uint8_t> block;
     block.reserve(sizeof(BlockHeader) + metadata.text.size() * 32U
         + (metadata.has_cover ? metadata.cover.data.size() + sizeof(CoverHeader) + 64U : 0U));
@@ -243,15 +243,15 @@ std::vector<uint8_t> trailer_bytes(uint64_t audio_bytes, const Metadata& metadat
         block.insert(block.end(), cover.data.begin(), cover.data.end());
     }
 
-    if (!metadata.ext_efx.empty()) {
-        if (metadata.ext_efx.size() > std::numeric_limits<uint32_t>::max())
-            throw std::runtime_error("EFX extension is too large");
+    if (!metadata.ext_inf.empty()) {
+        if (metadata.ext_inf.size() > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("INF extension is too large");
         EntryHeader entry;
-        entry.type = uint16_t(Field::ext_efx);
+        entry.type = uint16_t(Field::ext_inf);
         entry.flags = 0;
-        entry.byte_count = uint32_t(metadata.ext_efx.size());
+        entry.byte_count = uint32_t(metadata.ext_inf.size());
         append_pod(block, entry);
-        block.insert(block.end(), metadata.ext_efx.begin(), metadata.ext_efx.end());
+        block.insert(block.end(), metadata.ext_inf.begin(), metadata.ext_inf.end());
     }
 
     if (!metadata.ext_ps.empty()) {
@@ -349,8 +349,8 @@ Metadata read_vox(std::istream& input,
                 throw std::runtime_error("invalid LX-VOXEL metadata entry");
             const uint8_t* entry_end = cursor + entry.byte_count;
             const Field field = Field(entry.type);
-            if (field == Field::ext_efx && (entry.flags & 1U) == 0U) {
-                parsed.ext_efx.assign(cursor, entry_end);
+            if (field == Field::ext_inf && (entry.flags & 1U) == 0U) {
+                parsed.ext_inf.assign(cursor, entry_end);
             } else if (field == Field::ext_ps && (entry.flags & 1U) == 0U) {
                 parsed.ext_ps.assign(cursor, entry_end);
             } else if ((entry.flags & 1U) != 0U && field != Field::cover_art) {

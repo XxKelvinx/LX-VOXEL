@@ -26,7 +26,7 @@ enum class Field : uint16_t {
     copyright = 13,
     encoder = 14,
     cover_art = 0x100,
-    ext_efx = 0x200,  // binary: low-rate energy-fill extension (see src/ext/efx.hpp)
+    ext_inf = 0x200,  // binary: INF trailer, noise fill + band energy correction + TNS parameters (see src/ext/inf.hpp)
     ext_ps = 0x201    // binary: parametric stereo of the mono core (v0.57, see src/ext/ps.hpp)
 };
 
@@ -50,7 +50,7 @@ struct Metadata {
     std::vector<TextEntry> text;
     CoverArt cover;
     bool has_cover = false;
-    std::vector<uint8_t> ext_efx;   // empty = not present
+    std::vector<uint8_t> ext_inf;   // empty = not present
     std::vector<uint8_t> ext_ps;    // v0.57, empty = not present
     uint64_t audio_bytes = 0;
     uint32_t average_bitrate_bps = 0;
@@ -64,7 +64,7 @@ struct Metadata {
 uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadata);
 // Metadata block + EOF locator as bytes (what write_trailer writes).
 std::vector<uint8_t> trailer_bytes(uint64_t audio_bytes, const Metadata& metadata);
-// In-memory .vox: the path "-" writes here (vox_beta::Writer) and decode_file("-") reads from here,
+// In-memory .voxel: the path "-" writes here (vox_beta::Writer) and decode_file("-") reads from here,
 // so benchmark pipes never touch the disk.
 std::string& memory_vox();
 

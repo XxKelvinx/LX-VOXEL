@@ -28,7 +28,7 @@ python -I bench/run.py --report mytag
 | `wide_test.py` | uncorrelated and one-sided stereo, the cases where M/S tricks break |
 | `silence_test.py` | digital silence between music, checks the first frames after a pause |
 | `tonal_check.py` | synthetic tonal sounds (sawtooth bass, brass, bells, …) |
-| `vox_layout.py` | where the bits in a `.vox` file go |
+| `voxel_layout.py` | where the bits in a `.voxel` file go |
 | `speed_check.py`, `tempo_vs_opus.py` | encoder speed against Opus |
 | `rate_calib.py` | calibrates the one-pass rate offset per bitrate |
 

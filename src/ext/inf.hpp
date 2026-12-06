@@ -1,21 +1,23 @@
 #pragma once
-// LX-VOXEL extension "EFX" (energy fill / band gain correction, TNS side information).
-// Since v0.63 the noise system as a whole (level, temporal envelope and stereo position of the fill) is called
-// INF, Intelligent Noise Fill. Identifiers keep the older name (lx_efx).
+// LX-VOXEL extension INF (Intelligent Noise Fill): the noise fill with its level, temporal envelope and stereo
+// position, together with BEC (Band Energy Correction) and the TNS side information.
+// One index per group carries the energy the group should have. Where the index asks for more energy and the group
+// lies above `fillmin`, INF puts the missing energy into the quantisation holes as noise. Everywhere else BEC scales
+// the coded coefficients of the group to that energy.
 //
-// Carried as a binary metadata entry (type 0x200) in the .vox trailer. The v0.57 encoder writes it into every file.
+// Carried as a binary metadata entry (type 0x200) in the .voxel trailer. The v0.57 encoder writes it into every file.
 //
 // Per frame, per channel (L,R; only L for a mono core), per group of `bands` ERB bands that are coded directly
 // (delta>0 for every band of the group) one symbol idx in [-K,K], K=round(max/q), is transmitted. The decoder sets
 // the group energy to E_dec*10^(idx*q/10): for idx>0 above `fillmin` Hz the missing energy goes into the
-// quantisation holes as noise, otherwise the whole group is scaled. The symbol is coded with an adaptive frequency
+// quantisation holes as noise (INF), otherwise the whole group is scaled (BEC). The symbol is coded with an adaptive frequency
 // model and a carry-less range coder; its context is the previous index of the same group/channel, the index of the
 // group below in the same frame and the share of holes in the group (5*5*6 contexts, all integer decoder state).
 // Holes are the coefficients whose integer is zero (decoder integer state, identical on every ISA path; flag bit 7
 // of the version byte, set since v0.56 and required).
 // Version 4 adds the temporal envelope of the noise fill (`tslots` symbols per frame and channel that fills at least
 // one group, steps of `tq` dB around the mean) and the TNS side information of every frame (tns_lo < 48), see
-// lx_fill::State::process (decoder/efx_fill.hpp).
+// lx_fill::State::process (decoder/inf_fill.hpp).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -23,7 +25,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace lx_efx {
+namespace lx_inf {
 
 struct Params { float q=2.0f, max=6.0f, fillmin=3000.f; int bands=3; int tslots=0; float tq=3.0f;
                 int tns_lo=99, tns_order=4, tns_res=4, tns_nsplit=0; int tns_split[3]{}; };
@@ -76,12 +78,30 @@ enum Mode : int { OFF=0, ANALYSE=1, APPLY=2 };
 
 struct Control {
     int mode=OFF; Params p; uint32_t gen=0;
+    // v0.64.3 (encoder): the quantised coordinates of every frame, handed from the quant loop straight to the analysis
+    // decode, which then does not entropy-decode the coefficient stream a second time (the values are the same by
+    // construction; --verify still decodes the finished file from its bytes). One entry per frame, sized before the
+    // quant loop starts; the quant loop fills frame fi before the superframe that holds it is emitted, the analysis
+    // decode reads it after it has received that superframe. Trailing zeros are not stored.
+    struct QFrame { std::vector<int16_t> d; int nA=-1, nB=0; bool wide=false;
+        void set(const int32_t* a,const int32_t* b,int k){
+            int na=k, nb=k; while(na>0 && a[na-1]==0) --na; while(nb>0 && b[nb-1]==0) --nb;
+            bool w=false; for(int i=0;i<na;++i) w|=(a[i]<-32768 || a[i]>32767); for(int i=0;i<nb;++i) w|=(b[i]<-32768 || b[i]>32767);
+            d.resize(size_t(na+nb)*(w?2u:1u)); int16_t* o=d.data();
+            const auto put=[&](const int32_t* q,int n){ for(int i=0;i<n;++i){ const uint32_t u=uint32_t(q[i]); *o++=int16_t(uint16_t(u)); if(w) *o++=int16_t(uint16_t(u>>16)); } };
+            put(a,na); put(b,nb); wide=w; nB=nb; nA=na; }
+        void get(int32_t* a,int32_t* b,int k) const {
+            const int16_t* s=d.data();
+            const auto take=[&](int32_t* q,int n){ for(int i=0;i<n;++i){ if(wide){ const uint32_t lo=uint16_t(s[0]), hi=uint16_t(s[1]); s+=2; q[i]=int32_t(lo|(hi<<16)); } else q[i]=*s++; } for(int i=n;i<k;++i) q[i]=0; };
+            take(a,std::min(nA,k)); if(nA>k) s+=size_t(nA-k)*(wide?2u:1u); take(b,std::min(nB,k)); }
+    };
+    std::vector<QFrame> qfeed; bool qfeed_on=false;
     // ANALYSE: original L/R MDCT per frame (captured by the encoder in coding order)
     std::vector<std::vector<float>> origL, origR; bool capture=false;
     // v0.51 (encoder): energy of the original above the coded range and of its mirror image below it, whole file
     int top100=0; double topHi[2]{}, topSrc[2]{};   // [0] half next to the coded edge, [1] outer half
     size_t pos=0;
-    // v0.55 (encoder): ANALYSE without synthesis - the decoder stops after the EFX analysis of each frame
+    // v0.55 (encoder): ANALYSE without synthesis - the decoder stops after the INF analysis of each frame
     // (no floor fill, TNS synthesis, mirror image or inverse transform); the PCM output then stays silent.
     bool spectra_only=false;
     RangeEnc enc; RangeDec dec; std::vector<uint8_t> payload;
@@ -142,10 +162,10 @@ inline bool parse(const std::vector<uint8_t>& b,Params& p,size_t& off){
 }
 inline void begin_apply(const std::vector<uint8_t>& ext){
     Control& c=control(); c.mode=OFF; ++c.gen;
-    Params p; size_t off=0; if(!parse(ext,p,off)) throw std::runtime_error("unsupported VOX stream: EFX trailer of an encoder older than LX-VOXEL v0.56 or of an unknown one");
+    Params p; size_t off=0; if(!parse(ext,p,off)) throw std::runtime_error("unsupported VOX stream: INF trailer of an encoder older than LX-VOXEL v0.56 or of an unknown one");
     c.p=p; c.payload=ext; c.reset_models(); c.dec.init(c.payload.data()+off,c.payload.size()-off); c.mode=APPLY;
 }
 inline void begin_analyse(const Params& p){ Control& c=control(); c.p=p; c.reset_models(); c.enc=RangeEnc{}; c.mode=ANALYSE; ++c.gen; }
 inline std::vector<uint8_t> end_analyse(){ Control& c=control(); c.mode=OFF; return serialise(c.p,c.enc.finish()); }
 
-} // namespace lx_efx
+} // namespace lx_inf

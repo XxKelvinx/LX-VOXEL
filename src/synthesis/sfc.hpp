@@ -21,7 +21,7 @@ namespace lx_sfc {
 #define LX_SFC_MS_DOMAIN 0
 #endif
 
-// SFC AUTO generator
+// SFC (Spectral Form Continuation) AUTO generator
 // ------------------
 // Decoder-side local spectral continuation in the transform domain.
 //

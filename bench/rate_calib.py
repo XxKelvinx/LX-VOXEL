@@ -4,7 +4,7 @@
     python -I bench/rate_calib.py --report TAG [TAG2 ...]
 
 Je Lied und Rate ein Durchlauf (LX_EXACT_RATE=0, LX_TIME=1), aus der Zeile "rate:" des Encoders: Kernziel T, Kern C,
-EFX E und Datei F (kbit/s). Ergebnis: bench/results/rate_calib_<TAG>.tsv. --report zeigt je Rate das geometrische
+INF E und Datei F (kbit/s). Ergebnis: bench/results/rate_calib_<TAG>.tsv. --report zeigt je Rate das geometrische
 Mittel von C/T und F/nominal samt Streuung (Spanne der mittleren 80 %).
 """
 import math
@@ -60,11 +60,11 @@ def main():
     tmp = os.path.join(HERE, "tmp", "ratecal", tag); os.makedirs(tmp, exist_ok=True); os.makedirs(RES, exist_ok=True)
     jobs = [(r, s) for r in rates for s in songs(sets)]
     jobs.sort(key=lambda j: j[1][0] != "full")          # lange Lieder zuerst
-    pat = re.compile(r"rate: target ([\d.]+)\s+core ([\d.]+)\s+efx ([\d.]+)\s+file ([\d.]+)")
+    pat = re.compile(r"rate: target ([\d.]+)\s+core ([\d.]+)\s+inf ([\d.]+)\s+file ([\d.]+)")
 
     def one(j):
         r, (sset, k, src) = j
-        out = os.path.join(tmp, f"{sset}_{k}_{r}.vox")
+        out = os.path.join(tmp, f"{sset}_{k}_{r}.voxel")
         p = subprocess.run([exe, src, "--kbps", str(r), "-", out], capture_output=True, text=True, env=envx)
         m = pat.search(p.stderr)
         if p.returncode != 0 or not m: return None
@@ -75,7 +75,7 @@ def main():
     workers = 12   # ganze Lieder brauchen ~0,5 GB je Lauf
     with ThreadPoolExecutor(workers) as ex: res = [x for x in ex.map(one, jobs) if x]
     with open(os.path.join(RES, f"rate_calib_{tag}.tsv"), "w") as f:
-        f.write("rate\tset\tsong\ttarget\tcore\tefx\tfile\n")
+        f.write("rate\tset\tsong\ttarget\tcore\tinf\tfile\n")
         for x in sorted(res): f.write("\t".join(str(v) for v in x) + "\n")
     print(f"{len(res)} von {len(jobs)} Laeufen"); report([tag])
 

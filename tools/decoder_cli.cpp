@@ -16,12 +16,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc < 3) {
-        std::cerr << "usage: lxvoxel-dec input.vox output.f32\n";
+        std::cerr << "usage: lxvoxel-dec input.voxel output.f32\n";
         return 2;
     }
     try {
         const bool in_pipe = std::string(argv[1]) == "-", out_pipe = std::string(argv[2]) == "-";
-        if (in_pipe) {   // whole .vox from stdin into memory
+        if (in_pipe) {   // whole .voxel from stdin into memory
 #if defined(_WIN32)
             _setmode(_fileno(stdin), _O_BINARY);
 #endif

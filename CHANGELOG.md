@@ -4,6 +4,27 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.65.3 (2026-12-07)
+
+- **Smaller Windows release: 12.5 MB unpacked instead of 42.4 MB (zip 5.3 MB instead of 13.1 MB).** Packaging
+  changes only, no change to the code:
+  (1) GCC/Clang Release builds leave the symbol tables out (`LXVOXEL_STRIP`, on by default; about 2 MB of every
+  MinGW program).
+  (2) `-DLXVOXEL_LIBJXL_SHARED=ON` builds libjxl as shared libraries next to the tools (`libjxl.dll`,
+  `libjxl_threads.dll`, `libjxl_cms.dll`) instead of a copy inside each of `lxvoxel-enc`, `lxvoxel-mux` and
+  `lxvoxel-play`.
+  (3) `-DLXVOXEL_LIBJXL_SMALL=ON` builds libjxl for the baseline instruction set only (Highway
+  `HWY_COMPILE_ONLY_STATIC`): libjxl.dll 4.2 MB instead of 5.9 MB, a cover converts about 5 % slower, the JPEG XL
+  cover is byte-identical.
+  (4) `-DLXVOXEL_STATIC_RUNTIME=OFF` (MinGW) puts the C++ runtime (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`,
+  `libwinpthread-1.dll`, 2.7 MB together) once next to the tools instead of about 1.5 MB inside each of the six
+  programs; the Explorer property handler keeps it inside, because Explorer would not find the DLLs.
+  The Windows release uses all four; the defaults stay as before (static, one file per tool), apart from the strip.
+  The runtime licenses (GPL-3.0 with the GCC Runtime Library Exception, winpthreads MIT) are in the package.
+- Same output as v0.65.2: the encoder writes the same file apart from the version tag (a FLAC with a JPEG cover
+  decodes to the same samples with both versions), a PNG cover muxes to the same bytes, `lxvoxel-play --pcm-out`
+  equals `lxvoxel-dec`, and the tools run from the package folder with only Windows on the path.
+
 ## v0.65.2 (2026-12-07)
 
 - **Builds with MSVC (Visual Studio 2022).** `cmake -G "Visual Studio 17 2022"` builds every program, the DLL and

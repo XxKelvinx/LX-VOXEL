@@ -883,8 +883,9 @@ losslessly made four real covers 3.3 to 4.6 times larger, because the JPEG noise
 instead take over the JPEG's DCT coefficients and code them better: the same pixels, 191980 -> 168384 bytes (-12 %)
 on a 1400x1400 cover, and the original JPEG can be rebuilt. PNG and BMP are pixel pictures, so they become lossless
 JPEG XL; the PNG and BMP reader is the codec's own (about 330 lines with the inflate) because a picture library
-would be larger than the job. libjxl is linked statically (about 6 MB of each program that has it), which is why it
-is a build option. Lossy JPEG XL is never chosen by default: a cover is decoded once per play, it is small next to
+would be larger than the job. libjxl is about 6.5 MB, which is why it is a build option; linked statically it sits
+in each program that has it, and the Windows release (v0.65.3) ships it once as shared libraries next to the tools
+(`LXVOXEL_LIBJXL_SHARED`, built for the baseline instruction set only with `LXVOXEL_LIBJXL_SMALL`). Lossy JPEG XL is never chosen by default: a cover is decoded once per play, it is small next to
 the audio, and a second lossy step would only lose detail. A picture that cannot be converted is left out instead of
 stopping the encode, because the audio is the point of the file. The audio is not touched: a FLAC, a WAV and an AIFF
 encoded before and after this change decode to the same samples.

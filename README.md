@@ -12,7 +12,7 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.65.2. The file format still changes between versions, and a
+It is still experimental. The current version is v0.65.3. The file format still changes between versions, and a
 decoder reads only the files of its own format version (the v0.65 decoder reads files from v0.64 on; older
 files are rejected).
 
@@ -161,10 +161,15 @@ writes files that are not byte-identical to those of the MinGW build (sizes with
 decoder output differs from the GCC decoder's by less than 1e-6 (about -120 dB) on the same file. Both decoders
 read every file. A Debug configuration builds as well.
 
-The encoder, `lxvoxel-mux` and `lxvoxel-play` link libjxl 0.11.1 statically for the covers. CMake downloads it
+The encoder, `lxvoxel-mux` and `lxvoxel-play` link libjxl 0.11.1 for the covers (statically by default). CMake downloads it
 (with its submodules) on the first configure, unless `-DLXVOXEL_LIBJXL_SOURCE_DIR=PATH` or `external/libjxl` points
 to a copy. brotli comes from the system (MSYS2: `mingw-w64-x86_64-brotli`). `-DLXVOXEL_LIBJXL=OFF` builds without
-it; then only covers that are JPEG XL already are taken over.
+it; then only covers that are JPEG XL already are taken over. `-DLXVOXEL_LIBJXL_SHARED=ON` builds libjxl as shared
+libraries next to the tools instead of a copy in each of them (the Windows release does this). GCC and Clang Release
+builds leave the symbol tables out of the programs (`-DLXVOXEL_STRIP=OFF` keeps them). The Windows release also uses
+`-DLXVOXEL_LIBJXL_SMALL=ON` (libjxl for the baseline instruction set only, much smaller, covers convert a little
+slower) and, with MinGW, `-DLXVOXEL_STATIC_RUNTIME=OFF` (the C++ runtime DLLs once next to the tools instead of
+inside each of them).
 
 On x86, encoder and decoder pick SSE4.1 or AVX2+FMA at run time; SSE4.1 is the minimum, so CPUs without AVX2 work
 and since v0.64.1 they encode as fast as with v0.63 again. On 64-bit ARM both use NEON: built with GCC and checked

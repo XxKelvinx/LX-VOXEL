@@ -588,7 +588,8 @@ Albums, covers and streaming (v0.65):
   larger than a JPEG's lossless repack, or than a lossless JPEG XL input, is not used. In `lxvoxel-mux` it also
   applies to the covers already in the inputs. A picture of the input that cannot be converted is left out with a
   warning; a `--cover` that cannot is an error. Without libjxl only JPEG XL pictures are taken over. A file from
-  before v0.65 keeps its JPEG or PNG trailer cover for `lxvoxel_decoder_get_cover_art`; `lxvoxel-mux` converts it.
+  before v0.65 may hold a JPEG or PNG cover in its trailer: the decoder and the C API do not hand it out, and
+  `lxvoxel-mux` (with libjxl) converts it to JPEG XL when it turns the file into the container.
 - `lxvoxel-serve` sends a playlist in real time over TCP, `--lead` seconds (default 3) ahead of the playing
   position, every listener with its own send queue. A listener who joins in the middle gets STREAM, the current
   track with the catch-up flag and `play_from` = the sample playing now, its covers and every superframe sent so
@@ -619,12 +620,12 @@ C API (`include/lxvoxel/lxvoxel.h`, shared library `lxvoxel`), decoder only:
 | `lxvoxel_decoder_read_f32` | pull interleaved float PCM in chunks |
 | `lxvoxel_decoder_seek` | set the read position (sample frame index) |
 | `lxvoxel_decoder_get_metadata_text` | text field by `lxvoxel_metadata_field` |
-| `lxvoxel_decoder_get_cover_art` | cover image bytes, MIME type, description, size |
+| `lxvoxel_decoder_get_cover_art` | the first cover: JPEG XL bytes, MIME type, description, size |
 | `lxvoxel_decoder_get_average_bitrate` | average bitrate of the audio part |
 | `lxvoxel_decoder_last_error`, `lxvoxel_version_string` | diagnostics |
 | `lxvoxel_decoder_get_track_count`, `_get_track_info` | tracks of a container: first frame in the PCM, length, number of covers (a file before v0.65 is one track) |
 | `lxvoxel_decoder_get_track_text` | text field of one track |
-| `lxvoxel_decoder_get_track_cover` | one cover of a track: JPEG XL bytes, MIME type, format, lossless/lossy, size (JPEG or PNG only for the trailer cover of a file before v0.65) |
+| `lxvoxel_decoder_get_track_cover` | one cover of a track: JPEG XL bytes, MIME type, lossless/lossy, size |
 | `lxvoxel_decoder_get_stream_name` | album or playlist name |
 
 Decoding is eager: `open` decodes the whole file into memory (including the PS upmix); read and seek work on that

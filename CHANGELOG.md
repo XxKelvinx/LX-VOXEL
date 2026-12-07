@@ -18,7 +18,8 @@ bitstream inside is that of v0.64.6 (minor 48); what changed is the layout aroun
   decoded track is exactly its input. A song cut at samples 300001 and 650007 into three tracks and joined again
   decodes to its exact length, every track at lag 0, with no more error at the seams than a one-piece encode.
 - **Covers, JPEG XL only.** The container stores pictures as JPEG XL and nothing else, so a player needs one image
-  decoder. Encoder: `--cover FILE` (JPEG, PNG, BMP or JPEG XL), `--cover-type N`, `--no-cover`, `--cover-as
+  decoder; the C API hands out JPEG XL only (the JPEG or PNG cover of a file from before v0.65 is not passed on,
+  `lxvoxel-mux` converts it), and the code that wrote the old trailer is gone. Encoder: `--cover FILE` (JPEG, PNG, BMP or JPEG XL), `--cover-type N`, `--no-cover`, `--cover-as
   jxl-lossless|jxl-lossy` with `--jxl-distance`. See the cover entry below.
 - **New tools.** `lxvoxel-mux` joins `.voxel` files into an album, sets tags, adds, replaces and converts covers and
   takes tracks out, without decoding. `lxvoxel-serve` streams a playlist live over TCP; a listener who joins in the

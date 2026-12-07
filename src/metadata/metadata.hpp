@@ -64,11 +64,6 @@ struct Metadata {
     void set(Field field, std::string value);
 };
 
-// Writes a metadata block and its fixed EOF locator. The locator is written
-// even for empty metadata so the exact encoded-audio size remains available.
-uint64_t write_trailer(FILE* file, uint64_t audio_bytes, const Metadata& metadata);
-// Metadata block + EOF locator as bytes (what write_trailer writes).
-std::vector<uint8_t> trailer_bytes(uint64_t audio_bytes, const Metadata& metadata);
 // In-memory .voxel: the path "-" writes here (vox_beta::Writer) and decode_file("-") reads from here,
 // so benchmark pipes never touch the disk.
 std::string& memory_vox();

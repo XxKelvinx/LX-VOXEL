@@ -197,6 +197,9 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
 
 ### Albums, covers and streaming (v0.65)
 
+**Cover art in LX-VOXEL is JPEG XL, nothing else.** The encoder converts what it gets (see below); a `.voxel` file
+never contains a JPEG, PNG or any other picture format, so a player needs exactly one image decoder.
+
 A `.voxel` file is a container of tracks that play without a gap, with their tags and cover pictures, and the same
 bytes can be sent as a live stream.
 
@@ -207,8 +210,8 @@ lxvoxel-play album.voxel
 lxvoxel-serve --loop album.voxel            (another machine: lxvoxel-play tcp://HOST:7480)
 ```
 
-- The `.voxel` format stores pictures as JPEG XL only, so a player needs one image decoder. The encoder takes JPEG,
-  PNG, BMP and JPEG XL and converts them itself with the built-in libjxl, no other program needed:
+- The encoder reads covers from JPEG, PNG, BMP and JPEG XL files and stores all of them as JPEG XL, with the
+  built-in libjxl, no other program needed:
   - a JPEG is repacked through JPEG XL's lossless JPEG recompression: the same pixels, about 12 % smaller, and the
     original JPEG file can be restored from it;
   - a PNG or BMP is decoded (own code: every PNG colour type and bit depth, palettes, transparency, interlacing,

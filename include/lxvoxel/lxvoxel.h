@@ -81,27 +81,21 @@ typedef struct lxvoxel_track_info {
     uint32_t reserved;
 } lxvoxel_track_info;
 
-/* Every cover of a v0.65 file is JPEG XL. JPEG and PNG appear only for the trailer cover of a file from before
-   v0.65 (track 0, index 0). */
-typedef enum lxvoxel_cover_format {
-    LXVOXEL_COVER_JPEG = 1,
-    LXVOXEL_COVER_PNG = 2,
-    LXVOXEL_COVER_JXL = 4
-} lxvoxel_cover_format;
+/* Covers are JPEG XL only. A JPEG given to the encoder is stored through JPEG XL's lossless JPEG recompression. */
 typedef enum lxvoxel_cover_compression {
     LXVOXEL_COVER_UNKNOWN = 0,
     LXVOXEL_COVER_LOSSLESS = 1,
     LXVOXEL_COVER_LOSSY = 2
 } lxvoxel_cover_compression;
+
 typedef struct lxvoxel_cover {
     const uint8_t* data;
     size_t size;
-    const char* mime_type;          /* image/jxl (image/jpeg or image/png only from files before v0.65) */
+    const char* mime_type;          /* always image/jxl: LX-VOXEL stores covers as JPEG XL only */
     const char* description;
     uint32_t picture_type;          /* as in ID3v2 / FLAC: 3 front cover, 4 back, 6 media, 0 other */
     uint32_t width;
     uint32_t height;
-    uint32_t format;                /* lxvoxel_cover_format */
     uint32_t compression;           /* lxvoxel_cover_compression; a recompressed JPEG counts as lossless */
     uint32_t reserved;
 } lxvoxel_cover;

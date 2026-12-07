@@ -69,6 +69,8 @@ const char* lxvoxel_decoder_get_metadata_text(
 int lxvoxel_decoder_get_cover_art(const lxvoxel_decoder* d, lxvoxel_cover_art* cover) {
     if (!d || !cover || !d->audio.metadata.has_cover) return -1;
     const auto& source = d->audio.metadata.cover;
+    // JPEG XL only (a file from before v0.65 may carry a JPEG or PNG: not handed out; lxvoxel-mux converts it)
+    if (!lxvoxel::container::is_jxl(source.data.data(), source.data.size())) return -1;
     cover->data = source.data.data();
     cover->size = source.data.size();
     cover->mime_type = source.mime_type.c_str();
@@ -137,11 +139,11 @@ int lxvoxel_decoder_get_track_cover(const lxvoxel_decoder* d, uint32_t track, ui
     std::memset(cover, 0, sizeof *cover);
     if (d->audio.tracks.empty()) {   // a file from before v0.65: the cover of its trailer
         const auto& m = d->audio.metadata;
-        if (index != 0 || !m.has_cover) return -1;
+        if (index != 0 || !m.has_cover || !lxvoxel::container::is_jxl(m.cover.data.data(), m.cover.data.size())) return -1;
         cover->data = m.cover.data.data(); cover->size = m.cover.data.size();
         cover->mime_type = m.cover.mime_type.c_str(); cover->description = m.cover.description.c_str();
         cover->picture_type = m.cover.picture_type; cover->width = m.cover.width; cover->height = m.cover.height;
-        cover->format = m.cover.mime_type == "image/png" ? LXVOXEL_COVER_PNG : m.cover.mime_type == "image/jxl" ? LXVOXEL_COVER_JXL : LXVOXEL_COVER_JPEG;
+        cover->mime_type = lxvoxel::container::COVER_MIME;
         return 0;
     }
     const auto& covers = d->audio.tracks[track].covers;
@@ -150,7 +152,7 @@ int lxvoxel_decoder_get_track_cover(const lxvoxel_decoder* d, uint32_t track, ui
     cover->data = c.data.data(); cover->size = c.data.size();
     cover->mime_type = lxvoxel::container::COVER_MIME; cover->description = c.description.c_str();
     cover->picture_type = c.picture_type; cover->width = c.width; cover->height = c.height;
-    cover->format = LXVOXEL_COVER_JXL; cover->compression = c.compression;
+    cover->compression = c.compression;
     return 0;
 }
 

@@ -22,6 +22,8 @@ struct DecodedPcm {
     // Text tags of WAV (LIST/INFO) and AIFF (NAME, AUTH, ...) under Vorbis-comment keys (TITLE, ARTIST, ...).
     // FLAC tags and cover art are read by lxvoxel::metadata::read_flac.
     std::vector<std::pair<std::string, std::string>> tags;
+    // The ID3v2 tag of an "id3 " / "ID3 " chunk as it is (read by lxvoxel::metadata::read_id3v2): text and pictures.
+    std::vector<uint8_t> id3;
 };
 
 // Throws std::runtime_error unless the layout is one the encoder takes: mono or stereo, 8 to 384 kHz.

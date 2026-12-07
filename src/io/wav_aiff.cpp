@@ -130,6 +130,8 @@ DecodedPcm decode_wav(const uint8_t* d, size_t size) {
                     format = le16(f + 24);
                 }
                 have_format = true;
+            } else if (tag(id, "id3 ") || tag(id, "ID3 ")) {
+                if (pcm.id3.empty()) pcm.id3.assign(d + pos, d + pos + size_t(std::min(length, available)));
             } else if (tag(id, "LIST") && length >= 4 && tag(d + pos, "INFO")) {
                 size_t q = pos + 4;
                 const size_t end = pos + size_t(length);
@@ -210,6 +212,8 @@ DecodedPcm decode_aiff(const uint8_t* d, size_t size) {
             const uint64_t offset = std::min<uint64_t>(be32(c), length - 8);
             data = c + 8 + offset;
             data_bytes = length - 8 - offset;
+        } else if (tag(id, "ID3 ") || tag(id, "id3 ")) {
+            if (pcm.id3.empty()) pcm.id3.assign(c, c + size_t(length));
         } else if (tag(id, "NAME")) add_tag(pcm, "TITLE", c, size_t(length));
         else if (tag(id, "AUTH")) add_tag(pcm, "ARTIST", c, size_t(length));
         else if (tag(id, "(c) ")) add_tag(pcm, "COPYRIGHT", c, size_t(length));

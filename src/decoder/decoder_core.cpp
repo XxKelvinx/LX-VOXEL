@@ -534,6 +534,9 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
         if(!side_dec.done())throw std::runtime_error("side stream length mismatch");
         if(!tile_fed && !tile_dec.done())throw std::runtime_error("coefficient stream length mismatch");
         globalFrame+=nframes;
+        // v0.64.7: samples before pos - K_LONG are final (the next frame overlaps at most half a long block back)
+        if(decoded.progress) decoded.progress(globalFrame>=vh.frame_count? vh.total_samples_per_channel
+            : std::min<uint64_t>(vh.total_samples_per_channel,pos>size_t(K_LONG)? uint64_t(pos-size_t(K_LONG)) : 0u));
     }
     return 0;
 }

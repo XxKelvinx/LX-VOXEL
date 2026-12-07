@@ -1,6 +1,6 @@
-# LX-VOXEL architecture (v0.64.6)
+# LX-VOXEL architecture (v0.65.0)
 
-This document describes how LX-VOXEL v0.64.6 works. It is written from the source code, not from older design notes.
+This document describes how LX-VOXEL v0.65.0 works. It is written from the source code, not from older design notes.
 Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`. Section 13 lists the
 main design decisions with the reasons and measurements behind them.
 
@@ -34,9 +34,10 @@ hits the requested size.
 | `src/decoder/decoder_core.cpp` | the decoder (compiled once per ISA) |
 | `src/decoder/dispatch.cpp` | ISA selection, INF setup from the trailer, PS upmix (`decode_file`) |
 | `src/dsp/` | DSP kernels, CPU detection (`cpu_dispatch.hpp`), large-page allocation on Linux (`huge_alloc.cpp`) |
-| `src/bitstream/format.hpp`, `src/metadata/` | file header, superframe framing, metadata trailer |
+| `src/bitstream/format.hpp`, `src/metadata/` | LX header, superframe framing, tags; the Writer puts them into the container |
+| `src/container/` | the `.voxel` container (v0.65): packets (`container`), covers (`cover`: JPEG XL header; `picture_decode`: PNG and BMP reader; `cover_jxl`: libjxl), LX tracks, old layout and running decoder (`lx_track`), byte sources, TCP and demultiplexer (`stream`) |
 | `src/api/lxvoxel_c.cpp`, `include/lxvoxel/` | C API of the decoder library, version numbers |
-| `tools/` | command-line front ends of encoder and decoder (ISA dispatch, `--cpu-info`) |
+| `tools/` | command-line front ends of encoder and decoder (ISA dispatch, `--cpu-info`), `lxvoxel-mux`, `lxvoxel-serve`, `lxvoxel-play` |
 
 ## 1. Signal path
 
@@ -386,14 +387,50 @@ shapes at one of 16 positions in the band with a 3-bit amplitude. The band is th
 
 ## 8. File format
 
+Since v0.65 a `.voxel` file is a sequence of packets (`src/container/container.hpp`). The same bytes work as a file,
+through a pipe and as a live TCP stream, and one file can hold several tracks that play without a gap (an album).
+
 ```
-Header                56 bytes
-Superframe 0..S-1     32 frames each (the last may be shorter)
-Metadata block        "LXMD" + entries
-Footer                "LXMF", 32 bytes at end of file
+STREAM                    stream information: album or playlist name, live flag
+TRACK                     a track begins: LX setup, exact length, tags, number of covers
+COVER       x covers      the pictures of the track
+AUDIO       x superframes one LX superframe each
+TRACK_END                 the track is complete
+TRACK ... TRACK_END       further tracks, without a gap
+END
 ```
 
-### Header (`src/bitstream/format.hpp`, little-endian, packed)
+Every packet is a 16-byte header, the payload and the CRC-32 of the payload (20 bytes per packet, little-endian):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | sync `"VOXL"` |
+| 4 | u8 | type: 1 STREAM, 2 TRACK, 3 COVER, 4 AUDIO, 5 TRACK_END, 6 END; unknown types are skipped |
+| 5 | u8 | flags: 1 = catch-up (live: the listener joined in the middle of this track) |
+| 6 | u16 | packet number within the track, 0 at TRACK |
+| 8 | u32 | payload bytes (at most 64 MiB; AUDIO at most 2^17 + 64) |
+| 12 | u16 | low half of the CRC-32 of bytes 0 to 11 |
+| 14 | u16 | 0 |
+
+A reader looks for the sync word, checks both CRCs and after damage skips to the next valid packet. A gap in the
+packet numbers marks the rest of that track as lost: the entropy models run over the whole track, so it cannot be
+decoded past the gap. Every other track is intact and keeps its place (`lxvoxel-dec` puts silence of the lost
+track's length there, the player plays the lost track up to the gap).
+
+**TRACK** (`TrackInfo`): running number, codec (1 = LX), channels, sample rate, exact samples per channel, delay
+(always 0: LX-VOXEL has no encoder delay, sample n of a decoded track is sample n of its input), bit rate, number
+and bytes of the AUDIO packets, `play_from` (live catch-up: the first sample to play, else 0), the tags as
+Vorbis-comment pairs in UTF-8 (TITLE, ARTIST, ALBUM, TRACKNUMBER, ...), the number of covers, and the setup: the
+LX header (below), the INF entry and the PS entry, each with its length. A player plays exactly `samples` of every
+track and starts the next one on the following sample.
+
+**COVER**: index, picture type (ID3v2/FLAC numbering, 3 = front cover), compression (lossless or lossy), a zero
+byte, width, height, description and the bytes of a JPEG XL picture (bare codestream or container). JPEG XL is the
+only picture format; a reader refuses a COVER packet whose bytes do not start like JPEG XL. The compression comes
+from the image header: an image that is not XYB-coded is lossless (libjxl at distance 0, or a recompressed JPEG,
+which gives back the original JPEG file). The encoder and `lxvoxel-mux` convert every picture (section 10).
+
+### LX header (`src/bitstream/format.hpp`, inside TRACK, little-endian, packed)
 
 | Offset | Type | Field | Value / meaning |
 |---|---|---|---|
@@ -433,29 +470,28 @@ Frames have variable length, so a superframe of 32 frames covers 12288 to 32768 
 The payload follows: side stream, coefficient stream, then the raw escape streams of the step codes and the L/R
 ratios. Their sizes are the first symbols of the side stream; the syntax also has a raw stream for coefficient
 magnitudes, which must be empty. Entropy models are not reset at superframe boundaries, so there is no random access
-inside a file.
+inside a track. Each superframe is one AUDIO packet; tools split the LX stream into packets by the superframe
+header alone, without decoding.
 
-### Metadata and cover art
+### Files from before v0.65
 
-The trailer is a block `"LXMD"` (version 1, entry count) with typed entries, followed by a 32-byte footer `"LXMF"`
-holding the offset and size of the block and a CRC-32. The footer is always written, so the size of the audio part
-is known. Entries: UTF-8 text fields 1-14 (title, artist, album, album artist, genre, date, track / track total,
-disc / disc total, composer, comment, copyright, encoder), cover art 0x100 (picture type, size, depth, MIME type,
-description, image bytes), INF 0x200, PS 0x201. The encoder copies FLAC Vorbis comments and PICTURE blocks unchanged
-and the text tags of WAV (`LIST/INFO`) and AIFF files (`--no-metadata` skips them; INF and PS are still written). A damaged trailer (bad footer, CRC mismatch or malformed
-block) is discarded as a whole and never invalidates the audio, but it drops INF, TNS and PS together with the tags:
-the file then decodes as core only. Tools that rewrite tags must keep entries 0x200 and 0x201.
+Up to v0.64.6 a `.voxel` was one LX stream: the header above, the superframes, then a metadata block `"LXMD"` with
+typed entries (text fields 1-14, cover art 0x100, INF 0x200, PS 0x201) and a 32-byte footer `"LXMF"` with its
+offset, size and CRC-32. The decoder still reads these files, `lxvoxel-dec --info` shows them as "single LX stream
+(before v0.65)", and `lxvoxel-mux` turns them into the container without decoding (one track). The encoder writes
+only the container.
 
 ### Compatibility
 
-The decoder accepts major 0 with minor 48 (since v0.64.5) or 47 (v0.64 to v0.64.4; the two differ only in bits
-17 to 27 of `reserved[3]`, which are zero in minor 47), flags exactly 0x0709 or 0x0F09,
-`reserved[0]` = 0, an INF entry of version 2 or 4 with bit 7 set, and a PS entry of version 1. An INF entry of
-another version makes the file fail to open; a PS entry of version 2 (hybrid files of v0.59 to v0.64.2) is refused
-with an error. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected. Files
-of encoders before v0.64 fail the minor check and are refused; the older syntax variants and quantiser families are
-no longer decoded. Decoders before v0.64.5 refuse current files for the same reason. The format is still changing:
-the minor goes up whenever old decoders could not read new files correctly.
+The decoder reads both layouts. Inside, it accepts LX major 0 with minor 48 (since v0.64.5) or 47 (v0.64 to
+v0.64.4; the two differ only in bits 17 to 27 of `reserved[3]`, which are zero in minor 47), flags exactly 0x0709
+or 0x0F09, `reserved[0]` = 0, an INF entry of version 2 or 4 with bit 7 set, and a PS entry of version 1. An INF
+entry of another version makes the file fail to open; a PS entry of version 2 (hybrid files of v0.59 to v0.64.2) is
+refused with an error. Inside the superframes a set tonal-line flag or a non-empty raw magnitude stream is rejected.
+Files of encoders before v0.64 fail the minor check and are refused. The LX bitstream inside the container is that
+of v0.64.6, so the minor stayed at 48; a decoder before v0.65 refuses a container file at its first four bytes
+(`"VOXL"` instead of `"VOX\0"`). The format is still changing: the minor goes up whenever old decoders could not
+read new files correctly.
 
 ## 9. CPU dispatch and threads
 
@@ -496,8 +532,13 @@ finished file once more and compares it with the encoder's own decode.
   - AIFF and AIFF-C: big-endian PCM of 8 to 32 bits, `sowt` (little-endian), `fl32`/`fl64` float.
   - Integer samples become float by a division by full scale (exact up to 24 bits). Mono or stereo at 8 to
     384 kHz; more channels are refused.
-  - Tags: FLAC `VORBIS_COMMENT` and `PICTURE` blocks (`src/metadata/metadata.cpp`), WAV `LIST/INFO`, AIFF `NAME`,
-    `AUTH`, `(c) ` and `ANNO`; `--no-metadata` skips them.
+  - Tags (`src/metadata/metadata.cpp`), in this order, a later source only filling keys that are still missing:
+    every FLAC `VORBIS_COMMENT` entry and every `PICTURE` block; ID3v2.2/2.3/2.4 from a WAV `id3 `/`ID3 ` chunk, an
+    AIFF `ID3 ` chunk, or in front of a FLAC that has neither (text frames mapped to Vorbis keys, v2.4 multiple
+    values, TXXX under its description, COMM, APIC/PIC as pictures, unsynchronisation and extended headers); WAV
+    `LIST/INFO`; AIFF `NAME`, `AUTH`, `(c) ` and `ANNO`. "x/y" in TRACKNUMBER or DISCNUMBER is split into the
+    number and TRACKTOTAL/DISCTOTAL, empty values and the input's ENCODER are dropped, and `ENCODER=LX-VOXEL
+    <version>` is added. The front cover goes first. `--no-metadata` skips all of it.
   - Anything else is raw interleaved 48 kHz stereo float32 (no header, not resampled) if its name ends in `.f32`,
     `.raw`, `.pcm`, `.bin`, `.dat` or has no extension, or if it comes from stdin; other names are refused.
   Mono is copied to both channels. Any rate other than 48 kHz is converted
@@ -517,11 +558,54 @@ finished file once more and compares it with the encoder's own decode.
 
 ```
 lxvoxel-enc INPUT --kbps RATE [OUTPUT.voxel | -o OUTPUT.voxel] [--exact-fbr] [--mono|--ps|--stereo] [--no-metadata] [--verify]
+            [--cover FILE [--cover-type N]]... [--no-cover] [--cover-as jxl-lossless|jxl-lossy] [--jxl-distance D]
 lxvoxel-enc INPUT.f32 --kbps RATE [RECON.f32|-] [OUTPUT.voxel]       (raw input and stdin: no file unless named)
-lxvoxel-dec INPUT.voxel [OUTPUT.wav | OUTPUT.f32 | -] [--bits 16|24|32] [--no-dither] [--wav|--raw]
-lxvoxel-dec --info INPUT.voxel
+lxvoxel-dec INPUT.voxel [OUTPUT.wav | OUTPUT.f32 | -] [--bits 16|24|32] [--no-dither] [--wav|--raw] [--track N]
+lxvoxel-dec --info INPUT.voxel        lxvoxel-dec INPUT.voxel --covers DIR
+lxvoxel-mux -o ALBUM.voxel [--name TEXT] [--cover-as FMT] [--album-cover FILE [--replace-covers]]
+            IN.voxel [--track N] [--cover FILE] [--no-cover] [--tag KEY=VALUE]... [IN.voxel ...]
+lxvoxel-serve [--port 7480] [--name TEXT] [--loop] [--lead S] IN.voxel [IN.voxel ...]
+lxvoxel-play INPUT.voxel | - | tcp://HOST:PORT [--track N] [--no-window] [--pcm-out FILE|-]   (Windows)
 lxvoxel-enc --cpu-info        lxvoxel-dec --cpu-info
 ```
+
+Albums, covers and streaming (v0.65):
+
+- `lxvoxel-dec` decodes every track of a container back to back (`--track N` one of them); `--info` lists the
+  tracks with their first sample, tags and covers; `--covers DIR` writes the pictures (`.jxl`).
+- `lxvoxel-mux` joins `.voxel` files (any layout, every track in them) into one container without decoding, sets
+  tags per track, adds or replaces covers and takes single tracks out (`-o one.voxel album.voxel --track 3`).
+  Inputs can be files, `-` or `tcp://HOST:PORT`, so it can also record a live stream.
+- Covers: `--cover` and the pictures of the input can be JPEG, PNG, BMP or JPEG XL; everything is stored as JPEG
+  XL by libjxl, linked into `lxvoxel-enc`, `lxvoxel-mux` and `lxvoxel-play` (`src/container/cover_jxl.cpp`, build
+  option `LXVOXEL_LIBJXL`, effort 7, N-1 threads):
+  - JPEG: lossless JPEG recompression (the DCT coefficients are kept, with the data to rebuild the original file);
+  - PNG and BMP: decoded by `src/container/picture_decode.cpp` (own inflate; PNG colour types 0/2/3/4/6 at every
+    bit depth, palette, tRNS, Adam7, iCCP; BMP 1/4/8-bit palette, 24 and 32 bit, alpha only with an alpha mask)
+    and coded losslessly (modular, 8 or 16 bits, alpha and ICC profile kept, sRGB otherwise);
+  - JPEG XL: stored as it is.
+  `--cover-as jxl-lossy` (`--jxl-distance`, default 1.0) codes the pixels at that distance; a lossy result that is
+  larger than a JPEG's lossless repack, or than a lossless JPEG XL input, is not used. In `lxvoxel-mux` it also
+  applies to the covers already in the inputs. A picture of the input that cannot be converted is left out with a
+  warning; a `--cover` that cannot is an error. Without libjxl only JPEG XL pictures are taken over. A file from
+  before v0.65 keeps its JPEG or PNG trailer cover for `lxvoxel_decoder_get_cover_art`; `lxvoxel-mux` converts it.
+- `lxvoxel-serve` sends a playlist in real time over TCP, `--lead` seconds (default 3) ahead of the playing
+  position, every listener with its own send queue. A listener who joins in the middle gets STREAM, the current
+  track with the catch-up flag and `play_from` = the sample playing now, its covers and every superframe sent so
+  far. The player decodes up to there at once (decoding runs at many times real time) and joins the others on the
+  same sample.
+- `lxvoxel-play` decodes every track while its packets arrive (`container::Decoder`: one thread per track, the PS
+  upmix done step by step, `DecodedAudio::progress` reporting the samples that are final) and starts as soon as the
+  first ones are; the next track follows on the next sample (waveOut, float32). Its window shows the cover, decoded
+  by the linked libjxl (without it through Windows Imaging Component, which needs the JPEG XL image extension). Keys: space pause, N next track, Q quit. `--pcm-out` writes the samples instead of playing
+  them (the tests use it).
+- Checked: one song cut at samples 300001 and 650007 into three tracks decodes to exactly the length of the input,
+  every track at lag 0, with the error at the seams as at the same place in a one-piece encode; the player puts
+  out the same samples as `lxvoxel-dec`, bit for bit, at 96 kbit/s and at 24 kbit/s with PS. Two listeners who
+  joined a live stream after 1 and 9 s got exactly the file decode from their joining sample on. Covers: 48 PNG
+  variants (every colour type and bit depth, with and without tRNS and Adam7, random filters, sizes from 1x1) and
+  5 BMPs (1 and 8-bit palette, 24 bit, 32 bit, 32 bit with an alpha mask) decode from the stored JPEG XL to the
+  same pixels as the input; the ICC profile of a PNG is kept; the lossless/lossy flag matches the header.
 
 `--kbps` must follow the input path and is required: a whole number of at least 16 (kbit/s of the whole file).
 
@@ -538,6 +622,10 @@ C API (`include/lxvoxel/lxvoxel.h`, shared library `lxvoxel`), decoder only:
 | `lxvoxel_decoder_get_cover_art` | cover image bytes, MIME type, description, size |
 | `lxvoxel_decoder_get_average_bitrate` | average bitrate of the audio part |
 | `lxvoxel_decoder_last_error`, `lxvoxel_version_string` | diagnostics |
+| `lxvoxel_decoder_get_track_count`, `_get_track_info` | tracks of a container: first frame in the PCM, length, number of covers (a file before v0.65 is one track) |
+| `lxvoxel_decoder_get_track_text` | text field of one track |
+| `lxvoxel_decoder_get_track_cover` | one cover of a track: JPEG XL bytes, MIME type, format, lossless/lossy, size (JPEG or PNG only for the trailer cover of a file before v0.65) |
+| `lxvoxel_decoder_get_stream_name` | album or playlist name |
 
 Decoding is eager: `open` decodes the whole file into memory (including the PS upmix); read and seek work on that
 buffer.
@@ -550,7 +638,13 @@ buffer.
   AIFF-C variants are refused.
 - The encoder holds the whole file in memory and runs the analysis, one coding pass and the INF pass over it (more
   coding passes with `--exact-fbr`). There is no streaming encoder.
-- The decoder has no random access (entropy models run over the whole file); the C API decodes everything at open.
+- The decoder has no random access inside a track (entropy models run over the whole track); a track of a
+  container can be decoded alone (`--track`). The C API decodes everything at open.
+- The LX decoder keeps process-wide state, so a process decodes one track at a time; the player's next track waits
+  until the current one is decoded (decoding is many times faster than real time).
+- Pictures other than JPEG XL are taken over only in builds with libjxl (`LXVOXEL_LIBJXL`, the default). A JPEG
+  that libjxl cannot recompress (rare coding features) is left out. BMP with 16 bits or RLE compression and
+  animated pictures (only the first frame of an APNG) are not supported. `lxvoxel-play` is Windows only (the other tools build on Linux as well). Live streaming is TCP only.
 - The decoder keeps large arrays on the stack, and the encoder runs the decoder in-process. On Windows the default
   1 MiB stack is not enough: MinGW builds need `-Wl,--stack,268435456` (MSVC `/STACK:268435456`). The repository
   CMake file adds it for both tools. Without it the programs exit with code 127 and no message.
@@ -560,8 +654,8 @@ buffer.
 - The encoder takes all tuning from the fixed profile table (`lxvoxel_release_env()` in `src/release_defaults.hpp`);
   no environment variable overrides it. The only environment variables read are `LX_THREADS` (does not change the
   output) and `LXVOXEL_FORCE_BASELINE` (selects the SSE4.1 path, whose files may differ, section 9).
-- `lxvoxel_decoder_get_average_bitrate` counts only the audio part before the trailer, so it excludes INF and PS,
-  while the encoder's target rate includes them.
+- For files from before v0.65 `lxvoxel_decoder_get_average_bitrate` counts only the audio part before the trailer,
+  so it excludes INF and PS; for container files it is the rate of the first track with its LX header, INF and PS.
 - The profile was tuned against two full-reference metrics (LXP and Zimtohrli) and informal listening, not a formal
   listening test.
 
@@ -752,6 +846,34 @@ of the encode time.
 masters (1.3 on one test file at 96 kbit/s). Float keeps that for whatever plays or measures the file; integer PCM
 has to clip, so it is an option and not the default.
 
+**A packet container instead of a trailer (v0.65).** The metadata trailer of v0.64 sat at the end of the file: a
+player had to read the whole file before it knew the INF and PS parameters, nothing could be streamed, and one file
+held one song. The container puts everything a track needs in front of its audio (the TRACK packet carries the LX
+header, INF and PS), so decoding starts with the first AUDIO packet, a live listener can join at any track, and an
+album is several tracks without a gap. Gapless needs no priming or trimming fields: LX-VOXEL has no encoder delay,
+so a decoded track is exactly as long as its input and starts on its first sample. One AUDIO packet per superframe
+matches the unit the decoder works in; smaller packets would only add headers, because there is no random access
+inside a superframe anyway. The sync word with a CRC on the header and on the payload lets a reader find its way
+after damage, and the packet number per track tells it which track is lost. Cost on 20-second excerpts: +0.22 % of
+the file at 128 kbit/s, +0.55 % at 48, +1.7 % at 16 (20 bytes per packet plus the tag keys); whole songs pay less,
+and `--exact-fbr` still hits the size of the whole file (-0.05 to -0.23 % on 12 encodes from 16 to 160 kbit/s).
+The decoded audio is that of v0.64.6, bit for bit, at 128 kbit/s; at low rates it differs by at most 3.6e-7,
+because the PS upmix now runs step by step and the compiler's fast-math code rounds the moved code differently,
+less than the AVX2 and SSE4.1 paths differ from each other. The decoder library links no image library; covers
+are handed out as JPEG XL bytes.
+
+**Covers in JPEG XL only (v0.65).** One picture format means one image decoder in every player, and JPEG XL can hold
+both kinds of cover without loss. Most covers in music files are JPEGs. Decoding them and storing the pixels
+losslessly made four real covers 3.3 to 4.6 times larger, because the JPEG noise has to be kept exactly. JPEG XL can
+instead take over the JPEG's DCT coefficients and code them better: the same pixels, 191980 -> 168384 bytes (-12 %)
+on a 1400x1400 cover, and the original JPEG can be rebuilt. PNG and BMP are pixel pictures, so they become lossless
+JPEG XL; the PNG and BMP reader is the codec's own (about 330 lines with the inflate) because a picture library
+would be larger than the job. libjxl is linked statically (about 6 MB of each program that has it), which is why it
+is a build option. Lossy JPEG XL is never chosen by default: a cover is decoded once per play, it is small next to
+the audio, and a second lossy step would only lose detail. A picture that cannot be converted is left out instead of
+stopping the encode, because the audio is the point of the file. The audio is not touched: a FLAC, a WAV and an AIFF
+encoded before and after this change decode to the same samples.
+
 **Where the design loses.** Very dense low impulse trains (solo sawtooth bass, a buzzy cello) at 48 to 64 kbit/s:
-there is no pitch pre-filter, and Opus is better there. And anything live: a whole-track look-ahead cannot be
-streamed.
+there is no pitch pre-filter, and Opus is better there. And live input: the encoder needs the whole track before it writes
+the first superframe. A finished file streams live (section 10); a microphone does not.

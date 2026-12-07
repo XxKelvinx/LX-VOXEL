@@ -199,16 +199,25 @@ inline std::vector<uint8_t> analyse(const float* lr,size_t ns,const Params& p,St
 }
 
 // Decoder: upmix of the decoded mono core (interleaved stereo, L = R) in place. Throws on a malformed payload.
-inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){
+// v0.64.7: the upmix as a running object. run(lr, avail) processes every hop whose input lies below avail (or all
+// remaining hops once avail reaches ns) and writes the samples no later hop touches back into lr; it returns how many
+// samples per channel are final. Hop h reads [h*H-H, h*H+H), so writing below the read position of the next hop
+// cannot change its input. apply() is init + run(lr, ns): the same arithmetic in the same order as before.
+struct Upmix {
+    Params p; size_t ns=0, nh=0, nj=0, nb=0, h=0, done_=0; int e[NB_MAX+1]{}; int D=1;
+    std::vector<int> qi, qc; std::vector<std::complex<float>> ph, M, z, IL, IR; std::vector<std::vector<std::complex<float>>> hist;
+    std::vector<float> outL, outR, ga, gb;
+    void init(const std::vector<uint8_t>& pl,size_t ns_){
+    const size_t ns=ns_;
     if(pl.size()>=size_t(HEADER_BYTES) && pl[0]==2) throw std::runtime_error("hybrid stereo file (LX-VOXEL v0.59 to v0.64.2): the mode was removed in v0.64.3, decode it with an older decoder");
     if(pl.size()<size_t(HEADER_BYTES) || pl[0]!=1) throw std::runtime_error("unsupported PS extension");
-    Params p; p.nb=pl[1]; p.phop=pl[2]; p.iid_step=float(pl[3])/4.f; p.iid_max=pl[4]; p.icc=(pl[5]&1u)!=0; p.delay=std::clamp(int((pl[5]>>1)&3u),1,3);
+    p=Params{}; p.nb=pl[1]; p.phop=pl[2]; p.iid_step=float(pl[3])/4.f; p.iid_max=pl[4]; p.icc=(pl[5]&1u)!=0; p.delay=std::clamp(int((pl[5]>>1)&3u),1,3);
     uint32_t nj32=0; std::memcpy(&nj32,&pl[8],4);
     if(p.nb<2 || p.nb>NB_MAX || p.phop<1 || p.iid_max<1 || p.iid_max>30 || p.iid_step<=0.f) throw std::runtime_error("bad PS extension");
-    const size_t nh=hops(ns), nj=pframes(nh,p.phop), nb=size_t(p.nb);
+    this->ns=ns; nh=hops(ns); nj=pframes(nh,p.phop); nb=size_t(p.nb); h=0; done_=0;
     if(nj32!=nj) throw std::runtime_error("PS extension does not match the stream length");
-    int e[NB_MAX+1]; band_edges(p.nb,e);
-    std::vector<int> qi(nj*nb,0), qc(nj*nb,0);
+    band_edges(p.nb,e);
+    qi.assign(nj*nb,0); qc.assign(nj*nb,0);
     { lx_inf::RangeDec dec; dec.init(pl.data()+HEADER_BYTES,pl.size()-size_t(HEADER_BYTES)); Coder cd; cd.init(p);
       for(size_t j=0;j<nj;++j){
         int below=0;
@@ -217,16 +226,18 @@ inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){
             for(size_t b=0;b<nb;++b){ const int d=get(dec,cd.icc[std::min(2,std::abs(below))])-cd.ac; qc[j*nb+b]=std::clamp((j?qc[(j-1)*nb+b]:0)+d,0,ICC_LEVELS-1); below=d; } }
       } }
     // fixed phase pattern of the decorrelator (deterministic)
-    std::vector<std::complex<float>> ph(NBIN);
+    ph.assign(NBIN,{});
     { uint32_t s=0x2545F491u; for(int k=0;k<NBIN;++k){ s=s*1664525u+1013904223u; const double a=2.0*M_PI*double(s>>8)/16777216.0; ph[size_t(k)]=k<2? std::complex<float>(1.f,0.f) : std::complex<float>(float(std::cos(a)),float(std::sin(a))); } }
-    const int D=p.delay;
-    std::vector<std::vector<std::complex<float>>> hist(size_t(D+1),std::vector<std::complex<float>>(NBIN));
-    std::vector<std::complex<float>> M(NBIN), dummy(NBIN), z(N);
-    std::vector<float> outL(ns+size_t(N),0.f), outR(ns+size_t(N),0.f);
-    std::vector<std::complex<float>> IL(NBIN), IR(NBIN);
+    D=p.delay;
+    hist.assign(size_t(D+1),std::vector<std::complex<float>>(NBIN));
+    M.assign(NBIN,{}); z.assign(N,{});
+    outL.assign(ns+size_t(N),0.f); outR.assign(ns+size_t(N),0.f);
+    IL.assign(NBIN,{}); IR.assign(NBIN,{});
+    ga.assign(nb,0.f); gb.assign(nb,0.f);
+    }
+    size_t run(float* lr,size_t avail){
     const auto& win=window(); const float inv=1.f/float(N);
-    std::vector<float> ga(nb), gb(nb);
-    for(size_t h=0;h<nh;++h){
+    for(;h<nh && (avail>=ns || h*size_t(H)+size_t(H)<=avail);++h){
         stft2(lr,2,ns,h,0,1,IL.data(),IR.data());
         for(int k=0;k<NBIN;++k) M[size_t(k)]=0.5f*(IL[size_t(k)]+IR[size_t(k)]);
         auto& cur=hist[h%size_t(D+1)]; cur=M;
@@ -256,7 +267,12 @@ inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){
         for(int n=0;n<N;++n){ const int64_t t=s0+n; if(t<0 || t>=int64_t(ns)) continue; const float w=win[size_t(n)]*inv;
             outL[size_t(t)]+=z[size_t(n)].real()*w; outR[size_t(t)]+=z[size_t(n)].imag()*w; }
     }
-    for(size_t t=0;t<ns;++t){ lr[2*t]=outL[t]; lr[2*t+1]=outR[t]; }
-}
+    const size_t fin= h>=nh? ns : std::min(ns,h>0? (h-1)*size_t(H) : size_t(0));   // the next hop starts at (h-1)*H
+    for(size_t t=done_;t<fin;++t){ lr[2*t]=outL[t]; lr[2*t+1]=outR[t]; }
+    if(fin>done_) done_=fin;
+    return done_;
+    }
+};
+inline void apply(const std::vector<uint8_t>& pl,float* lr,size_t ns){ Upmix u; u.init(pl,ns); u.run(lr,ns); }
 
 } // namespace lx_ps

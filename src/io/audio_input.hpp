@@ -21,6 +21,8 @@ struct AudioInput {
     bool source_float = true;
     // text tags of WAV and AIFF files under Vorbis-comment keys; FLAC tags come from metadata::read_flac
     std::vector<std::pair<std::string, std::string>> tags;
+    // ID3v2 tag of WAV and AIFF files (chunk "id3 " or "ID3 "), raw; see lxvoxel::metadata::read_id3v2
+    std::vector<uint8_t> id3;
 };
 
 const char* format_name(InputFormat format) noexcept;

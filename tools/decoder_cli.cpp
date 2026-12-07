@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -19,6 +20,8 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
+#include "container/cover.hpp"
+#include "container/lx_track.hpp"
 #include "decoder/decoder_core.hpp"
 #include "io/wav_writer.hpp"
 
@@ -37,7 +40,9 @@ void print_help(std::ostream& out) {
         << "                    own output and loses nothing; integer PCM clips at full scale\n"
         << "  --no-dither       16 bit only: round without the triangular dither\n"
         << "  --wav, --raw      choose the output type whatever the name says\n"
-        << "  --info            print length, bit rate and tags of the file; writes no audio\n"
+        << "  --info            print the tracks (length, bit rate, tags, covers); writes no audio\n"
+        << "  --track N         decode only track N (1 = first); default: every track, back to back without a gap\n"
+        << "  --covers DIR      write the cover pictures into DIR (.jxl, as stored)\n"
         << "  --cpu-info        print the selected SSE4.1, AVX2+FMA, or NEON decoder path\n"
         << "Title, artist, album, date, genre, track number, comment and copyright are copied into the WAV file.\n";
 }
@@ -69,6 +74,8 @@ int run(int argc, char** argv) {
     std::vector<std::string> names;
     int bits = 0, force = 0;         // force: 1 = WAV, 2 = raw
     bool dither = true, info = false;
+    int track = -1;
+    std::string covers_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") { print_help(std::cout); return 0; }
@@ -82,6 +89,8 @@ int run(int argc, char** argv) {
         else if (arg == "--wav") force = 1;
         else if (arg == "--raw") force = 2;
         else if (arg == "--info") info = true;
+        else if (arg == "--track" && i + 1 < argc) { track = std::atoi(argv[++i]) - 1; if (track < 0) throw std::runtime_error("--track counts from 1"); }
+        else if (arg == "--covers" && i + 1 < argc) covers_dir = argv[++i];
         else if (arg.size() > 1 && arg[0] == '-') throw std::runtime_error("unknown option: " + arg);
         else names.push_back(arg);
     }
@@ -93,7 +102,7 @@ int run(int argc, char** argv) {
     if (names.size() == 2) {
         out_pipe = names[1] == "-";
         if (!out_pipe) out_path = path_from_utf8(names[1]);
-    } else if (!info) {
+    } else if (!info && covers_dir.empty()) {
         if (in_pipe) throw std::runtime_error("name the output (or \"-\" for stdout) when the input is stdin");
         out_path = path_from_utf8(names[0]);
         out_path.replace_extension(".wav");
@@ -119,23 +128,59 @@ int run(int argc, char** argv) {
         size_t n;
         while ((n = std::fread(buffer, 1, sizeof(buffer), stdin)) > 0) memory.append(buffer, n);
     }
-    lxvoxel::DecodedAudio decoded;
-    lxvoxel::decode_file(path_from_utf8(names[0]), decoded);
-
-    if (info) {
-        const double seconds = decoded.sample_rate ? double(decoded.samples_per_channel) / double(decoded.sample_rate) : 0.0;
-        char length[64];
-        std::snprintf(length, sizeof(length), "%d:%06.3f", int(seconds / 60.0), seconds - 60.0 * int(seconds / 60.0));
-        std::cout << "length: " << length << " (" << decoded.samples_per_channel << " samples, "
-                  << decoded.sample_rate << " Hz, " << decoded.channels << " channels)\n";
-        if (decoded.metadata.average_bitrate_bps)
-            std::cout << "bit rate: " << (double(decoded.metadata.average_bitrate_bps) / 1000.0) << " kbit/s\n";
-        for (const TagName& tag : tag_names)
-            if (const std::string* value = decoded.metadata.find(tag.field)) std::cout << tag.label << ": " << *value << "\n";
-        if (decoded.metadata.has_cover)
-            std::cout << "cover art: " << decoded.metadata.cover.mime_type << ", " << decoded.metadata.cover.data.size() << " bytes\n";
+    if (info || !covers_dir.empty()) {   // v0.65: tracks, tags and covers straight from the container
+        std::string bytes;
+        if (in_pipe) bytes = lxvoxel::metadata::memory_vox();
+        else { std::ifstream in(path_from_utf8(names[0]), std::ios::binary); if (!in) throw std::runtime_error("cannot open input");
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()); }
+        namespace c = lxvoxel::container;
+        c::File f; std::string err;
+        if (!c::load_any(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), f, err)) throw std::runtime_error(err);
+        const bool container = c::is_container(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        if (info) {
+            uint64_t total = 0; for (const auto& t : f.tracks) total += t.info.samples;
+            std::cout << "layout: " << (container ? "container (v0.65)" : "single LX stream (before v0.65)") << ", " << f.tracks.size()
+                      << (f.tracks.size() == 1 ? " track" : " tracks") << ", " << bytes.size() << " bytes";
+            if (!f.stream.name.empty()) std::cout << ", \"" << f.stream.name << "\"";
+            std::cout << "\n";
+            if (f.skipped || f.bad) std::cout << "damaged: " << f.skipped << " bytes skipped, " << f.bad << " bad packets\n";
+            uint64_t start = 0;
+            for (size_t k = 0; k < f.tracks.size(); ++k) {
+                const auto& t = f.tracks[k];
+                const double sec = double(t.info.samples) / double(t.info.sample_rate);
+                char length[64]; std::snprintf(length, sizeof(length), "%d:%06.3f", int(sec / 60.0), sec - 60.0 * int(sec / 60.0));
+                std::cout << "track " << (k + 1) << ": " << length << " (" << t.info.samples << " samples from sample " << start << ", "
+                          << t.info.sample_rate << " Hz), " << (double(t.info.bitrate) / 1000.0) << " kbit/s"
+                          << (t.complete ? "" : ", INCOMPLETE") << "\n";
+                for (const auto& tg : t.info.tags) std::cout << "  " << tg.key << ": " << tg.value << "\n";
+                for (const auto& cv : t.covers) {
+                    std::cout << "  cover " << int(cv.index) << " (type " << int(cv.picture_type) << "): JPEG XL, " << c::compression_name(cv.compression) << ", " << cv.width << "x" << cv.height << ", "
+                              << cv.data.size() << " bytes\n";
+                }
+                start += t.info.samples;
+            }
+            if (f.tracks.size() > 1) {
+                const double sec = double(total) / 48000.0;
+                char length[64]; std::snprintf(length, sizeof(length), "%d:%06.3f", int(sec / 60.0), sec - 60.0 * int(sec / 60.0));
+                std::cout << "total: " << length << " (" << total << " samples, gapless)\n";
+            }
+        }
+        if (!covers_dir.empty()) {
+            const auto dir = path_from_utf8(covers_dir);
+            std::filesystem::create_directories(dir);
+            for (size_t k = 0; k < f.tracks.size(); ++k) for (const auto& cv : f.tracks[k].covers) {
+                const std::vector<uint8_t>& out = cv.data; const char* ext = ".jxl";
+                const auto name = dir / ("track" + std::to_string(k + 1) + "_cover" + std::to_string(cv.index) + ext);
+                std::ofstream o(name, std::ios::binary); o.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+                if (!o) throw std::runtime_error("cannot write a cover file");
+                std::cout << "cover: " << name.u8string().size() << " " << std::string(reinterpret_cast<const char*>(name.u8string().c_str())) << "\n";
+            }
+        }
         if (names.size() < 2) return 0;
     }
+
+    lxvoxel::DecodedAudio decoded;
+    lxvoxel::decode_file_track(path_from_utf8(names[0]), track, decoded);
 
     std::ofstream file;
     if (out_pipe) {

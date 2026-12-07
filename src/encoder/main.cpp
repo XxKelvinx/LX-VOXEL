@@ -2,6 +2,9 @@
 #include "ext/inf.hpp"
 #include "ext/ps.hpp"
 #include "decoder/decoder_core.hpp"
+#include "container/cover.hpp"
+#include "container/lx_track.hpp"
+#include "lxvoxel/version.h"
 
 #include <array>
 #include <bit>
@@ -20,6 +23,7 @@
 #include <fstream>
 #include <filesystem>
 #include <optional>
+#include <iterator>
 #include <sstream>
 #if defined(LXVOXEL_NEON) || defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -665,14 +669,24 @@ static int main_impl(int argc,char**argv){
             << "LXSRC. A name ending in .f32, .raw or .pcm is raw interleaved float32 at 48 kHz stereo. INPUT \"-\"\n"
             << "reads stdin: FLAC, WAV or AIFF if it starts like one, raw float32 otherwise.\n\n"
             << "Without an output name a FLAC, WAV or AIFF input is written next to itself as INPUT.voxel; raw input\n"
-            << "writes a file only when it is named. Title, artist, album and the other common tags are copied into\n"
-            << "the .voxel trailer: from FLAC together with the cover art, from WAV (LIST/INFO) and AIFF the text.\n\n"
+            << "writes a file only when it is named. Every tag and picture of the input goes into the .voxel: from FLAC\n"
+            << "the Vorbis comments and all pictures, from WAV and AIFF an ID3 chunk (text and pictures), LIST/INFO and\n"
+            << "the AIFF text chunks.\n\n"
             << "RATE is the rate of the whole file in kbit/s, a whole number of at least 16. The default encode is one\n"
             << "pass and lands near RATE; --exact-fbr hits it.\n\n"
             << "output options:\n"
             << "  -o, --output FILE   output .voxel path (\"-\" writes the file to stdout)\n"
             << "  --recon FILE        also write what the decoder will produce, as raw stereo float32\n"
             << "  --no-metadata       do not import tags or cover art\n\n"
+            << "covers (the .voxel format stores JPEG XL only: a JPEG is repacked through JPEG XL's lossless JPEG\n"
+            << "recompression, smaller and restorable bit for bit; PNG and BMP are decoded and coded as lossless\n"
+            << "JPEG XL; JPEG XL stays as it is. Every picture of the input is taken over, the front cover first):\n"
+            << "  --cover FILE        cover picture: JPEG, PNG, BMP or JPEG XL; replaces the imported ones;\n"
+            << "                      may be given several times\n"
+            << "  --cover-type N      picture type of the next --cover (3 front, 4 back, 6 media, 0 other)\n"
+            << "  --no-cover          store no cover\n"
+            << "  --cover-as FMT      jxl-lossless (default) or jxl-lossy\n"
+            << "  --jxl-distance D    distance for jxl-lossy (default 1.0)\n\n"
             << "stereo mode:\n"
             << "  --mono       force the mono core (no stereo parameters)\n"
             << "  --ps         force the mono core with parametric stereo (--mono --ps is the same)\n"
@@ -716,6 +730,8 @@ static int main_impl(int argc,char**argv){
     // guards against encoder bugs; --verify runs it. The output file is the same either way.
     bool verify_inf=false;
     bool import_metadata=true;
+    std::vector<std::pair<std::string,int>> cover_files; int next_cover_type=-1; bool no_cover=false;
+    lxvoxel::container::img::Target cover_target=lxvoxel::container::img::T_JXL_LOSSLESS; double jxl_distance=1.0;
     std::optional<std::filesystem::path> explicit_output;
     std::optional<std::filesystem::path> explicit_recon;
     std::vector<const char*> positional;
@@ -732,6 +748,14 @@ static int main_impl(int argc,char**argv){
         else if(std::strcmp(argv[i],"--recon")==0 && i+1<argc)
             explicit_recon=path_from_utf8(argv[++i]);
         else if(std::strcmp(argv[i],"--no-metadata")==0) import_metadata=false;
+        else if(std::strcmp(argv[i],"--cover")==0 && i+1<argc){ cover_files.emplace_back(argv[i+1],next_cover_type); ++i; next_cover_type=-1; }
+        else if(std::strcmp(argv[i],"--cover-type")==0 && i+1<argc) next_cover_type=std::atoi(argv[++i]);
+        else if(std::strcmp(argv[i],"--no-cover")==0) no_cover=true;
+        else if(std::strcmp(argv[i],"--cover-as")==0 && i+1<argc){
+            ++i;
+            if(!lxvoxel::container::img::parse_target(argv[i],cover_target)) throw std::runtime_error(std::string("--cover-as: unknown format ")+argv[i]+" (jxl-lossless or jxl-lossy)");
+        }
+        else if(std::strcmp(argv[i],"--jxl-distance")==0 && i+1<argc) jxl_distance=std::atof(argv[++i]);
         else if(argv[i][0]=='-' && argv[i][1]!='\0') throw std::runtime_error(std::string("unknown option: ")+argv[i]);
         else positional.push_back(argv[i]);
     }
@@ -794,7 +818,64 @@ static int main_impl(int argc,char**argv){
             try{ imported_metadata=lxvoxel::metadata::read_flac(input_path); }
             catch(const std::exception& e){ std::cerr<<"warning: tags not imported ("<<e.what()<<")\n"; }
         }
-        for(const auto& tag:input.tags) lxvoxel::metadata::import_tag(imported_metadata,tag.first,tag.second);
+        // WAV/AIFF: an ID3 chunk first (it carries more), then LIST/INFO and the AIFF text for keys it lacks
+        if(!input.id3.empty()) lxvoxel::metadata::read_id3v2(input.id3.data(),input.id3.size(),imported_metadata);
+        for(const auto& tag:input.tags){
+            bool have=false;
+            for(const auto& t:imported_metadata.tags) if(t.first==tag.first){ have=true; break; }
+            if(!have) lxvoxel::metadata::import_tag(imported_metadata,tag.first,tag.second);
+        }
+        // TRACKNUMBER "1/12" becomes TRACKNUMBER 1 and TRACKTOTAL 12 (the Vorbis-comment way); ENCODER names this
+        // encoder instead of the program that wrote the input
+        auto& tg=imported_metadata.tags;
+        auto has_key=[&](const char* k){ for(const auto& t:tg) if(t.first==k) return true; return false; };
+        for(const char* k:{"TRACKNUMBER","DISCNUMBER"}){
+            for(size_t j=0;j<tg.size();++j){
+                if(tg[j].first!=k) continue;
+                const size_t sl=tg[j].second.find('/');
+                if(sl==std::string::npos) continue;
+                std::string total=tg[j].second.substr(sl+1);
+                tg[j].second.resize(sl);
+                const char* tk=k[0]=='T'?"TRACKTOTAL":"DISCTOTAL";
+                if(!total.empty() && !has_key(tk)) tg.insert(tg.begin()+std::ptrdiff_t(j)+1,{tk,total});
+            }
+        }
+        tg.erase(std::remove_if(tg.begin(),tg.end(),[](const auto& t){ return t.first=="ENCODER" || t.second.empty(); }),tg.end());
+        tg.emplace_back("ENCODER","LX-VOXEL " LXVOXEL_VERSION_STRING);
+    }
+    {
+        // v0.65: the covers of the container, JPEG XL only, converted once here (not in every --exact-fbr pass)
+        namespace ci=lxvoxel::container::img;
+        std::vector<lxvoxel::container::Cover> covers;
+        if(cover_target==ci::T_JXL_LOSSY && jxl_distance<=0.0) cover_target=ci::T_JXL_LOSSLESS;
+        if(!no_cover){
+            if(!cover_files.empty()){
+                // pictures named on the command line: a failure stops the encode
+                for(const auto& cf:cover_files){
+                    std::ifstream f(path_from_utf8(cf.first.c_str()),std::ios::binary);
+                    if(!f) throw std::runtime_error("cannot read cover "+cf.first);
+                    std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+                    lxvoxel::container::Cover c; std::string err;
+                    if(!ci::to_jxl(b,cover_target,jxl_distance,c,err)) throw std::runtime_error(cf.first+": "+err);
+                    c.picture_type=uint8_t(cf.second>=0?cf.second:(covers.empty()?3:0));
+                    covers.push_back(std::move(c));
+                }
+            } else if(import_metadata){
+                // every picture of the input, the front cover first; one that cannot be converted is left out
+                std::vector<lxvoxel::metadata::CoverArt> src=imported_metadata.pictures;
+                if(src.empty() && imported_metadata.has_cover) src.push_back(imported_metadata.cover);
+                std::stable_partition(src.begin(),src.end(),[](const lxvoxel::metadata::CoverArt& a){ return a.picture_type==3; });
+                for(const auto& p:src){
+                    if(p.data.empty()) continue;
+                    lxvoxel::container::Cover c; std::string err;
+                    if(ci::to_jxl(p.data,cover_target,jxl_distance,c,err)){
+                        c.picture_type=uint8_t(p.picture_type); c.description=p.description;
+                        covers.push_back(std::move(c));
+                    } else std::cerr<<"warning: a picture of the input is not stored ("<<err<<")\n";
+                }
+            }
+        }
+        lxvoxel::container::encoder_covers()=std::move(covers);
     }
     const size_t ns=nf/2;double dur=double(ns)/48000.0;
     // v0.57 low-rate mode: parametric stereo from the original, then the core gets M = (L+R)/2 in both channels.

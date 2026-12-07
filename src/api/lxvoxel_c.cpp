@@ -107,5 +107,56 @@ const char* lxvoxel_decoder_last_error(const lxvoxel_decoder* d) {
 
 const char* lxvoxel_version_string(void) { return LXVOXEL_VERSION_STRING; }
 
+uint32_t lxvoxel_decoder_get_track_count(const lxvoxel_decoder* d) {
+    if (!d) return 0;
+    return d->audio.tracks.empty() ? 1u : uint32_t(d->audio.tracks.size());
+}
+
+int lxvoxel_decoder_get_track_info(const lxvoxel_decoder* d, uint32_t track, lxvoxel_track_info* info) {
+    if (!d || !info || track >= lxvoxel_decoder_get_track_count(d)) return -1;
+    if (d->audio.tracks.empty()) {
+        info->start = 0; info->samples_per_channel = d->audio.samples_per_channel;
+        info->cover_count = d->audio.metadata.has_cover ? 1u : 0u;
+    } else {
+        const auto& t = d->audio.tracks[track];
+        info->start = t.start; info->samples_per_channel = t.samples; info->cover_count = uint32_t(t.covers.size());
+    }
+    info->reserved = 0;
+    return 0;
+}
+
+const char* lxvoxel_decoder_get_track_text(const lxvoxel_decoder* d, uint32_t track, lxvoxel_metadata_field field) {
+    if (!d || track >= lxvoxel_decoder_get_track_count(d)) return nullptr;
+    const auto& m = d->audio.tracks.empty() ? d->audio.metadata : d->audio.tracks[track].metadata;
+    const auto* value = m.find(static_cast<lxvoxel::metadata::Field>(field));
+    return value ? value->c_str() : nullptr;
+}
+
+int lxvoxel_decoder_get_track_cover(const lxvoxel_decoder* d, uint32_t track, uint32_t index, lxvoxel_cover* cover) {
+    if (!d || !cover || track >= lxvoxel_decoder_get_track_count(d)) return -1;
+    std::memset(cover, 0, sizeof *cover);
+    if (d->audio.tracks.empty()) {   // a file from before v0.65: the cover of its trailer
+        const auto& m = d->audio.metadata;
+        if (index != 0 || !m.has_cover) return -1;
+        cover->data = m.cover.data.data(); cover->size = m.cover.data.size();
+        cover->mime_type = m.cover.mime_type.c_str(); cover->description = m.cover.description.c_str();
+        cover->picture_type = m.cover.picture_type; cover->width = m.cover.width; cover->height = m.cover.height;
+        cover->format = m.cover.mime_type == "image/png" ? LXVOXEL_COVER_PNG : m.cover.mime_type == "image/jxl" ? LXVOXEL_COVER_JXL : LXVOXEL_COVER_JPEG;
+        return 0;
+    }
+    const auto& covers = d->audio.tracks[track].covers;
+    if (index >= covers.size()) return -1;
+    const auto& c = covers[index];
+    cover->data = c.data.data(); cover->size = c.data.size();
+    cover->mime_type = lxvoxel::container::COVER_MIME; cover->description = c.description.c_str();
+    cover->picture_type = c.picture_type; cover->width = c.width; cover->height = c.height;
+    cover->format = LXVOXEL_COVER_JXL; cover->compression = c.compression;
+    return 0;
+}
+
+const char* lxvoxel_decoder_get_stream_name(const lxvoxel_decoder* d) {
+    return d ? d->audio.stream_name.c_str() : "";
+}
+
 } // extern "C"
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.64.6 LANGUAGES C CXX)
+project(LX_VOXEL VERSION 0.65.0 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -10,6 +10,7 @@ option(LXVOXEL_NATIVE "Optimize for the build machine ISA" OFF)
 option(LXVOXEL_BUILD_TESTS "Build supported platform integration tests" OFF)
 option(LXVOXEL_BUILD_SHARED "Build reusable LX-VOXEL decoder library" ON)
 option(LXVOXEL_SINGLE_THREAD "Build encoder for one-thread execution (no worker threads)" ON)
+option(LXVOXEL_LIBJXL "Encoder, mux and player: covers to and from JPEG XL with libjxl (static; downloaded unless found)" ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,9 +36,13 @@ else()
   target_compile_options(lxvoxel_internal INTERFACE /FI"${CMAKE_CURRENT_SOURCE_DIR}/src/release_defaults.hpp")
 endif()
 
-add_library(lxvoxel_metadata STATIC src/metadata/metadata.cpp)
+# v0.65: the .voxel container (packets, tracks, covers) lives with the metadata: encoder and decoder both use it.
+add_library(lxvoxel_metadata STATIC src/metadata/metadata.cpp src/container/container.cpp src/container/cover.cpp)
 set_target_properties(lxvoxel_metadata PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(lxvoxel_metadata PUBLIC lxvoxel_internal)
+if(WIN32)
+  target_link_libraries(lxvoxel_metadata PUBLIC ws2_32)
+endif()
 
 # LXSRC (src/io/lxsrc): spectral resampler in front of the encoder. Plain C, own library without the codec's
 # forced includes; deterministic build (no FMA contraction, no fast-math), as its "det" target.
@@ -163,8 +168,15 @@ else()
   set(LXVOXEL_DECODER_OBJECTS $<TARGET_OBJECTS:lxvoxel_decoder_neon>)
 endif()
 
+if(LXVOXEL_LIBJXL)
+  include(libjxl)
+endif()
+
 add_executable(lxvoxel-enc tools/encoder_cli.cpp src/dsp/huge_alloc.cpp ${LXVOXEL_ENCODER_OBJECTS})
 target_link_libraries(lxvoxel-enc PRIVATE lxvoxel_internal lxvoxel_metadata lxvoxel_audio_input lxvoxel_decoder_core)
+if(TARGET lxvoxel_cover_jxl)
+  target_link_libraries(lxvoxel-enc PRIVATE lxvoxel_cover_jxl)
+endif()
 if(WIN32)
   target_link_libraries(lxvoxel-enc PRIVATE shell32)
 endif()
@@ -182,6 +194,8 @@ endif()
 
 add_library(lxvoxel_decoder_core STATIC
   src/decoder/dispatch.cpp
+  src/container/lx_track.cpp
+  src/container/stream.cpp
   ${LXVOXEL_DECODER_OBJECTS})
 set_target_properties(lxvoxel_decoder_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(lxvoxel_decoder_core PUBLIC lxvoxel_internal lxvoxel_metadata)
@@ -211,6 +225,36 @@ elseif(MSVC)
   target_link_options(lxvoxel-dec PRIVATE /STACK:268435456)
 endif()
 
+# v0.65 container tools: album/playlist mux, live server, player (Windows)
+add_executable(lxvoxel-mux tools/mux_cli.cpp src/dsp/huge_alloc.cpp)
+if(TARGET lxvoxel_cover_jxl)
+  target_link_libraries(lxvoxel-mux PRIVATE lxvoxel_cover_jxl)
+endif()
+add_executable(lxvoxel-serve tools/serve_cli.cpp src/dsp/huge_alloc.cpp)
+set(LXVOXEL_CONTAINER_TOOLS lxvoxel-mux lxvoxel-serve)
+if(WIN32)
+  add_executable(lxvoxel-play tools/play_cli.cpp src/dsp/huge_alloc.cpp)
+  target_link_libraries(lxvoxel-play PRIVATE winmm windowscodecs ole32 shlwapi gdi32 user32)
+  if(TARGET lxvoxel_cover_jxl)
+    target_link_libraries(lxvoxel-play PRIVATE lxvoxel_cover_jxl)
+  endif()
+  list(APPEND LXVOXEL_CONTAINER_TOOLS lxvoxel-play)
+endif()
+foreach(t ${LXVOXEL_CONTAINER_TOOLS})
+  target_link_libraries(${t} PRIVATE lxvoxel_decoder_core)
+  lxvoxel_apply_optimizations(${t})
+  if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_options(${t} PRIVATE -municode -static -static-libgcc -static-libstdc++)
+  endif()
+endforeach()
+if(TARGET lxvoxel-play)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_options(lxvoxel-play PRIVATE -Wl,--stack,268435456)
+  elseif(MSVC)
+    target_link_options(lxvoxel-play PRIVATE /STACK:268435456)
+  endif()
+endif()
+
 include(CheckIPOSupported)
 check_ipo_supported(RESULT LXVOXEL_IPO_SUPPORTED OUTPUT LXVOXEL_IPO_ERROR)
 if(LXVOXEL_IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -238,7 +282,7 @@ endif()
 # Public headers and command-line applications follow the conventional codec layout.
 # The DLL is optional; the stand-alone decoder is always available.
 include(GNUInstallDirs)
-install(TARGETS lxvoxel-enc lxvoxel-dec
+install(TARGETS lxvoxel-enc lxvoxel-dec ${LXVOXEL_CONTAINER_TOOLS}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(TARGET lxvoxel)
   install(TARGETS lxvoxel

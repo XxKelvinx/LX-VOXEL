@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "metadata/metadata.hpp"
+#include "container/lx_track.hpp"
 
 namespace vox_beta {
 constexpr uint32_t MAGIC = 0x00584f56u; // "VOX\0" little-endian
@@ -213,23 +214,26 @@ public:
         if(sink_){ std::vector<uint8_t> b; b.reserve(1u<<15); serialize_packet(p,b); sink_(b.data(),b.size(),false); if(ser_.size()==packets_.size()) ser_.push_back(std::move(b)); }
         packets_.push_back(std::move(p));
     }
+    // v0.65: the file is a .voxel container (container/container.hpp): STREAM, TRACK (header, INF, PS, tags), the
+    // covers, one AUDIO packet per superframe, TRACK_END, END. Returns the bytes the rate control counts: the whole
+    // file without covers, tags and the INF / PS entries (the encoder adds those two itself).
     uint64_t write(const std::filesystem::path& path) const {
+        Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
+        std::vector<std::vector<uint8_t>> frames;
+        if(!ser_.empty() && ser_.size()==packets_.size()) frames=ser_;
+        else { frames.reserve(packets_.size()); for(const auto& p:packets_){ std::vector<uint8_t> sb; sb.reserve(1u<<15); serialize_packet(p,sb); frames.push_back(std::move(sb)); } }
+        lxvoxel::container::File file;
+        file.tracks.push_back(lxvoxel::container::make_track(reinterpret_cast<const uint8_t*>(&hh),sizeof(hh),std::move(frames),metadata_));
+        const auto& tr=file.tracks.front();
+        const std::vector<uint8_t> bytes=lxvoxel::container::write(file);
+        uint64_t extra=metadata_.ext_inf.size()+metadata_.ext_ps.size();
+        for(const auto& c:tr.covers) extra+=lxvoxel::container::OVERHEAD+lxvoxel::container::encode(c).size();
+        for(const auto& t:tr.info.tags) extra+=6u+t.key.size()+t.value.size();
         if(path.native().size()==1 && path.native()[0]=='-'){   // in-memory .voxel (lxvoxel::metadata::memory_vox)
-            std::string& m=lxvoxel::metadata::memory_vox(); m.clear();
-            auto ap=[&](const void* p,size_t n){ if(n) m.append(static_cast<const char*>(p),n); };
-            Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
-            ap(&hh,sizeof(hh));
-            if(!ser_.empty() && ser_.size()==packets_.size()){ for(const auto& b:ser_) ap(b.data(),b.size()); }
-            else { std::vector<uint8_t> sb; sb.reserve(1u<<16); for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); ap(sb.data(),sb.size()); } }
-            const uint64_t audio_bytes=m.size();
-            const auto t=lxvoxel::metadata::trailer_bytes(audio_bytes,metadata_); ap(t.data(),t.size());
-            return audio_bytes;
+            std::string& m=lxvoxel::metadata::memory_vox();
+            m.assign(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            return bytes.size()-extra;
         }
-        // One OS-output buffer per file: collapses the small superframe fwrite() calls into substantially fewer large
-        // buffered writes. (Not thread_local: no object with a destructor at thread exit, see MDCT/mdct.hpp, ovl_tab.)
-        constexpr size_t OUTPUT_BUFFER_BYTES = 256u * 1024u;
-        const std::unique_ptr<char[]> output_buffer =
-            std::make_unique_for_overwrite<char[]>(OUTPUT_BUFFER_BYTES);
 #if defined(_WIN32)
         FILE* f=nullptr;
         _wfopen_s(&f,path.c_str(),L"wb");
@@ -237,24 +241,9 @@ public:
         FILE* f=std::fopen(path.c_str(),"wb");
 #endif
         if(!f)throw std::runtime_error("cannot open .voxel for write");
-        if(std::setvbuf(f,output_buffer.get(),_IOFBF,OUTPUT_BUFFER_BYTES)!=0){
-            std::fclose(f);
-            throw std::runtime_error("cannot buffer .voxel output");
-        }
-        uint64_t bytes=0; auto wr=[&](const void* p,size_t n){if(n&&std::fwrite(p,1,n,f)!=n){std::fclose(f);throw std::runtime_error(".voxel write failed");}bytes+=n;};
-        Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
-        wr(&hh,sizeof(hh));
-        std::vector<uint8_t> sb; sb.reserve(1u<<16);
-        const bool cached=!ser_.empty() && ser_.size()==packets_.size();
-        try{ if(cached){ for(const auto& b:ser_) wr(b.data(),b.size()); } else for(const auto& p:packets_){ sb.clear(); serialize_packet(p,sb); wr(sb.data(),sb.size()); } }
-        catch(const std::runtime_error& e){ if(std::string(e.what())!=".voxel write failed") std::fclose(f); throw; }
-        const uint64_t audio_bytes=bytes;
-        try { bytes+=lxvoxel::metadata::write_trailer(f,audio_bytes,metadata_); }
-        catch(...){std::fclose(f);throw;}
-        if(std::fclose(f)!=0) throw std::runtime_error(".voxel final flush/close failed");
-        // Rate control is defined on the encoded audio bitstream, not on cover
-        // art or tags. Returning audio_bytes keeps R165 Fast-FBR calibration exact.
-        return audio_bytes;
+        const bool ok=std::fwrite(bytes.data(),1,bytes.size(),f)==bytes.size();
+        if(std::fclose(f)!=0 || !ok) throw std::runtime_error(".voxel write failed");
+        return bytes.size()-extra;
     }
 };
 

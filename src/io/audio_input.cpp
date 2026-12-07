@@ -158,6 +158,7 @@ AudioInput read_audio_input(const std::filesystem::path& path) {
     input.source_bits = pcm.bits;
     input.source_float = pcm.is_float;
     input.tags = std::move(pcm.tags);
+    input.id3 = std::move(pcm.id3);
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned threads = hw > 1 ? hw - 1 : 1;   // keep one core free
     input.interleaved = to_48k_stereo(std::move(pcm.interleaved), pcm.channels, long(pcm.rate), threads);

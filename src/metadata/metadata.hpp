@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iosfwd>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lxvoxel::metadata {
@@ -50,6 +51,10 @@ struct Metadata {
     std::vector<TextEntry> text;
     CoverArt cover;
     bool has_cover = false;
+    // v0.65: every text tag of the source under its Vorbis-comment key, in order (also keys without a Field), and
+    // every picture. The .voxel container stores all of them; `text` and `cover` stay the single-value view.
+    std::vector<std::pair<std::string, std::string>> tags;
+    std::vector<CoverArt> pictures;
     std::vector<uint8_t> ext_inf;   // empty = not present
     std::vector<uint8_t> ext_ps;    // v0.57, empty = not present
     uint64_t audio_bytes = 0;
@@ -83,5 +88,10 @@ Metadata read_flac(const std::filesystem::path& path);
 // One text tag under its Vorbis-comment key (TITLE, ARTIST, ALBUM, DATE, ...); unknown keys are ignored.
 // Used for the tags of WAV and AIFF input.
 void import_tag(Metadata& metadata, const std::string& key, const std::string& value);
+
+// ID3v2.2, 2.3 and 2.4 (WAV/AIFF "id3 " chunks, an ID3 tag in front of a FLAC stream): text frames under
+// Vorbis-comment keys (TIT2 TITLE, TPE1 ARTIST, TALB ALBUM, TRCK TRACKNUMBER, TXXX:NAME NAME, ...), COMM, and APIC
+// pictures. Damage ends the import quietly.
+void read_id3v2(const uint8_t* data, size_t size, Metadata& metadata);
 
 } // namespace lxvoxel::metadata

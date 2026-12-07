@@ -13,7 +13,9 @@ Per file: share of the file and kbit/s of
   lr          L/R step ratios (rANS) and their escapes
   klasse      coefficient classes (rANS)
   betrag      coefficient magnitudes / TCQ indices (rANS)
-  anhang      everything after the audio part: INF trailer (band energy correction, noise-fill levels, TNS), metadata
+  anhang      everything after the audio part: INF trailer (band energy correction, noise-fill levels, TNS), metadata;
+              for a v0.65 container everything but header and superframes (INF, PS, tags, covers, packet headers),
+              first track only
 
 Files with adaptive side information (header flag 0x0200, lxv/src/ext/sidecoder.hpp) have one range-coded stream per
 superframe in place of steuer, block and sfc:
@@ -97,8 +99,28 @@ class RangeDec:
         return v
 
 
+def lx_stream(d):
+    """Header + superframes of the first track of a v0.65 container (packets "VOXL"), else the file itself."""
+    if d[:4] != b"VOXL":
+        return d
+    hdr, frames, p = None, [], 0
+    while p + 20 <= len(d):
+        typ, n = d[p + 4], struct.unpack_from("<I", d, p + 8)[0]
+        pay = d[p + 16:p + 16 + n]
+        if typ == 2:                      # TRACK: the LX header is in its setup, as u32 56 + "VOX\0..."
+            if hdr is not None:
+                break                     # only the first track
+            k = pay.find(struct.pack("<I", 56) + b"VOX\0")
+            hdr = pay[k + 4:k + 60]
+        elif typ == 4 and hdr is not None:
+            frames.append(pay)
+        p += 20 + n
+    return hdr + b"".join(frames)
+
+
 def layout(path):
-    d = open(path, "rb").read()
+    whole = open(path, "rb").read()
+    d = lx_stream(whole)   # for a container, anhang = everything but header and superframes
     h = HDR.unpack_from(d, 0)
     flags, ns, frames, sff = h[6], h[7], h[8], h[10]
     pos = h[3]
@@ -162,8 +184,8 @@ def layout(path):
         out["klasse"] += c_r
         out["betrag"] += m_r
         pos = p + payload
-    out["anhang"] = len(d) - pos
-    return out, len(d), ns / 48000.0, frames
+    out["anhang"] = len(whole) - pos
+    return out, len(whole), ns / 48000.0, frames
 
 
 if __name__ == "__main__":

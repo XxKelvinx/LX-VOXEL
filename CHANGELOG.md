@@ -4,6 +4,48 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.65.0 (2026-12-07)
+
+The `.voxel` file becomes a container for music: several tracks without a gap, streamable, with covers. The LX
+bitstream inside is that of v0.64.6 (minor 48); what changed is the layout around it.
+
+- **Container.** A `.voxel` is now a sequence of packets: STREAM, then per track TRACK (LX header, INF and PS
+  parameters, exact length, tags), its COVER packets, one AUDIO packet per superframe and TRACK_END; END at the end.
+  20 bytes per packet, sync word and CRC-32 on header and payload, so a reader finds its way after damage and only
+  the damaged track is lost. Cost on 20-second excerpts: +0.22 % at 128 kbit/s, +0.55 % at 48, +1.7 % at 16.
+  `--exact-fbr` still hits the size of the whole file. Details: docs/ARCHITECTURE.md, section 8.
+- **Gapless albums.** Tracks play one after the other on the next sample; LX-VOXEL has no encoder delay, so a
+  decoded track is exactly its input. A song cut at samples 300001 and 650007 into three tracks and joined again
+  decodes to its exact length, every track at lag 0, with no more error at the seams than a one-piece encode.
+- **Covers, JPEG XL only.** The container stores pictures as JPEG XL and nothing else, so a player needs one image
+  decoder. Encoder: `--cover FILE` (JPEG, PNG, BMP or JPEG XL), `--cover-type N`, `--no-cover`, `--cover-as
+  jxl-lossless|jxl-lossy` with `--jxl-distance`. See the cover entry below.
+- **New tools.** `lxvoxel-mux` joins `.voxel` files into an album, sets tags, adds, replaces and converts covers and
+  takes tracks out, without decoding. `lxvoxel-serve` streams a playlist live over TCP; a listener who joins in the
+  middle of a song hears it from the sample that is playing. `lxvoxel-play` (Windows) plays files, pipes and live
+  streams while they arrive, decoding each track as its packets come in, and shows the cover.
+- **Decoder.** `lxvoxel-dec` decodes all tracks back to back, `--track N` one of them; `--info` lists tracks, tags
+  and covers, `--covers DIR` writes the pictures. A damaged track in an album becomes silence of its length.
+  New C API calls for tracks, per-track tags, covers with size and lossless/lossy, and the album name.
+- **Old files** of v0.64 to v0.64.6 still decode; `lxvoxel-mux` converts them without re-encoding. Decoders before
+  v0.65 refuse the new files. Decoded audio is that of v0.64.6, bit for bit at 128 kbit/s; at low rates within
+  3.6e-7 (the PS upmix now runs step by step).
+- **Tags and covers from the input, without options.** Every Vorbis comment and every picture of a FLAC (before,
+  only a fixed set of fields and one picture), ID3v2.2 to 2.4 in WAV and AIFF chunks and in front of a FLAC that
+  has no tags of its own (text frames, TXXX under their own name, COMM, multiple values, pictures), then WAV
+  `LIST/INFO` and AIFF text fields for what is still missing. "5/12" in a track or disc number becomes
+  TRACKNUMBER 5 and TRACKTOTAL 12. The input's ENCODER tag is replaced by `LX-VOXEL 0.65.0`.
+- **Every cover becomes lossless JPEG XL, without ffmpeg.** libjxl is linked into the encoder, `lxvoxel-mux` and
+  `lxvoxel-play`. A JPEG is repacked through JPEG XL's lossless JPEG recompression: the same pixels, a 1400x1400
+  cover 191980 -> 168384 bytes (-12 %), and the original JPEG can be restored. (Decoding a JPEG and storing its
+  pixels losslessly made four real covers 3.3 to 4.6 times larger, so that is not done.) PNG and BMP are decoded by
+  the codec's own reader (every PNG colour type and bit depth, palettes, tRNS, Adam7, iCCP; BMP with palettes, 24
+  and 32 bit) and coded losslessly; 48 PNG variants and 5 BMPs come back pixel for pixel. `jxl-lossy` keeps a JPEG's
+  lossless repack when that is smaller. A picture that cannot be converted is left out with a warning; a `--cover`
+  that cannot is an error. Build option `LXVOXEL_LIBJXL` (ON; libjxl 0.11.1 is downloaded unless a copy is given);
+  without it only JPEG XL pictures are taken over.
+- `bench/voxel_layout.py` reads the container.
+
 ## v0.64.6 (2026-12-06)
 
 Fixes only. The bitstream is that of v0.64.5 (minor 48), and music with sound in both channels is coded exactly as

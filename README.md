@@ -146,9 +146,14 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-That gives you `lxvoxel-enc`, `lxvoxel-dec` and the decoder library `lxvoxel` (DLL or shared library, C API in
+That gives you `lxvoxel-enc`, `lxvoxel-dec`, `lxvoxel-mux`, `lxvoxel-serve`, `lxvoxel-play` (Windows) and the decoder library `lxvoxel` (DLL or shared library, C API in
 [include/lxvoxel/lxvoxel.h](include/lxvoxel/lxvoxel.h)). Linux builds the same way. If Python 3 is around, the MinGW
 build uses it for a small step that keeps the AVX2 code path from being swapped for the SSE one by the linker.
+
+The encoder, `lxvoxel-mux` and `lxvoxel-play` link libjxl 0.11.1 statically for the covers. CMake downloads it
+(with its submodules) on the first configure, unless `-DLXVOXEL_LIBJXL_SOURCE_DIR=PATH` or `external/libjxl` points
+to a copy. brotli comes from the system (MSYS2: `mingw-w64-x86_64-brotli`). `-DLXVOXEL_LIBJXL=OFF` builds without
+it; then only covers that are JPEG XL already are taken over.
 
 On x86, encoder and decoder pick SSE4.1 or AVX2+FMA at run time; SSE4.1 is the minimum, so CPUs without AVX2 work
 and since v0.64.1 they encode as fast as with v0.63 again. On 64-bit ARM both use NEON: built with GCC and checked
@@ -171,8 +176,10 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
   file, not by the name. Raw 48 kHz stereo float32 (`.f32`, interleaved) still works, and `-` reads any of the four
   from a pipe.
 - Whatever is not 48 kHz stereo is converted with LXSRC, my own resampler ([src/io/lxsrc](src/io/lxsrc)), which
-  takes about 30 ms for a four-minute song. Tags are copied into the `.voxel` file: from FLAC together with the
-  cover art, from WAV and AIFF the text fields.
+  takes about 30 ms for a four-minute song. Tags and covers are copied into the `.voxel` file without any option:
+  every Vorbis comment and every picture of a FLAC, ID3v2 tags with their pictures from WAV and AIFF (and in front
+  of a FLAC that has none of its own), and the WAV `LIST/INFO` and AIFF text fields. Album, title, artist, track
+  and disc number, date, genre, ReplayGain and the rest arrive as they are; `--no-metadata` leaves them out.
 - The decoder writes WAV, 32-bit float by default. That is exactly what it computes, and it keeps peaks above full
   scale, which a loud master can have after lossy coding (1.3 in one of my tests); integer PCM clips them.
   `--bits 16`, `24` or `32` gives integer PCM (16 bit with dither). A name that does not end in `.wav` gets raw
@@ -188,6 +195,33 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
   always just below (in 10 of 320 test encodes up to 0.04 % above). It takes about 2.5 times as long.
 - `--verify` decodes the finished file once more and checks it against the encoder's own decode.
 
+### Albums, covers and streaming (v0.65)
+
+A `.voxel` file is a container of tracks that play without a gap, with their tags and cover pictures, and the same
+bytes can be sent as a live stream.
+
+```
+lxvoxel-enc 01.flac --kbps 128 --cover front.jpg
+lxvoxel-mux -o album.voxel --name "My Album" 01.voxel 02.voxel 03.voxel
+lxvoxel-play album.voxel
+lxvoxel-serve --loop album.voxel            (another machine: lxvoxel-play tcp://HOST:7480)
+```
+
+- The `.voxel` format stores pictures as JPEG XL only, so a player needs one image decoder. The encoder takes JPEG,
+  PNG, BMP and JPEG XL and converts them itself with the built-in libjxl, no other program needed:
+  - a JPEG is repacked through JPEG XL's lossless JPEG recompression: the same pixels, about 12 % smaller, and the
+    original JPEG file can be restored from it;
+  - a PNG or BMP is decoded (own code: every PNG colour type and bit depth, palettes, transparency, interlacing,
+    colour profiles) and coded as lossless JPEG XL, pixel for pixel, 16 bits stay 16 bits;
+  - a JPEG XL stays as it is.
+- `--cover-as jxl-lossy` (with `--jxl-distance`, default 1.0) codes the pictures lossily instead; a JPEG keeps its
+  lossless repack when that is smaller. `lxvoxel-mux` can add, replace and convert covers and set tags of finished
+  files without touching the audio.
+- `lxvoxel-dec album.voxel` decodes all tracks back to back, `--track 2` one of them, `--info` lists them.
+- `lxvoxel-serve` plays a playlist in real time over TCP; whoever connects in the middle of a song hears it from
+  where it is playing. `lxvoxel-play` (Windows) plays files and streams while they arrive and shows the cover.
+- Files from v0.64 still decode; `lxvoxel-mux` turns them into the new layout without re-encoding.
+
 ## Status and known issues
 
 - **Input** is mono or stereo only; surround files are refused. FLAC inside Ogg, MP3 and other compressed formats
@@ -197,7 +231,8 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
 - **One channel only:** music in one channel with digital silence in the other is coded like a mono file since
   v0.64.6. With very quiet noise in the other channel instead of silence it is still clearly worse.
 - **Below 48 kbit/s** the comparison with other codecs is by ear only (see above).
-- **Old files:** a decoder reads only the files of its own format version; v0.64 files need a v0.64 decoder.
+- **Old files:** v0.65 reads its own files and those of v0.64 to v0.64.6; older files need their own decoder.
+  Decoders before v0.65 cannot read v0.65 files.
 - **ARM:** builds and passes its checks under emulation; the speed on real hardware has not been measured.
 - The only environment variables are `LX_THREADS` (1 or 2) and `LXVOXEL_FORCE_BASELINE` (forces the SSE4.1 path).
   All tuning is a fixed profile in [src/release_defaults.hpp](src/release_defaults.hpp).
@@ -208,7 +243,7 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
 |---|---|
 | `src/` | the codec: transform, psychoacoustics, quantisers, entropy coding, encoder and decoder |
 | `include/lxvoxel/` | public C API of the decoder |
-| `tools/` | command-line encoder and decoder |
+| `tools/` | command-line encoder and decoder, album mux, live server and player |
 | `docs/` | how it works and how it was measured |
 | `bench/` | the scripts I measure with; they need your own music and the metric tools, see [bench/README.md](bench/README.md) |
 | `tests/` | a small encode/decode smoke test |

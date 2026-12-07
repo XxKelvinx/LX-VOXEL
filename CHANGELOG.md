@@ -4,6 +4,23 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.65.1 (2026-12-07)
+
+- **`--kbps` counts the audio only.** The rate (and `--exact-fbr`) now counts the LX audio: the superframes with
+  their side information plus the INF and PS data. The `.voxel` container comes on top (packet framing of 20 bytes
+  per superframe, about 0.24 kbit/s, the LX header, tags and covers), as Ogg, OpusHead, OpusTags and pictures do for
+  Opus. In v0.65.0 the framing and the LX header were taken out of the audio budget, so against Opus, whose rate
+  counts only its packets, LX-VOXEL had slightly fewer audio bits (0.55 % at 48 kbit/s on 20-second excerpts).
+  The bitstream and the file format are unchanged, and so is the one-pass default (the count only steers the
+  `--exact-fbr` loop); `--exact-fbr` files get those 0.24 kbit/s more audio.
+- Hold vs Opus re-measured, all eight rates, both codecs in one run (Opus files and scores unchanged): LXP +6.95 /
+  +6.13 / +5.90 / +3.59 / +3.08 / +2.30 / +2.29 / +2.63, MOS +0.144 / +0.103 / +0.084 / +0.065 / +0.045 / +0.036 /
+  +0.028 / +0.016 (v0.64.2: +6.48 / +5.90 / +5.66 / +3.59 / +3.08 / +2.23 / +2.38 / +2.63). LX-VOXEL has fewer audio
+  bits than Opus on all 320 files and is ahead on 38 to 40 of the 40 songs in both metrics at every rate. README
+  picture and docs/BENCHMARKS.md carry the new table.
+- Speed re-measured (README picture and docs/BENCHMARKS.md): the encoder as before; the decoder is 3 to 10 % slower
+  than v0.64.3, most at the low rates.
+
 ## v0.65.0 (2026-12-07)
 
 The `.voxel` file becomes a container for music: several tracks without a gap, streamable, with covers. The LX

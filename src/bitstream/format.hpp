@@ -215,24 +215,23 @@ public:
         packets_.push_back(std::move(p));
     }
     // v0.65: the file is a .voxel container (container/container.hpp): STREAM, TRACK (header, INF, PS, tags), the
-    // covers, one AUDIO packet per superframe, TRACK_END, END. Returns the bytes the rate control counts: the whole
-    // file without covers, tags and the INF / PS entries (the encoder adds those two itself).
+    // covers, one AUDIO packet per superframe, TRACK_END, END. Returns the bytes the rate control counts (v0.65.1):
+    // the LX superframes only. The encoder adds the INF / PS data itself; the container (packet framing, STREAM /
+    // TRACK / END fields, LX header, tags, covers) is not counted, just as an Opus rate counts the Opus packets
+    // without Ogg, OpusHead and OpusTags.
     uint64_t write(const std::filesystem::path& path) const {
         Header hh=hdr_; if(hh.frame_count==0){uint32_t fc=0;for(const auto& p:packets_)fc+=p.h.frame_count;hh.frame_count=fc;}
         std::vector<std::vector<uint8_t>> frames;
         if(!ser_.empty() && ser_.size()==packets_.size()) frames=ser_;
         else { frames.reserve(packets_.size()); for(const auto& p:packets_){ std::vector<uint8_t> sb; sb.reserve(1u<<15); serialize_packet(p,sb); frames.push_back(std::move(sb)); } }
+        uint64_t audio=0; for(const auto& f:frames) audio+=f.size();
         lxvoxel::container::File file;
         file.tracks.push_back(lxvoxel::container::make_track(reinterpret_cast<const uint8_t*>(&hh),sizeof(hh),std::move(frames),metadata_));
-        const auto& tr=file.tracks.front();
         const std::vector<uint8_t> bytes=lxvoxel::container::write(file);
-        uint64_t extra=metadata_.ext_inf.size()+metadata_.ext_ps.size();
-        for(const auto& c:tr.covers) extra+=lxvoxel::container::OVERHEAD+lxvoxel::container::encode(c).size();
-        for(const auto& t:tr.info.tags) extra+=6u+t.key.size()+t.value.size();
         if(path.native().size()==1 && path.native()[0]=='-'){   // in-memory .voxel (lxvoxel::metadata::memory_vox)
             std::string& m=lxvoxel::metadata::memory_vox();
             m.assign(reinterpret_cast<const char*>(bytes.data()),bytes.size());
-            return bytes.size()-extra;
+            return audio;
         }
 #if defined(_WIN32)
         FILE* f=nullptr;
@@ -243,7 +242,7 @@ public:
         if(!f)throw std::runtime_error("cannot open .voxel for write");
         const bool ok=std::fwrite(bytes.data(),1,bytes.size(),f)==bytes.size();
         if(std::fclose(f)!=0 || !ok) throw std::runtime_error(".voxel write failed");
-        return bytes.size()-extra;
+        return audio;
     }
 };
 

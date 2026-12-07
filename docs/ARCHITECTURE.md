@@ -608,7 +608,8 @@ Albums, covers and streaming (v0.65):
   5 BMPs (1 and 8-bit palette, 24 bit, 32 bit, 32 bit with an alpha mask) decode from the stored JPEG XL to the
   same pixels as the input; the ICC profile of a PNG is kept; the lossless/lossy flag matches the header.
 
-`--kbps` must follow the input path and is required: a whole number of at least 16 (kbit/s of the whole file).
+`--kbps` must follow the input path and is required: a whole number of at least 16: kbit/s of the LX audio (superframes, INF and PS data),
+without the container framing, the LX header, tags and covers (v0.65.1; v0.65.0 counted the framing and the LX header in).
 
 C API (`include/lxvoxel/lxvoxel.h`, shared library `lxvoxel`), decoder only:
 
@@ -697,7 +698,7 @@ was removed in v0.64.3.
 
 Nothing in this codec is there because other codecs have it. The parts described here were measured against their
 alternatives on songs that were never used for tuning (the hold set, 40 songs; LXP and Zimtohrli MOS at the same
-file size, see `docs/BENCHMARKS.md`), and where the metrics and the ear disagreed, the ear decided. This section collects the main
+rate, see `docs/BENCHMARKS.md`), and where the metrics and the ear disagreed, the ear decided. This section collects the main
 decisions with what was tried instead. "LXP / MOS" always means the change in LXP (0 to 100) and Zimtohrli MOS
 (0 to 5); the changelog has the full numbers for every version.
 
@@ -856,8 +857,9 @@ so a decoded track is exactly as long as its input and starts on its first sampl
 matches the unit the decoder works in; smaller packets would only add headers, because there is no random access
 inside a superframe anyway. The sync word with a CRC on the header and on the payload lets a reader find its way
 after damage, and the packet number per track tells it which track is lost. Cost on 20-second excerpts: +0.22 % of
-the file at 128 kbit/s, +0.55 % at 48, +1.7 % at 16 (20 bytes per packet plus the tag keys); whole songs pay less,
-and `--exact-fbr` still hits the size of the whole file (-0.05 to -0.23 % on 12 encodes from 16 to 160 kbit/s).
+the file at 128 kbit/s, +0.55 % at 48, +1.7 % at 16 (20 bytes per packet plus the tag keys); whole songs pay less.
+In v0.65.0 the rate still counted the framing, so the audio paid for it; since v0.65.1 `--kbps` and `--exact-fbr`
+count the LX audio only (superframes, INF and PS), and the container comes on top, as Ogg does for Opus.
 The decoded audio is that of v0.64.6, bit for bit, at 128 kbit/s; at low rates it differs by at most 3.6e-7,
 because the PS upmix now runs step by step and the compiler's fast-math code rounds the moved code differently,
 less than the AVX2 and SSE4.1 paths differ from each other. The decoder library links no image library; covers

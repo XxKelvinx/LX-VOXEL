@@ -27,14 +27,17 @@ Version history and per-version effects: [CHANGELOG.md](../CHANGELOG.md).
 
 ### LX-VOXEL
 
-- The rate counts the whole `.voxel` file: header, side information and the INF trailer.
+- The rate counts the LX audio: the superframes (with their side information) and the INF and PS data. Since v0.65.1
+  the container is not counted (packet framing, LX header, tags), just as the Opus rate leaves out Ogg, OpusHead and
+  OpusTags. Up to v0.65.0 the whole file was counted, which gave LX-VOXEL slightly fewer audio bits than Opus.
 - The encoder runs with `--exact-fbr` (the default mode up to v0.64.1): the FBR allocation over the whole file,
-  then the coding pass is repeated with only the common scale moved until the size fits (v0.64.2 run: 3 files with
-  1 pass, 155 files with 2 passes, 162 files with 3 passes, 2.5 on average). The one-pass default of v0.64.2 is not
+  then the coding pass is repeated with only the common scale moved until the size fits (v0.65.1 run: 3 files with
+  1 pass, 152 files with 2 passes, 165 files with 3 passes, 2.5 on average). The one-pass default of v0.64.2 is not
   used for the tables, because it does not hit the size exactly.
-- It aims at the nominal rate from below. In the v0.64.2 run LX-VOXEL has fewer bits than Opus on every one of the
-  320 files, by 0.02 to 2.83 kbit/s (on average 47.95 against 48.18 kbit/s at 48 and 255.63 against 256.71 at 256).
-  10 of the 320 files are above the nominal rate, by at most 0.04 %.
+- It aims at the nominal rate from below. In the v0.65.1 run LX-VOXEL has fewer audio bits than Opus on every one of
+  the 320 files, by 0.04 to 2.86 kbit/s (on average 47.93 against 48.18 kbit/s at 48 and 255.60 against 256.71 at
+  256), and none is above the nominal rate. Counted as whole files (`.voxel` against `.opus`, both without tags),
+  LX-VOXEL is smaller too: 48.27 against 48.86 kbit/s at 48, 255.94 against 258.25 at 256.
 - The decoder runs without any experimental switches.
 
 ### Metrics
@@ -57,7 +60,7 @@ about a single song need several time-shifted versions of it.
 
 ## Main result: hold set against Opus
 
-Version: **v0.64.2**, measured on 2026-12-06 (`bench/results/hold_v0642.csv`, script `bench/forschung/hold_v0641.py`).
+Version: **v0.65.1**, measured on 2026-12-07 (`bench/results/hold_v0651.csv`, script `bench/forschung/hold_v0651.py`).
 Both codecs were scored in the same run: LX-VOXEL was encoded and decoded fresh, Opus was decoded from the stored
 rate-matched files. The Opus scores reproduce the earlier runs to the last digit.
 
@@ -66,18 +69,23 @@ Diff = LX-VOXEL minus Opus, ± standard error over 40 songs. "Songs better" = so
 
 | kbit/s | Opus LXP | LX LXP | LXP diff | Opus MOS | LX MOS | MOS diff | Songs better (LXP / MOS) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 48 | 70.88 | 77.36 | +6.48 ± 0.22 | 4.488 | 4.625 | +0.137 ± 0.011 | 40 / 40 |
-| 64 | 76.71 | 82.60 | +5.90 ± 0.21 | 4.659 | 4.760 | +0.101 ± 0.007 | 40 / 40 |
-| 80 | 81.83 | 87.49 | +5.66 ± 0.20 | 4.768 | 4.852 | +0.084 ± 0.005 | 40 / 40 |
+| 48 | 70.88 | 77.83 | +6.95 ± 0.21 | 4.488 | 4.632 | +0.144 ± 0.011 | 40 / 40 |
+| 64 | 76.71 | 82.84 | +6.13 ± 0.21 | 4.659 | 4.761 | +0.103 ± 0.007 | 40 / 40 |
+| 80 | 81.83 | 87.73 | +5.90 ± 0.20 | 4.768 | 4.852 | +0.084 ± 0.005 | 40 / 40 |
 | 96 | 85.74 | 89.32 | +3.59 ± 0.29 | 4.835 | 4.901 | +0.065 ± 0.004 | 39 / 40 |
-| 128 | 91.01 | 94.09 | +3.08 ± 0.23 | 4.906 | 4.951 | +0.045 ± 0.002 | 39 / 40 |
-| 160 | 93.55 | 95.78 | +2.23 ± 0.19 | 4.938 | 4.974 | +0.036 ± 0.001 | 39 / 40 |
-| 192 | 94.67 | 97.04 | +2.38 ± 0.20 | 4.957 | 4.985 | +0.028 ± 0.001 | 39 / 40 |
+| 128 | 91.01 | 94.09 | +3.08 ± 0.22 | 4.906 | 4.951 | +0.045 ± 0.002 | 40 / 40 |
+| 160 | 93.55 | 95.86 | +2.30 ± 0.19 | 4.938 | 4.974 | +0.036 ± 0.001 | 38 / 40 |
+| 192 | 94.67 | 96.95 | +2.29 ± 0.19 | 4.957 | 4.985 | +0.028 ± 0.001 | 39 / 40 |
 | 256 | 96.18 | 98.81 | +2.63 ± 0.13 | 4.977 | 4.994 | +0.016 ± 0.001 | 39 / 40 |
 
-Worst single song (LXP diff): +3.50 / +3.52 / +2.92 / −0.18 / −0.01 / −0.66 / −0.47 / −0.01 at 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s.
+Worst single song (LXP diff): +4.15 / +3.76 / +3.27 / −0.15 / +0.08 / −0.42 / −0.36 / −0.05 at 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s.
 
-**Earlier versions.** v0.54 was the last version before this one with a full hold run: LXP diff +5.35 / +5.02 /
+**Against v0.64.2** (the previous full run, same songs, same Opus files): LXP diff +6.48 / +5.90 / +5.66 / +3.59 /
++3.08 / +2.23 / +2.38 / +2.63, MOS diff +0.137 / +0.101 / +0.084 / +0.065 / +0.045 / +0.036 / +0.028 / +0.016. The
+gain at 48 to 80 kbit/s comes from v0.64.5 (the floor fill) and from v0.65.1, where the container framing (about
+0.24 kbit/s) no longer comes out of the audio budget; from 96 kbit/s the changes are within the noise of the metrics.
+
+**Earlier versions.** v0.54 was the last version before v0.64.2 with a full hold run: LXP diff +5.35 / +5.02 /
 +3.88 / +2.90 / +2.30 / +2.56 and MOS diff +0.112 / +0.088 / +0.058 / +0.043 / +0.029 / +0.016 at 48 / 64 / 96 / 128 /
 192 / 256 kbit/s (80 and 160 were last measured with v0.52: +4.09 / +2.08 LXP, +0.070 / +0.036 MOS). Against that,
 v0.64.2 is higher in LXP at every rate except 96 kbit/s (+3.59 against +3.88); in MOS it is higher up to 128 kbit/s
@@ -159,6 +167,25 @@ The cause is not known.
 The whole-song set is small (six songs). Other kinds of intro, such as speech or silence with reverb, are not in it.
 
 ## Speed
+
+### v0.65.1
+
+One thread pinned to a performance core, 240 s of music (12 hold songs, read from memory), times real time, best of
+3 runs (`bench/results/tempo_forum_v0651.json`, script `bench/forschung/tempo_v0651.py`). Opus: libopus through
+ffmpeg 8.1, complexity 10, with the start-up of ffmpeg subtracted. This is the table of the README picture.
+
+| kbit/s | Enc AVX2 | Enc SSE4.1 | Enc Opus | `--exact-fbr` AVX2 | `--exact-fbr` SSE4.1 | Dec AVX2 | Dec SSE4.1 | Dec Opus |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 186 | 143 | 277 | 97 | 80 | 984 | 856 | 834 |
+| 64 | 175 | 134 | 242 | 63 | 48 | 708 | 633 | 711 |
+| 96 | 178 | 137 | 208 | 63 | 49 | 615 | 565 | 619 |
+| 128 | 160 | 122 | 187 | 78 | 62 | 527 | 496 | 552 |
+| 160 | 148 | 118 | 172 | 76 | 61 | 461 | 452 | 505 |
+| 256 | 135 | 111 | 169 | 71 | 58 | 381 | 369 | 454 |
+
+Against the same measurement with v0.64.3 the encoder is within the run-to-run spread. The decoder is 3 to 10 %
+slower (AVX2 1089 / 773 / 642 / 550 / 485 / 393 then), with the largest step at the low rates; reading the v0.65
+container (packets with checksums) is new on that path, the cause has not been looked into further.
 
 ### v0.64.3
 

@@ -12,30 +12,28 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.64.6. The file format still changes between versions, and a
-decoder reads only the files of its own format version (the v0.64.6 decoder reads files from v0.64 on; older
+It is still experimental. The current version is v0.65.1. The file format still changes between versions, and a
+decoder reads only the files of its own format version (the v0.65 decoder reads files from v0.64 on; older
 files are rejected).
 
 ## How it compares to Opus
 
-Hold set (40 songs), LX-VOXEL v0.64.2 against Opus, both codecs measured in one run on 2026-12-06. The bitrates are
-matched per file, Opus VBR against LX-VOXEL FBR: the Opus rate is re-adjusted until its packets alone carry at least
-the nominal rate, and LX-VOXEL with `--exact-fbr` lands just below it (1 to 3 passes for the exact size, 2.5 on average). On every
-one of the 320 files LX-VOXEL has fewer bits than Opus. Diff is LX minus Opus.
+Hold set (40 songs), LX-VOXEL v0.65.1 against Opus, both codecs measured in one run on 2026-12-07. The bitrates are
+matched per file on the audio alone, Opus VBR against LX-VOXEL FBR: the Opus rate is re-adjusted until its packets
+(without Ogg) carry at least the nominal rate, and the LX audio (without the `.voxel` container) lands just below it
+with `--exact-fbr` (1 to 3 passes for the exact size, 2.5 on average). On every one of the 320 files LX-VOXEL has
+fewer audio bits than Opus, and as whole files it is smaller too. Diff is LX minus Opus.
 
 ![LX-VOXEL against Opus: LXP and Zimtohrli MOS at 48 to 256 kbit/s, 40 songs](docs/img/lx_voxel_vs_opus.png)
 
 The same numbers as text, with confidence intervals, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-v0.64.5 moved the three lowest rows a little on the same songs (LXP +0.5 at 48 kbit/s, +0.2 at 64 and 80, MOS
-within 0.01); the table still shows v0.64.2.
-
 At 256 and 320 kbit/s it is also ahead of ULX-VOXEL, my low-latency codec, and level with it at 480 (measured
-with v0.48). The encoder runs at 130 to 210 times real time with AVX2 and at 117 to 163 times on CPUs that only
-have SSE4.1 (one pass, the default, v0.64.3; with `--exact-fbr` about a third to a half of that). The decoder runs at 370 to 1100
-times real time with AVX2 and at 360 to 940 times with SSE4.1 (v0.64.2, one thread, Core Ultra 7 270K Plus).
+with v0.48).
 
-Against Opus on the same machine (a separate run, so the numbers differ a little from the ranges above):
+Speed against Opus on one thread (v0.65.1, Core Ultra 7 270K Plus): the encoder runs at 135 to 186 times real time
+with AVX2 and at 111 to 143 times on CPUs that only have SSE4.1 (one pass, the default), with `--exact-fbr` at 63 to
+97 and 48 to 80 times. The decoder runs at 381 to 984 times real time with AVX2 and at 369 to 856 times with SSE4.1.
 
 ![LX-VOXEL speed against Opus: encoder and decoder, times real time, 32 to 256 kbit/s](docs/img/lx_voxel_speed.png)
 
@@ -43,8 +41,9 @@ A few things you should know about these numbers:
 
 - They come from 40 songs (20-second excerpts) that I kept aside and never tuned on. 24 other songs were used for tuning.
 - Opus is libopus through ffmpeg 8.1, VBR, complexity 10, 20 ms frames. I re-adjust its rate per file until the Opus
-  packets alone carry at least the nominal bitrate. LX-VOXEL is measured on the size of the whole `.voxel` file, so if
-  anything LX is the one that gets slightly fewer bits.
+  packets alone carry at least the nominal bitrate, without the Ogg container. LX-VOXEL is measured the same way
+  since v0.65.1: the LX audio alone (superframes, noise fill and stereo parameters), without the `.voxel` container.
+  Before, the whole file was counted, so LX got slightly fewer audio bits than Opus.
 - LXP is my own perceptual model (0–100); it is not public yet. Zimtohrli is Google's perceptual metric (MOS 1–5). Both compare against the
   original, and tuning against metrics is not the same thing as sounding better.
 - I haven't done a blind listening test yet. In my own open listening at 48 and 64 kbit/s LX was clearly better than
@@ -184,7 +183,9 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
   scale, which a loud master can have after lossy coding (1.3 in one of my tests); integer PCM clips them.
   `--bits 16`, `24` or `32` gives integer PCM (16 bit with dither). A name that does not end in `.wav` gets raw
   float32 as before, `-` writes to a pipe, and `--info` prints length, bit rate and tags without writing audio.
-- `--kbps` is the rate of the whole file, everything included, as a whole number from 16 up.
+- `--kbps` is the audio rate, as a whole number from 16 up: the LX stream itself (superframes, noise fill and stereo
+  parameters). The container (about 0.24 kbit/s of packet framing), tags and covers come on top, as Ogg, OpusTags
+  and pictures do for Opus (since v0.65.1; before, the framing was counted in).
 - Stereo mode: `--ps` (mono core + parametric stereo; `--mono --ps` is the same), `--stereo` (the stereo core, default from 32, allowed from
   25) or `--mono`. Without an option the encoder uses PS below 32 kbit/s. A mono song (left = right) gets the mono
   core automatically.

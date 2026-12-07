@@ -716,12 +716,12 @@ Result encode(const float*stereo,size_t ns,float bpc,std::vector<float>*recon=nu
             const int lo=frame_edge[b], hi=frame_edge[b+1];
             double e=0.0,e4=0.0,mx=0.0,pr=0.0,pr_num=0.0,sw=0.0,sf=0.0,sf2=0.0; int imax=lo;
             const double tiny=line_tiny;
-            auto add_energy=[&](int i) __attribute__((always_inline)) {
+            auto add_energy=[&](int i) LX_LAMBDA_INLINE {
                 const double z=double(l[i])*l[i]+double(r[i])*r[i];
                 e+=z; e4+=z*z; if(z>mx){mx=z;imax=i;}
                 return z;
             };
-            auto add_shape=[&](int i,double zm,double z,double zp) __attribute__((always_inline)) {
+            auto add_shape=[&](int i,double zm,double z,double zp) LX_LAMBDA_INLINE {
                 const double isolation=z/(z+0.5*(zm+zp)+tiny);
                 pr_num=std::max(pr_num,z*isolation);
                 const double w=z*z*isolation;

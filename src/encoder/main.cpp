@@ -1,3 +1,4 @@
+#include "dsp/compiler.hpp"
 #include "ext/tns.hpp"
 #include "ext/inf.hpp"
 #include "ext/ps.hpp"

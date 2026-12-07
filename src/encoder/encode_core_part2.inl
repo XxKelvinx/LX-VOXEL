@@ -719,8 +719,10 @@
     // TCQ forward traces: [0] scratch for LF, [1+ch] HF segment of channel ch, plus the
     // HF inputs of the first (pre-SFC) pass so the post-SFC pass resumes on the common prefix.
     struct TcqHfCache { alignas(32) std::array<float,K_LONG> y; std::array<uint8_t,K_LONG> g,t,p; int n=0; size_t frame=~size_t(0); };
-    std::unique_ptr<lx_tcq::TcqTrace[]> tcq_tr(new lx_tcq::TcqTrace[4]);   // [0]/[3] LF ch0/ch1, [1]/[2] HF ch0/ch1
-    std::unique_ptr<TcqHfCache[]> tcq_hf(new TcqHfCache[2]);
+    // std::vector instead of unique_ptr<T[]>(new T[n]): both types are over-aligned, and MSVC freed such an array with
+    // the plain delete[] (heap corruption at the end of the encode, v0.65.2); the vector allocator pairs them right.
+    std::vector<lx_tcq::TcqTrace> tcq_tr(4);   // [0]/[3] LF ch0/ch1, [1]/[2] HF ch0/ch1
+    std::vector<TcqHfCache> tcq_hf(2);
     lx_side::State side_state;
     { lx_inf::Control& xc=lx_inf::control(); if(xc.qfeed_on) xc.qfeed.assign(plan.size(),lx_inf::Control::QFrame{}); }
     if(vox) vox->stream_begin(uint32_t(plan.size()));   // v0.55: in-process INF decode runs alongside

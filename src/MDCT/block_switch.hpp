@@ -15,6 +15,8 @@
 #include <immintrin.h>
 #endif
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace pulsar_bs {
 
 using namespace pulsar;
@@ -382,3 +384,4 @@ struct FramePlan {
 // Block decisions are made exclusively by LX-TD M9 in lx_voxel_rans4.cpp.
 
 } // namespace pulsar_bs
+LX_ISA_END

@@ -18,6 +18,8 @@
 #include <arm_neon.h>
 #endif
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace pulsar {
 
 // LX-VOXEL product core
@@ -632,3 +634,4 @@ struct TemporalGbrCell {
 
 
 } // namespace pulsar
+LX_ISA_END

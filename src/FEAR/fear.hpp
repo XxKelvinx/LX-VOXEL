@@ -22,6 +22,8 @@
 // All signal-value operations in the hot feature loops are continuous.  Signal
 // dependent branches are deliberately absent.  The only branches are geometry /
 // ISA selection known before analysing a block.
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_fear_v4 {
 
 constexpr int GRID = 427;             // ceil(20 kHz / 46.875 Hz)
@@ -552,3 +554,4 @@ static inline void reduce_to_erb(const Static& st,const Scratch& s,int n,std::ar
 }
 
 } // namespace lx_fear_v4
+LX_ISA_END

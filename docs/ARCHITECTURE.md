@@ -497,8 +497,14 @@ read new files correctly.
 
 Encoder and decoder are each compiled twice on x86, once with SSE4.1 (`-O2`) and once with AVX2+FMA (`-O3`), and once
 with NEON on ARM. The path is chosen at run time (`--cpu-info` prints it; `LXVOXEL_FORCE_BASELINE=1` forces SSE4.1).
-On MinGW, `cmake/lx_isolate_isa.py` renames the COMDAT sections of the AVX2 objects; otherwise the linker keeps one
-copy of each inline function, usually the SSE4.1 one, for both paths. The AVX2 decoder is built with a GCC inlining
+The linker keeps one copy of each inline function, usually the SSE4.1 one, for both paths, unless the two copies
+have different names. Since v0.65.2 the headers with SIMD code (`dsp/core.hpp`, `MDCT/mdct.hpp`,
+`MDCT/block_switch.hpp`, `FEAR/fear.hpp`, `quant/tile.hpp`, `rANS/rans.hpp`, `synthesis/sfc.hpp`,
+`decoder/inf_fill.hpp`) put their content in an inline namespace per instruction set (`isa_avx2`, `isa_sse41`,
+`isa_neon`; `LX_ISA_BEGIN` in `dsp/compiler.hpp`), which the source does not see and the linker does: with every
+compiler, each path keeps its own copy. Before, MSVC ran the SSE4.1 trellis search on the AVX2 data layout and
+crashed. On MinGW, `cmake/lx_isolate_isa.py` also renames the COMDAT sections of the AVX2 objects, which covers the
+inline code of the remaining headers. The AVX2 decoder is built with a GCC inlining
 budget (`--param=large-function-growth=400`). It was introduced to keep the FMA-contracted output bit-identical to
 the v0.57 decoder; later versions changed the decoder output on purpose, the option stayed.
 
@@ -708,6 +714,12 @@ common scale. A regulator that corrected the rate per superframe was removed in 
 cost more than predicted while they are still learning, and the regulator answered by coarsening the start of every
 file by about 9 step levels. Without it the first seconds at 48 kbit/s went from 68.6 / 4.263 to 74.0 / 4.503
 (Opus 72.5 / 4.475). The price is that there is no streaming and no random access; that is accepted (section 11).
+
+**Builds with GCC, Clang and MSVC, results only from GCC.** The measurements in this repository come from the
+MinGW (GCC) build. MSVC is supported since v0.65.2 so that people on Visual Studio can build it without a second
+tool chain; its files differ from the GCC files in the last bits of the floating-point arithmetic (no fast-math,
+other rounding of transcendental functions), which moves the file size by up to 0.03 % and the quality by nothing
+measurable. Making MSVC bit-identical would mean giving up `-ffast-math` in the GCC build, which costs speed.
 
 **One pass by default.** Hitting the size within 0.3 % needs 2.5 passes on average. A single pass from a calibrated
 start lands within 2 to 4 % on average, and the quality per bit is the same. So the default is

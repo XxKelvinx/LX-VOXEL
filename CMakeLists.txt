@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LX_VOXEL VERSION 0.65.1 LANGUAGES C CXX)
+project(LX_VOXEL VERSION 0.65.2 LANGUAGES C CXX)
 
 # Release is the normal, reproducible configuration for a fresh checkout.
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -15,6 +15,12 @@ option(LXVOXEL_LIBJXL "Encoder, mux and player: covers to and from JPEG XL with 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+  # windows.h must not define min and max (std::min / std::max); utf-8 sources; one C runtime for libjxl and the tools
+  add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  add_compile_options(/utf-8)
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerOptions)
@@ -49,7 +55,9 @@ endif()
 add_library(lxvoxel_lxsrc STATIC src/io/lxsrc/lxsrc.c src/io/lxsrc/lxfft.c)
 target_compile_definitions(lxvoxel_lxsrc PRIVATE LXSRC_F32)   # 32-bit is plenty for the codec (~135 dB)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(lxvoxel_lxsrc PRIVATE -O3 -ffp-contract=off -fcx-limited-range -std=gnu11)
+  target_compile_options(lxvoxel_lxsrc PRIVATE -O3 -ffp-contract=off -std=gnu11)
+elseif(MSVC)
+  target_compile_options(lxvoxel_lxsrc PRIVATE /std:c11 /fp:precise)   # C11 for restrict; /fp:precise contracts nothing
 endif()
 
 # Input of the encoder: FLAC, WAV and AIFF are decoded by the code in src/io itself (no library, no operating-system

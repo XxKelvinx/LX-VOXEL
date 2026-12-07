@@ -9,6 +9,8 @@
 #include <immintrin.h>
 #endif
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_sfc {
 
 #ifndef LX_SFC_EXC_SCALE
@@ -702,3 +704,4 @@ static inline void guide_stereo_band_with_precision(
 }
 
 } // namespace lx_sfc
+LX_ISA_END

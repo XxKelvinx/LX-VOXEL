@@ -4,6 +4,25 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.65.2 (2026-12-07)
+
+- **Builds with MSVC (Visual Studio 2022).** `cmake -G "Visual Studio 17 2022"` builds every program, the DLL and
+  libjxl, in Release and in Debug. GCC/Clang-only spellings (`__attribute__`, `__builtin_clz`, `__builtin_fmaf`)
+  went into `dsp/compiler.hpp`; MSVC gets the `__SSE4_1__` / `__FMA__` macros the code asks for, `NOMINMAX` and
+  `/utf-8`.
+- **Two real bugs found on the way, both silent in the GCC build until now.** (1) The SIMD headers are compiled once
+  per instruction set, and the linker merged the inline functions of both copies; MSVC then ran the SSE4.1 trellis
+  search on the AVX2 data and wrote past its buffer (heap corruption, random crashes). The MinGW build had a
+  workaround (`cmake/lx_isolate_isa.py`), Linux builds had none. The headers now use one inline namespace per
+  instruction set, so every compiler keeps the copies apart. (2) Two over-aligned work buffers of the encoder were
+  allocated with `new[]` and freed through `unique_ptr<T[]>`; now `std::vector`.
+- **LXSRC without C99 complex numbers.** The FFT of the resampler used `float complex`, which MSVC's C compiler does
+  not have. It now works on `{re, im}` pairs with the same arithmetic.
+- GCC output unchanged: every file of the test (44.1, 48 and 96 kHz input, 48 and 128 kbit/s, AVX2 and SSE4.1
+  path) is byte-identical to v0.65.1. MSVC files differ in the last bits (sizes within 0.03 %, the same quality);
+  the MSVC decoder reads GCC files with a difference below 1e-6. AddressSanitizer (MSVC) finds nothing in mono,
+  stereo, PS, `--exact-fbr` and resampled input on both paths.
+
 ## v0.65.1 (2026-12-07)
 
 - **`--kbps` counts the audio only.** The rate (and `--exact-fbr`) now counts the LX audio: the superframes with

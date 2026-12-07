@@ -12,7 +12,7 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.65.1. The file format still changes between versions, and a
+It is still experimental. The current version is v0.65.2. The file format still changes between versions, and a
 decoder reads only the files of its own format version (the v0.65 decoder reads files from v0.64 on; older
 files are rejected).
 
@@ -148,6 +148,18 @@ cmake --build build
 That gives you `lxvoxel-enc`, `lxvoxel-dec`, `lxvoxel-mux`, `lxvoxel-serve`, `lxvoxel-play` (Windows) and the decoder library `lxvoxel` (DLL or shared library, C API in
 [include/lxvoxel/lxvoxel.h](include/lxvoxel/lxvoxel.h)). Linux builds the same way. If Python 3 is around, the MinGW
 build uses it for a small step that keeps the AVX2 code path from being swapped for the SSE one by the linker.
+
+With Visual Studio 2022 (MSVC, since v0.65.2):
+
+```
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+The programs land in `build/Release`. MSVC rounds floating point a little differently from GCC, so its encoder
+writes files that are not byte-identical to those of the MinGW build (sizes within 0.03 %, same quality), and its
+decoder output differs from the GCC decoder's by less than 1e-6 (about -120 dB) on the same file. Both decoders
+read every file. A Debug configuration builds as well.
 
 The encoder, `lxvoxel-mux` and `lxvoxel-play` link libjxl 0.11.1 statically for the covers. CMake downloads it
 (with its submodules) on the first configure, unless `-DLXVOXEL_LIBJXL_SOURCE_DIR=PATH` or `external/libjxl` points

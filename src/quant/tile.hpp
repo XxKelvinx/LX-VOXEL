@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include "dsp/compiler.hpp"
 #include <cstdlib>
 #if defined(__SSE4_1__)
 #include <immintrin.h>
@@ -41,6 +42,7 @@
 #include <intrin.h>
 #endif
 
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_tcq {
 
 // ---------------------------------------------------------------- rANS
@@ -180,11 +182,11 @@ struct Model {
     std::array<Bit,6> sgn{};                   // sign of the index per (union quantiser, min(|q|,3))
 };
 
-static inline int nb_bucket(int s){ if(s<=0) return 0; const int b=1+(31-__builtin_clz(unsigned(s))); return b<Model::NNB-1?b:Model::NNB-1; }
+static inline int nb_bucket(int s){ if(s<=0) return 0; const int b=1+(31-lx_clz32(unsigned(s))); return b<Model::NNB-1?b:Model::NNB-1; }
 
 // Exp-Golomb order 0 in bypass bits for unary overflow.
 static inline void put_eg0(Encoder& e,uint32_t u){
-    const uint32_t v=u+1u; const unsigned k=31u-unsigned(__builtin_clz(v));
+    const uint32_t v=u+1u; const unsigned k=31u-unsigned(lx_clz32(v));
     for(unsigned i=0;i<k;++i) e.bypass(0); e.bypass(1);
     e.bypass_bits(v&((1u<<k)-1u),k);
 }
@@ -243,7 +245,7 @@ static inline float bitcost(const Bit& b,unsigned bit){ const auto& T=log2tab();
 static inline float unary_cost(const Bit* ctx,uint32_t t){
     float c=0.f;
     for(int j=0;j<Model::NBIN;++j){ if(t==uint32_t(j)) return c+bitcost(ctx[j],0); c+=bitcost(ctx[j],1); }
-    const uint32_t v=t-uint32_t(Model::NBIN)+1u; const unsigned k=31u-unsigned(__builtin_clz(v));
+    const uint32_t v=t-uint32_t(Model::NBIN)+1u; const unsigned k=31u-unsigned(lx_clz32(v));
     return c+float(2*k+1);
 }
 // lambda of the trellis cost e^2 + lambda * R: the trellis selects among all points of the union grid Z (step 1),
@@ -509,7 +511,7 @@ static inline __m256 tcq_tail8(__m256i m){   // bits of the escape tail: m >= NB
 // escape tail. part 0..3 computes candidate c = part (the recursion calls one part every second coefficient, so
 // that the candidates of a later block are computed in the shadow of the dependency chain); part -1 does everything.
 // Inlined on purpose: a call inside the recursion would spill its vector registers.
-static inline __attribute__((always_inline)) void tcq_stage1(TcqTrace& w,const TcqIn& in,int b,int part){
+static LX_FORCEINLINE void tcq_stage1(TcqTrace& w,const TcqIn& in,int b,int part){
     const int left=in.n-b; const bool pad=left<9;
     if(pad && part<=0){
         for(int k=0;k<8;++k){ const int si=b+(k<left?k:left-1);
@@ -571,7 +573,7 @@ static inline __attribute__((always_inline)) void tcq_stage1(TcqTrace& w,const T
     }
     _mm256_store_si256((__m256i*)(w.sPk+rg),pk);
 }
-static __attribute__((noinline)) void tcq_stage1_all(TcqTrace& w,const TcqIn& in,int b){ tcq_stage1(w,in,b,-1); }
+static LX_NOINLINE_FN void tcq_stage1_all(TcqTrace& w,const TcqIn& in,int b){ tcq_stage1(w,in,b,-1); }
 constexpr uint8_t J2K_PE[8]={0,2,5,7,1,3,4,6}, J2K_PO[8]={1,3,4,6,0,2,5,7};   // parent of a state through an even | odd index
 // decision byte -> the parents times 8, one byte each (the back trace chain is one shift and one mask)
 struct TcqParents { uint64_t t[256];
@@ -619,7 +621,7 @@ inline void tcq_quantize_jobs(const float* tab,const TcqJob* jobs,int nj){
         q.r=r; q.stop=j.eta?n:tcq_tail_from(j.y,n,r);
     };
     // one coefficient of a run
-    const auto step=[&](Run& q,__m256& cost,__m256i& a1,__m256i& idx,const int i) __attribute__((always_inline)) {
+    const auto step=[&](Run& q,__m256& cost,__m256i& a1,__m256i& idx,const int i) LX_LAMBDA_INLINE {
         TcqTrace& w=*q.w; const TcqIn& in=q.in; const int n=q.n;
         if((i&1)==0){
             const int b=(i&~7)+16;
@@ -893,7 +895,7 @@ static inline q4::F tcq_tail4(q4::I m){   // bits of the escape tail: m >= NBIN 
 // The last coefficient of the segment gets full masks (its successor is unknown). Two short cuts that do not change
 // a bit: without eta the distortion is d*d, and while every |u| of the block is below 8.5 no candidate reaches the
 // escape tail. xs = the sign costs as tables of 4 by min(|index|,3): [8*set] positive, [8*set+4] negative.
-static inline __attribute__((always_inline)) void tcq_stage1(TcqTrace& w,const TcqIn& in,const float* xs,int b){
+static LX_FORCEINLINE void tcq_stage1(TcqTrace& w,const TcqIn& in,const float* xs,int b){
     using namespace q4;
     const int left=in.n-b; const bool pad=left<5;
     if(pad){
@@ -1150,7 +1152,7 @@ inline int gather(const Geom& g,int ch,int b0,int b1,int16_t* bins,uint8_t* band
     return n;
 }
 // Tile order of the next tile for `rem` remaining coordinates.
-inline int next_m(int rem){ return rem>=64?6:(31-__builtin_clz(unsigned(rem))); }
+inline int next_m(int rem){ return rem>=64?6:(31-lx_clz32(unsigned(rem))); }
 
 // Decoder-synchronous temporal history (previous frame's q per channel).
 struct History {
@@ -1248,3 +1250,4 @@ template<class QArr>
 }
 
 } // namespace lx_tile
+LX_ISA_END

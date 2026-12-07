@@ -22,6 +22,8 @@
 #include "ext/inf.hpp"
 #include "ext/tns.hpp"
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_fill {
 // DCT-IV over one group of coefficients: the time course of that frequency range inside the block (index = time).
 inline const float* dct4_table(int W){
@@ -508,3 +510,4 @@ struct State {
 };
 inline State& state(){ static State s; return s; }
 }
+LX_ISA_END

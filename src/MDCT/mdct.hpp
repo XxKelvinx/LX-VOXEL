@@ -20,6 +20,8 @@
 #include <immintrin.h>
 #endif
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_nsmdct {
 
 constexpr float PI = 3.14159265358979323846f;
@@ -1047,3 +1049,4 @@ struct VariableLowOverlapMDCT {
 };
 
 } // namespace lx_nsmdct
+LX_ISA_END

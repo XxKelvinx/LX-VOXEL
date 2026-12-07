@@ -9,7 +9,7 @@ set(LXVOXEL_AVX2_EXTRA "-O3" CACHE STRING "Extra flags of the AVX2 objects (v0.5
 separate_arguments(LXVOXEL_AVX2_EXTRA)
 function(lxvoxel_apply_optimizations target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /O2)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
   else()
     target_compile_options(${target} PRIVATE ${LXVOXEL_OPT} -ffast-math -fno-finite-math-only)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -24,7 +24,7 @@ endfunction()
 # ISA-independent dispatcher / glue code.
 function(lxvoxel_apply_portable_optimizations target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /O2)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
   else()
     target_compile_options(${target} PRIVATE ${LXVOXEL_OPT} -ffast-math -fno-finite-math-only)
   endif()
@@ -36,8 +36,9 @@ function(lxvoxel_apply_sse41_optimizations target)
   if(MSVC)
     # MSVC x64 has SSE2 baseline but no /arch:SSE4.1 switch. Intrinsics used by
     # this path are emitted explicitly; runtime deployment requires SSE4.1.
-    target_compile_options(${target} PRIVATE /O2)
-    target_compile_definitions(${target} PRIVATE LXVOXEL_SSE41=1)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
+    # MSVC never sets __SSE4_1__; the code asks for it to pick the SSE4.1 intrinsics
+    target_compile_definitions(${target} PRIVATE __SSE4_1__=1 LXVOXEL_SSE41=1)
   else()
     target_compile_options(${target} PRIVATE
       ${LXVOXEL_OPT} -ffast-math -fno-finite-math-only -msse4.1 ${LXVOXEL_SSE41_EXTRA})
@@ -50,8 +51,9 @@ endfunction()
 
 function(lxvoxel_apply_avx2_optimizations target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /O2 /arch:AVX2)
-    target_compile_definitions(${target} PRIVATE __AVX2__=1 LXVOXEL_AVX2_FMA=1)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2> /arch:AVX2)   # /O2 clashes with /RTC1 of Debug
+    # MSVC sets __AVX2__ with /arch:AVX2 but neither __FMA__ nor __SSE4_1__; the code asks for both (AVX2 implies them here)
+    target_compile_definitions(${target} PRIVATE __AVX2__=1 __FMA__=1 __SSE4_1__=1 LXVOXEL_AVX2_FMA=1)
   else()
     target_compile_options(${target} PRIVATE
       ${LXVOXEL_OPT} -finline-functions  -ffast-math -fno-finite-math-only -mavx2 -mfma ${LXVOXEL_AVX2_EXTRA})
@@ -67,7 +69,7 @@ endfunction()
 
 function(lxvoxel_apply_neon_optimizations target)
   if(MSVC)
-    target_compile_options(${target} PRIVATE /O2)
+    target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:/O2>)
     target_compile_definitions(${target} PRIVATE LXVOXEL_NEON=1)
   else()
     target_compile_options(${target} PRIVATE ${LXVOXEL_OPT} -ffast-math -fno-finite-math-only)

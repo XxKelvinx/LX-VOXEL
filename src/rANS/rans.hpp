@@ -15,6 +15,8 @@
 #include <immintrin.h>
 #endif
 
+#include "dsp/compiler.hpp"
+LX_ISA_BEGIN   // one copy per instruction set (dsp/compiler.hpp)
 namespace lx_rans4_fast {
 constexpr unsigned SCALE_BITS=12;
 constexpr uint32_t M=1u<<SCALE_BITS;
@@ -191,3 +193,4 @@ struct PairEncoded {Encoded a,b;};
 #endif
 
 } // namespace
+LX_ISA_END

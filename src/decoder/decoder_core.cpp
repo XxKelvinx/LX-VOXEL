@@ -400,7 +400,7 @@ int LXVOXEL_DECODER_ENTRY(std::istream& f, DecodedAudio& decoded){
                             if(ii+4<=hi){ const __m128 vd=_mm_set1_ps(delta),vg=_mm_set1_ps(INV_SQRT2); const size_t qi=size_t(ii-lo);
                                 const __m128 a=_mm_mul_ps(_mm_cvtepi32_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qa.data()+qi))),vd),qb_v=_mm_cvtepi32_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qb.data()+qi)));
                                 _mm_storeu_ps(cL.data()+ii,_mm_mul_ps(_mm_fmadd_ps(qb_v,vd,a),vg)); _mm_storeu_ps(cR.data()+ii,_mm_mul_ps(_mm_fnmadd_ps(qb_v,vd,a),vg)); ii+=4; }
-                            for(;ii<hi;++ii){const int qi=ii-lo;const float bb=float(qb[size_t(qi)])*delta;cL[ii]=__builtin_fmaf(float(qa[size_t(qi)]),delta,bb)*INV_SQRT2;cR[ii]=__builtin_fmaf(float(qa[size_t(qi)]),delta,-bb)*INV_SQRT2;}
+                            for(;ii<hi;++ii){const int qi=ii-lo;const float bb=float(qb[size_t(qi)])*delta;cL[ii]=lx_fmaf(float(qa[size_t(qi)]),delta,bb)*INV_SQRT2;cR[ii]=lx_fmaf(float(qa[size_t(qi)]),delta,-bb)*INV_SQRT2;}
 #else
 #if defined(__SSE4_1__)
                             { const __m128 vd=_mm_set1_ps(delta),vg=_mm_set1_ps(INV_SQRT2);

@@ -107,12 +107,12 @@ inline float tonality_db(const float* lr,size_t ns){
 
 // Spectra of two real channels with one complex FFT: z = a + i b.
 inline void stft2(const float* x,size_t stride,size_t ns,size_t h,int cha,int chb,std::complex<float>* A,std::complex<float>* B){
-    static thread_local std::vector<std::complex<float>> z(N);
+    static thread_local std::complex<float> z[N];   // plain array: no destructor at thread exit (see MDCT/mdct.hpp, ovl_tab)
     const auto& win=window(); const int64_t s0=int64_t(h)*H-H;
     for(int n=0;n<N;++n){ const int64_t t=s0+n; float a=0.f,b=0.f;
         if(t>=0 && t<int64_t(ns)){ a=x[size_t(t)*stride+size_t(cha)]; b=chb>=0? x[size_t(t)*stride+size_t(chb)] : 0.f; }
         z[size_t(n)]={a*win[size_t(n)],b*win[size_t(n)]}; }
-    fft().run(z.data(),false);
+    fft().run(z,false);
     for(int k=0;k<NBIN;++k){ const std::complex<float> zk=z[size_t(k)], zn=std::conj(z[size_t((N-k)&(N-1))]);
         A[k]=0.5f*(zk+zn); B[k]=std::complex<float>(0.f,-0.5f)*(zk-zn); }
 }

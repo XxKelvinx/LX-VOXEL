@@ -12,8 +12,8 @@ stop being useful and I judge by ear: there LX-VOXEL is very good, ahead of xHE-
 [Below 48 kbit/s](#below-48-kbits)). Details and the honest caveats are below and in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-It is still experimental. The current version is v0.64.5. The file format still changes between versions, and a
-decoder reads only the files of its own format version (the v0.64.5 decoder reads files from v0.64 on; older
+It is still experimental. The current version is v0.64.6. The file format still changes between versions, and a
+decoder reads only the files of its own format version (the v0.64.6 decoder reads files from v0.64 on; older
 files are rejected).
 
 ## How it compares to Opus
@@ -194,8 +194,8 @@ The first line writes `song.voxel` next to the input, the second `song.wav`. `-o
   are not read: convert them to FLAC or WAV first. Raw `.f32` input has to be 48 kHz stereo.
 - **Linux:** the file readers and both command-line tools are checked on an ARM64 Linux build under emulation
   (qemu). x86-64 Linux uses the same code but has not been run for this version.
-- **Rare encoder crash with 2 threads**, roughly 1 in 300 runs under heavy load. With `LX_THREADS=1` it doesn't happen
-  and the output is bit-identical. I'm hunting it.
+- **One channel only:** music in one channel with digital silence in the other is coded like a mono file since
+  v0.64.6. With very quiet noise in the other channel instead of silence it is still clearly worse.
 - **Below 48 kbit/s** the comparison with other codecs is by ear only (see above).
 - **Old files:** a decoder reads only the files of its own format version; v0.64 files need a v0.64 decoder.
 - **ARM:** builds and passes its checks under emulation; the speed on real hardware has not been measured.

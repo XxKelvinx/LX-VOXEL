@@ -8,6 +8,7 @@
 #endif
 #include <array>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -594,7 +595,13 @@ struct DCT4Ortho {
     // the window. Reference implementation and reconstruction test: bench/var_overlap.py.
     struct OvlTab { std::vector<float> ra,rb,lc,ld; };
     static const OvlTab& ovl_tab(int oh){
-        static thread_local std::map<int,OvlTab> tabs;
+        // One table per half-overlap for the whole process, behind a mutex; the elements of a map stay where they are
+        // and are only read once built. Up to v0.64.5 the map was thread_local. Its destructor ran when a helper thread
+        // ended, and the Windows build (MinGW, static) has released the thread's local storage by then: the destructor
+        // walked freed memory, and the encoder crashed now and then with two threads (seen with --exact-fbr under
+        // load, about 1 run in 150). No thread_local object with a destructor is left in the code for that reason.
+        static std::mutex mu; static std::map<int,OvlTab> tabs;
+        std::lock_guard<std::mutex> lk(mu);
         auto it=tabs.find(oh);
         if(it!=tabs.end()) return it->second;
         OvlTab t; t.ra.resize(size_t(oh)); t.rb.resize(size_t(oh)); t.lc.resize(size_t(oh)); t.ld.resize(size_t(oh));

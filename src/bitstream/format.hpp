@@ -225,11 +225,10 @@ public:
             const auto t=lxvoxel::metadata::trailer_bytes(audio_bytes,metadata_); ap(t.data(),t.size());
             return audio_bytes;
         }
-        // Reuse one OS-output buffer per writing thread. Avoid a per-file
-        // allocation and collapse small superframe fwrite() calls into
-        // substantially fewer large buffered writes.
+        // One OS-output buffer per file: collapses the small superframe fwrite() calls into substantially fewer large
+        // buffered writes. (Not thread_local: no object with a destructor at thread exit, see MDCT/mdct.hpp, ovl_tab.)
         constexpr size_t OUTPUT_BUFFER_BYTES = 256u * 1024u;
-        static thread_local std::unique_ptr<char[]> output_buffer =
+        const std::unique_ptr<char[]> output_buffer =
             std::make_unique_for_overwrite<char[]>(OUTPUT_BUFFER_BYTES);
 #if defined(_WIN32)
         FILE* f=nullptr;

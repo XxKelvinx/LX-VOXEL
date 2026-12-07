@@ -32,7 +32,14 @@
             is_src_l[fi][b]=float(sa);is_src_r[fi][b]=float(sb);
             const double Ezz=sa*sa*el+sb*sb*er+2.0*sa*sb*cr;
             const double xdot=ct*(sa*el+sb*cr)+st*(sa*cr+sb*er);
-            const double lost=std::max(0.0,T+Ezz-2.0*xdot);
+            // v0.64.6: in an L/R frame a loss at rounding level counts as none. The axis of a code is a float angle, so
+            // only the code of 0 degrees gave exactly zero: music in the left channel alone got intensity stereo in
+            // the top bands, music in the right channel alone missed it by 1e-15 of the band energy and went through
+            // the two-channel path, whose noise is the same in both channels (up to 0.09 of full scale at 16 to
+            // 20 kHz in the silent left channel). M/S frames stay as they were: with L = R the intensity side
+            // information costs more than the empty S channel (0.2 to 0.5 dB SNR on mono files).
+            double lost=std::max(0.0,T+Ezz-2.0*xdot);
+            if(modes[fi]==uint8_t(StereoMode::LR) && lost<=1.0e-12*T) lost=0.0;
             const size_t ci=fi*ERB_BANDS+b;
             const int sk=int(delta_scale[ci]),oct=sk>>4,frac=sk&15;
             const double delta=std::ldexp(qbase*double(LX_DELTA_FRAC16[frac]),oct);
@@ -596,19 +603,69 @@
     // v0.52: fine common scale of the exact-rate loop (octaves, positive = finer). The step codes are fixed at this
     // point, so the file rate follows this value continuously; the codes alone move it in stairs of 1/16 octave.
     if(g_rate_fine_oct!=0.0) bpc=float(std::min(double(bpc)+g_rate_fine_oct,std::max(double(bpc),rate_bpc_cap)));
-    // int32 bound of the lattice coordinates, taken from the final step codes. The bound inside the rate solution
-    // uses the allocation; the scale stages after it may make single bands much finer (sparse material at high
-    // rates: clicks in silence), and the trellis input then left the int32 range. 2^27 half-step pairs leave room
-    // for the M/S rotation and the TNS residual.
+    // Step code as it is transmitted (rounded to the grid, see the superframe loop).
+    const auto grid_code=[&](size_t fi,int band)->int{
+        constexpr int G=vox_beta::SCALE_GRID;
+        return std::clamp(((int(delta_scale[fi*ERB_BANDS+size_t(band)])+G/2)/G)*G,0,(480/G)*G);
+    };
+    // L/R balance of one group of bands in an L/R frame, in 1/16 octave: Delta_L = Delta * 2^(q/16),
+    // Delta_R = Delta * 2^(-q/16). The value is limited as a double before the conversion: el/er is infinite for a
+    // loud left channel over digital silence, and the conversion of infinity to int is undefined. Up to v0.64.5 x86
+    // builds got the most negative value there (left 2^7 finer instead of coarser, with the common step that much
+    // coarser), ARM builds the most positive one.
+    const auto lr_group_q=[&](size_t fi,int b0,int b1)->int{
+        double el=0.0,er=0.0;
+        int qlo=-480,qhi=480;
+        for(int b=b0;b<b1;++b){
+            el+=double(statEL[fi][b]);er+=double(statER[fi][b]);
+            const int common=grid_code(fi,b);
+            qlo=std::max(qlo,std::max(-common,common-480));
+            qhi=std::min(qhi,std::min(480-common,common));
+        }
+        // v0.64.6: a channel without any energy in the group gets no balance. The balance ran to its limit there and
+        // made the steps of the only channel that carries something up to 2^7.5 coarser (music in one channel over
+        // digital silence in the other: 5 to 13 dB less SNR than the same music as a mono file).
+        if(el<=0.0 || er<=0.0) return 0;
+        return std::clamp(int(std::clamp(std::nearbyint(4.0*std::log2(el/er)),-480.0,480.0)),qlo,qhi);
+    };
+    // Bound of the trellis coordinates, taken from the final step codes and the L/R balance. The bound inside the
+    // rate solution uses the allocation; the scale stages after it may make single bands much finer (sparse material
+    // at high rates: clicks in silence). The trellis needs its input below 2^23 (see the clamp there). 2^21 leaves
+    // room for the M/S rotation and the TNS residual: the largest input measured on clicks, bursts and tones is
+    // 2^22.2. Up to v0.64.5 the bound was 2^27 and did not see the L/R balance.
     {
         double m=0.0;
-        for(size_t fi=0;fi<plan.size();++fi) for(int band=0;band<ERB_BANDS;++band){
-            const int sk=int(delta_scale[fi*ERB_BANDS+size_t(band)]);
-            const double rel=std::ldexp(double(LX_DELTA_FRAC16[sk&15]),sk>>4);
-            m=std::max(m,std::max(double(statLinePeak[fi][band]),0.0)/(rel*rel));
+        for(size_t fi=0;fi<plan.size();++fi){
+            std::array<int,ERB_BANDS> lrq{};
+            if(modes[fi]==0){
+                const int istart=int(is_start[fi]);
+                const auto run=[&](const auto& groups){
+                    for(const auto g:groups){
+                        const int b0=int(g.b0), b1=std::min<int>(int(g.b1),istart);
+                        if(b0>=b1) continue;
+                        const int q=lr_group_q(fi,b0,b1);
+                        for(int b=b0;b<b1;++b) lrq[size_t(b)]=q;
+                    }
+                };
+                switch(plan[fi].block){
+                    case BlockSize::Long2048:run(EGV_LONG);break;
+                    case BlockSize::Medium1024:run(EGV_1024);break;
+                    case BlockSize::Short512:run(EGV_SHORT);break;
+                    case BlockSize::Micro256:run(EGV_256);break;
+                }
+            }
+            for(int band=0;band<ERB_BANDS;++band){
+                const int sk=grid_code(fi,band);
+                const double rel=std::ldexp(double(LX_DELTA_FRAC16[sk&15]),sk>>4);
+                const double peak=std::max(double(statLinePeak[fi][band]),0.0);   // largest l^2 + r^2 of one line
+                if(lrq[size_t(band)]!=0){
+                    const double g=std::exp2(double(lrq[size_t(band)])*(1.0/16.0)), sl=rel*g, sr=rel/g;
+                    m=std::max(m,std::max(std::min(peak,double(statEL[fi][band]))/(sl*sl),std::min(peak,double(statER[fi][band]))/(sr*sr)));
+                }else m=std::max(m,peak/(rel*rel));
+            }
         }
         if(m>0.0){
-            const double cap=std::log2(std::sqrt(12.0/double(K_LONG)))-std::log2(std::sqrt(m)/double(1<<27));
+            const double cap=std::log2(std::sqrt(12.0/double(K_LONG)))-std::log2(std::sqrt(m)/double(1<<21));
             if(double(bpc)>cap){ bpc=float(cap); rate_saturated=true; }
         }
     }
@@ -719,17 +776,7 @@
                 for(const auto g:groups){
                     const int b0=int(g.b0), b1=std::min<int>(int(g.b1),istart);
                     if(b0>=b1){++gi;continue;}
-                    double el=0.0,er=0.0;
-                    int qlo=-480,qhi=480;
-                    for(int b=b0;b<b1;++b){
-                        el+=double(statEL[fi][b]);er+=double(statER[fi][b]);
-                        const int common=int(delta_scale[fi*ERB_BANDS+size_t(b)]);
-                        qlo=std::max(qlo,std::max(-common,common-480));
-                        qhi=std::min(qhi,std::min(480-common,common));
-                    }
-                    el=std::max(el,std::numeric_limits<double>::min());
-                    er=std::max(er,std::numeric_limits<double>::min());
-                    const int q=std::clamp(int(std::nearbyint(4.0*std::log2(el/er))),qlo,qhi);
+                    const int q=lr_group_q(fi,b0,b1);
                     const float group_gain=std::exp2(float(q)*(1.0f/16.0f));
                     for(int b=b0;b<b1;++b){
                         lr_balance_q[fi*ERB_BANDS+size_t(b)]=int16_t(q);
@@ -853,9 +900,12 @@
                     const int n=lx_tile::gather(tile_geom,ch,b0,b1,c.bins,c.band); c.n=n; c.start=0;
                     lx_tile::tile_ctx(tile_hist,ch,fr.k,c.bins,c.band,n,c.g,c.t);
                     for(int p=0;p<n;){ const int N=1<<lx_tile::next_m(n-p); for(int t=0;t<N;++t) c.p[p+t]=uint8_t(t<255?t:255); p+=N; }
-                    // The trellis converts y to int32 half steps and doubles them: keep |y| below 2^29 (and finite), otherwise
-                    // the conversion overflows and the rate table is read out of range.
-                    for(int t=0;t<n;++t){ const float v=tile_input(ch,c.band[t],c.bins[t]); c.y[t]=v==v?std::clamp(v,-536870912.f,536870912.f):0.f; }
+                    // The trellis forms its candidate levels in float and needs them exact, parity included: a level of the
+                    // wrong parity is off the grid of its state and cannot be coded. Keep |y| below 2^23 (and finite). Up to
+                    // v0.64.5 the limit was 2^29, the range of the lattice quantiser that the trellis replaced in v0.64; a
+                    // coordinate above 2^24 lost its last bit and the encoder stopped (clicks in digital silence from
+                    // 48 kbit/s). The bound on the common scale further up keeps real input below this limit.
+                    for(int t=0;t<n;++t){ const float v=tile_input(ch,c.band[t],c.bins[t]); c.y[t]=v==v?std::clamp(v,-8388600.f,8388600.f):0.f; }
                     // v0.48 fix, narrowed in v0.49: a band at (or within two octaves of) the coarsest step code in which no
                     // coefficient reaches half a step carries nothing. A non-zero index there is decoded with an absurd
                     // amplitude, and the trellis with a rate price sometimes took one to change its state (digital silence at
@@ -863,10 +913,13 @@
                     // and a prohibitive penalty on every non-zero candidate. A band at that code that does hold coefficients
                     // above half a step (a loud noise attack right after silence, mainly at high rates) is coded normally;
                     // v0.48 silenced those too.
+                    // v0.64.6: a band whose input is exactly zero is forced to zero at every step code. The trellis took
+                    // non-zero indices there as well (one channel digitally silent beside a loud one, with the same
+                    // step: up to 6e-3 of full scale in the silent channel).
                     c.dead=false;
                     { std::array<float,ERB_BANDS> ymax{};
                       for(int t=0;t<n;++t) ymax[c.band[t]]=std::max(ymax[c.band[t]],std::fabs(c.y[t]));
-                      for(int t=0;t<n;++t){ const bool d=int(delta_scale[fi*ERB_BANDS+size_t(c.band[t])])>=448 && ymax[c.band[t]]<0.5f; c.pen[t]=d?-1.0e9f:0.f; if(d){ c.y[t]=0.f; c.dead=true; } } }
+                      for(int t=0;t<n;++t){ const bool d=(int(delta_scale[fi*ERB_BANDS+size_t(c.band[t])])>=448 && ymax[c.band[t]]<0.5f) || ymax[c.band[t]]==0.f; c.pen[t]=d?-1.0e9f:0.f; if(d){ c.y[t]=0.f; c.dead=true; } } }
                     if(fear_tcq_mode && fear_tcq_mode!=6){for(int t=0;t<n;++t){ c.w[t]=ftw[c.band[t]]; c.m[t]=ftm[c.band[t]]; c.price[t]=1.f; }}
                     if(fear_tcq_mode>=5){
                         std::array<double,ERB_BANDS> sum{}; std::array<int,ERB_BANDS> count{};

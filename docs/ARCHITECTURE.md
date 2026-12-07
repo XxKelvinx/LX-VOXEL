@@ -1,6 +1,6 @@
-# LX-VOXEL architecture (v0.64.5)
+# LX-VOXEL architecture (v0.64.6)
 
-This document describes how LX-VOXEL v0.64.5 works. It is written from the source code, not from older design notes.
+This document describes how LX-VOXEL v0.64.6 works. It is written from the source code, not from older design notes.
 Numbers are taken from the code; rate-dependent values come from `src/release_defaults.hpp`. Section 13 lists the
 main design decisions with the reasons and measurements behind them.
 
@@ -80,7 +80,7 @@ Decoder, per frame:
 
 ```
  side stream + step codes -> TCQ indices from the coefficient stream -> dequantise (step, M/S or L/R)
-   -> intensity stereo (in the syntax, not used by the encoder since v0.61)
+   -> intensity stereo (in the syntax; the encoder uses it only where it loses nothing, section 13)
    -> top bands 40-47: SFC continuation, anti-collapse noise (AC) in empty bands
    -> INF trailer: TNS parameters, band energy correction (BEC), noise fill with temporal envelope (up to 88 kbit/s)
    -> mono core: R = L
@@ -217,6 +217,15 @@ ISO/IEC 15444-2, Annex D; value 4 in the quantiser field of the header flags). U
 **Dead bands.** In a band at step code >= 448 in which no coefficient reaches half a step, the input is set to zero
 and every non-zero candidate gets a prohibitive penalty (v0.48, narrowed in v0.49). Without this, the trellis with a
 rate price could pick a non-zero index in digital silence to change its state, decoded with an absurd amplitude.
+Since v0.64.6 a band whose input is exactly zero is treated the same way at every step code: one channel in digital
+silence beside a loud one has the step of the loud one, and the trellis took non-zero indices there too.
+
+**Range of the trellis input.** The searches form their candidate levels in float and need them exact, parity
+included: a level of the wrong parity is not on the grid of its state and cannot be coded. The input is therefore
+limited to 2^23 half steps. So that the limit never clips real input, the common scale of the file is bounded
+beforehand: the largest line of every band, divided by the band's final step (step code and, in L/R frames, the
+step ratio of the channel), may not exceed 2^21. Only sparse material reaches the bound (a click in digital
+silence gets nearly all the bits of the file); the file then stays below the requested rate.
 
 ## 5. Entropy coding
 
@@ -249,7 +258,8 @@ persist over the whole file.
   representations; L/R is chosen only when the evidence for it exceeds a bias of 0.5 (`LX_STEREO_BIAS`). M/S uses
   `(L +- R) / sqrt 2`. The mono core codes every frame as M/S (section 12).
 - **L/R step ratios.** In L/R frames each band group (16 groups for 1024-blocks, down to 2 for 384) carries a step
-  ratio between the channels in 1/16 octave.
+  ratio between the channels in 1/16 octave. A group in which one channel has no energy at all gets ratio 0
+  (v0.64.6).
 - **SGC** (above 88 kbit/s, M/S frames): pairs of bands below the SFC / IS range share an energy-preserving rotation
   angle (3 bits).
 - **Intensity stereo** is in the syntax and the decoder still reads it (bands 40-47, 9.4-20 kHz: one channel is
@@ -544,10 +554,9 @@ buffer.
 - The decoder keeps large arrays on the stack, and the encoder runs the decoder in-process. On Windows the default
   1 MiB stack is not enough: MinGW builds need `-Wl,--stack,268435456` (MSVC `/STACK:268435456`). The repository
   CMake file adds it for both tools. Without it the programs exit with code 127 and no message.
-- Single-sample clicks in digital silence make the encoder stop with "TCQ coordinate is off its trellis grid"
-  from 48 kbit/s (mono content) or from 72 to 128 kbit/s (stereo). No file is written. Seen in v0.64.3 to v0.64.5; v0.63 encodes these signals.
-- Rare encoder crash with 2 threads under load (0xC0000005), not seen with `LX_THREADS=1`. Workaround:
-  `LX_THREADS=1` (bit-identical output, slower).
+- Music in one channel with very quiet noise in the other (-80 dB) is coded clearly worse than with digital
+  silence there: the L/R step ratio runs to its limit (SNR 14 dB against 19 at 48 kbit/s, 5 songs). One pass lands
+  about 20 % below the rate on one-channel files; `--exact-fbr` hits it.
 - The encoder takes all tuning from the fixed profile table (`lxvoxel_release_env()` in `src/release_defaults.hpp`);
   no environment variable overrides it. The only environment variables read are `LX_THREADS` (does not change the
   output) and `LXVOXEL_FORCE_BASELINE` (selects the SSE4.1 path, whose files may differ, section 9).
@@ -641,7 +650,10 @@ up to 128, and a search of 23 instead of 65 cycles per coefficient because eight
 rate term of the search is on only where it measured better: not in L/R frames (on uncorrelated stereo it cost
 4.8 LXP at 48 kbit/s) and not at the lowest and highest rates.
 
-**No intensity stereo.** It is in the syntax and the decoder reads it, but the encoder has not used it since v0.61.
+**No intensity stereo.** It is in the syntax and the decoder reads it, but the encoder has not used it since v0.61,
+except where it loses nothing at all: an L/R frame whose top bands lie in one channel alone (since v0.64.6 for the
+right channel as well; before, a rounding error of the angle table kept it away). There it puts the top-band noise
+into the channel that has the music.
 On dense, wide highs (hi-hats, reverb) it lost up to 8 dB of energy above 11 kHz, visible as holes in the
 spectrogram. Off against on over the hold set: MOS better at every rate from 24 to 144 kbit/s (+0.069 at 32), LXP
 better from 32 kbit/s on with one exception (96: -0.14). The bits it saved are better spent on coding both
@@ -681,6 +693,24 @@ about 100 ms. Finer groups close the holes but cost bits (2-band and 1-band grou
 single songs; a lower limit of 3 kHz gains 0.4 instead of 1.7 LXP at 16 kbit/s; 800 Hz or no limit add little to
 1.5 kHz and lose on one song at 32 kbit/s. The price is on artificial tonal signals, where the noise sits between
 the partials: a 220 Hz sawtooth loses 2.3 / 1.9 / 0.8 LXP at 24 / 32 / 64 kbit/s with MOS unchanged.
+
+**A silent channel stays silent, and costs nothing (v0.64.6).** Music in one channel with digital silence in the
+other was coded badly up to v0.64.5: the L/R step ratio divided by zero energy and ran to its limit (on x86 with
+the wrong sign, because the conversion of infinity to an integer is undefined), the trellis put non-zero indices
+into the silent channel, and music in the right channel alone got the two-channel top-band noise in both channels.
+Now a channel without energy gets no step ratio, a band whose input is exactly zero is coded as zero, and both
+sides use intensity stereo in the top bands. On 10 hold songs with one channel placed left or right, MOS went from
+2.0 to 3.5 up to 4.7 to 5.0 between 32 and 96 kbit/s, and the SNR is that of the same music as a mono file (15.5 /
+19.5 / 28.6 / 38.3 dB at 32 / 48 / 96 / 160 kbit/s). A limit on the step ratio in general was tried and dropped:
+it helps when the quiet channel is noise at -80 dB, but with real music 30 to 50 dB down in one channel a limit of
+1 or 2 octaves cost up to 34 LXP, because the ratio is what keeps the quiet channel clean.
+
+**No `thread_local` object with a destructor (v0.64.6).** The overlap tables of the MDCT sat in a `thread_local`
+map. In the Windows build (MinGW, static) the local storage of a thread is released before the destructors of its
+`thread_local` objects run, so the destructor of a helper thread walked released memory and freed blocks of other
+threads. This was the rare crash with two threads known since v0.55 (4 of 600 runs under heavy load, every run
+under a debug heap), and it also showed as random encoder errors. Tables are now built once per process behind a
+mutex; per-thread scratch memory is plain arrays.
 
 **No noise in the holes above 88 kbit/s.** From 96 kbit/s the codec uses BEC and a floor fill of 1/16 band step
 from 9.5 kHz (about 13 dB below the quantisation noise, no bits). 1/8 step already cost 0.3 LXP on music and 2 on

@@ -4,6 +4,56 @@ Newest first. "Hold" means the 40-song check set, 20-second excerpts at 48 kHz s
 Opus at the same rate. LXP is my own perceptual model (0–100), MOS is Zimtohrli MOS. Rates are listed as
 48 / 64 / 80 / 96 / 128 / 160 / 192 / 256 kbit/s unless noted. Method and full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## v0.64.6 (2026-12-06)
+
+Fixes only. The bitstream is that of v0.64.5 (minor 48), and music with sound in both channels is coded exactly as
+before: 1280 encodes (64 excerpts, 16 to 320 kbit/s, one pass and `--exact-fbr`) are byte-identical to v0.64.5.
+
+- **Fix: clicks in digital silence stopped the encoder** ("TCQ coordinate is off its trellis grid", from 48 kbit/s).
+  The trellis forms its candidate levels in float and needs them exact, parity included: a level of the wrong parity
+  is not on the grid of its state. A click in silence gets nearly all the bits of the file, the steps become
+  extremely fine and the coordinates went above 2^24, where a float loses its last bit. The bound on the common
+  scale was still 2^27, the int32 range of the lattice quantiser that the trellis replaced in v0.64, and it did not
+  see the L/R step ratio. It is now 2^21 with the ratio included, and the trellis input is limited to 2^23. The
+  largest input on 16 synthetic signals (clicks, a noise burst, tones, one channel only) at 24 to 320 kbit/s in both
+  rate modes is 2^22; all of them encode, also on the SSE4.1 path.
+- **Fix: the rare encoder crash with two threads** (0xC0000005, known since v0.55). It also appeared as a random
+  "TCQ coordinate is off its trellis grid" on ordinary music. The overlap tables of the MDCT sat in a `thread_local`
+  map. Its destructor runs when a helper thread ends, and in the Windows build (MinGW, static) the thread's local
+  storage has been released by then: the destructor walked released memory and freed blocks that belonged to
+  someone else. v0.64.5 failed in 4 of 600 runs of one excerpt with `--exact-fbr` while 46 encoders shared 24
+  hardware threads, and in every run under a debug heap. Now 0 of 2900, and 0 of 560 under the debug heap. The
+  tables are process-wide behind a mutex, and no `thread_local` object with a destructor is left in the code.
+  `LX_THREADS=1` is no longer needed as a workaround.
+- **Fix: music in one channel with digital silence in the other.** Three faults met here.
+  - The L/R step ratio divided by zero energy. For a loud left channel the ratio became infinite and its
+    conversion to an integer is undefined: x86 builds took the most negative value, ARM builds the most positive.
+    On x86 a non-zero index in the silent right channel was decoded with a huge step (up to 400 times full scale at
+    96 kbit/s). In both directions the ratio ran to its limit and made the steps of the channel that carries the
+    music much coarser. A group in which one channel has no energy now gets no ratio.
+  - The trellis took non-zero indices in bands whose input is exactly zero. Such a band is now forced to zero at
+    every step code (before: only at the coarsest codes).
+  - Music in the right channel alone missed intensity stereo in the top bands by a rounding error of 1e-15 (the
+    left channel alone got it), and the two-channel path put the same noise into both channels: up to 0.23 of full
+    scale at 16 to 20 kHz in the silent left channel. A loss at rounding level now counts as none in L/R frames.
+  - 10 hold songs, one channel of each placed left or right, `--exact-fbr`, v0.64.5 -> v0.64.6:
+
+    | kbit/s | left only: MOS | SNR (dB) | right only: MOS | SNR (dB) |
+    |---|---|---|---|---|
+    | 32 | 3.05 -> 4.74 | -6.6 -> 15.5 | 1.97 -> 4.74 | 10.1 -> 15.5 |
+    | 48 | 3.16 -> 4.92 | 0.4 -> 19.5 | 2.42 -> 4.92 | 14.1 -> 19.5 |
+    | 96 | 2.34 -> 4.99 | 8.9 -> 28.6 | 3.53 -> 4.99 | 21.5 -> 28.6 |
+    | 160 | 2.91 -> 5.00 | 17.8 -> 38.3 | 5.00 -> 5.00 | 31.6 -> 38.3 |
+
+    The silent channel is now exactly zero (left only) or below 2e-8 (right only), and the two sides give the same
+    result. The SNR is that of the same music as a mono file.
+- Checked: smoke test, `--verify` on the synthetic signals, the ARM64 Linux build under emulation (clicks, a tone
+  and music in one channel at 48, 128 and 256 kbit/s in both rate modes, with `--verify`).
+- Known and open: music in one channel with very quiet noise in the other (-80 dB) is still coded clearly worse
+  than with digital silence there, because the step ratio runs to its limit (SNR 14 dB against 19 at 48 kbit/s, 5
+  songs). One pass lands about 20 % below the rate on one-channel files (one excerpt at 128 and 256 kbit/s);
+  `--exact-fbr` hits it.
+
 ## v0.64.5 (2026-12-06)
 
 - **Floor fill at every rate.** Up to 88 kbit/s single bands between 1.5 and 8 kHz could fall silent for about
